@@ -1,0 +1,970 @@
+import AppKit
+import MiFiBarCore
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var viewModel: MiFiViewModel
+    @Environment(\.magpieTheme) private var theme
+
+    // Custom Accent Inline Picker (avoids external NSColorPanel closing transient NSPopover)
+    @State private var isCustomColorOpen: Bool = false
+    @State private var customHexDraft: String = "#4F46E5"
+    @State private var customHexError: String?
+
+    // Local Quota & Calibration
+    @State private var selectedQuotaCard: SimCardOption = .sim2
+    @State private var quotaGBDraft: String = "0"
+    @State private var resetDayDraft: String = "1"
+    @State private var isCalibrateOpen: Bool = false
+    @State private var calibrateGBDraft: String = ""
+    @State private var isConfirmingResetZero: Bool = false
+
+    // Connection & Keychain
+    @State private var gatewayIPDraft: String = MiFiViewModel.defaultGatewayIP
+    @State private var passwordDraft: String = ""
+    @State private var isPasswordVisible: Bool = false
+    @State private var isTestingConnection: Bool = false
+    @State private var isConfirmingClearPassword: Bool = false
+
+    private let inlinePaletteHexes: [String] = [
+        "#6366F1", "#3B82F6", "#0EA5E9", "#06B6D4", "#10B981",
+        "#84CC16", "#F59E0B", "#EF4444", "#EC4899", "#8B5CF6",
+    ]
+
+    private var appVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0"
+    }
+
+    var body: some View {
+        let activeToast: String? = {
+            guard let toast = viewModel.toastText,
+                  !toast.isEmpty,
+                  toast != viewModel.bannerText else {
+                return nil
+            }
+            return toast
+        }()
+
+        VStack(spacing: 0) {
+            // Settings Header
+            HStack {
+                Button {
+                    viewModel.isSettingsOpen = false
+                } label: {
+                    Text("‹ 返回")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.accent)
+                        .padding(.vertical, 3)
+                        .padding(.trailing, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text("设置")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.text)
+
+                Spacer()
+
+                Color.clear
+                    .frame(width: 40, height: 1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(theme.border)
+                    .frame(height: 1)
+            }
+
+            // Overlay thin ScrollView (0 layout width shift)
+            MagpieScrollView {
+                VStack(spacing: 11) {
+                    appearanceAndAccentCard
+                    localQuotaCard
+                    connectionCard
+                    systemPreferencesCard
+                    firmwareInfoCard
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                if let toast = activeToast {
+                    Text(toast)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.text)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(theme.card)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(theme.accentSoft)
+                                )
+                                .shadow(color: theme.pillShadow, radius: 6, x: 0, y: 2)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(theme.accentBorder, lineWidth: 1)
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.16), value: activeToast)
+
+            // Settings Footer
+            HStack {
+                Text("MiFiBar v\(appVersion)")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                Spacer()
+                QuitFooterButton(isPopoverOpen: viewModel.isPopoverOpen)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(theme.border)
+                    .frame(height: 1)
+            }
+        }
+        .onAppear {
+            syncInitialDrafts()
+        }
+    }
+
+    // MARK: - 1. Appearance & Accent Card
+
+    private var appearanceAndAccentCard: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("外观")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.text)
+                Spacer()
+                HStack(spacing: 2) {
+                    appearanceButton(mode: .system, label: "跟随系统")
+                    appearanceButton(mode: .light, label: "浅色")
+                    appearanceButton(mode: .dark, label: "深色")
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.track)
+                )
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("强调色")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    HStack(spacing: 8) {
+                        ForEach(PresetAccent.allCases, id: \.self) { preset in
+                            let swatchColor = preset.color(isDark: theme.isDark)
+                            let isSelected = (viewModel.customAccentHex == nil && viewModel.presetAccent == preset)
+                            Button {
+                                isCustomColorOpen = false
+                                customHexError = nil
+                                viewModel.selectPresetAccent(preset)
+                            } label: {
+                                Circle()
+                                    .fill(swatchColor)
+                                    .frame(width: 16, height: 16)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(theme.card, lineWidth: isSelected ? 2 : 0)
+                                            .frame(width: 20, height: 20)
+                                    )
+                                    .background(
+                                        Circle()
+                                            .strokeBorder(swatchColor, lineWidth: isSelected ? 1.8 : 0)
+                                            .frame(width: 22, height: 22)
+                                    )
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(preset.displayName)
+                            .accessibilityLabel("强调色：\(preset.displayName)")
+                        }
+
+                        // Inline Custom '+' Swatch
+                        let customHex = viewModel.customAccentHex
+                        let hasCustom = (customHex != nil)
+                        let customBg = customHex.flatMap(Color.init(hexString:)) ?? theme.card
+                        let customPlusColor = customHex.map(MagpieTheme.onColor(forHex:)) ?? theme.muted
+                        Button {
+                            customHexDraft = customHex ?? theme.accentHex
+                            customHexError = nil
+                            isCustomColorOpen.toggle()
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(customBg)
+                                    .frame(width: 16, height: 16)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(theme.border, lineWidth: 1)
+                                    )
+                                Text("+")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(customPlusColor)
+                                    .offset(y: -0.5)
+                            }
+                            .background(
+                                Circle()
+                                    .strokeBorder(customBg, lineWidth: hasCustom ? 1.8 : 0)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(hasCustom ? theme.border.opacity(0.6) : Color.clear, lineWidth: 0.75)
+                                    )
+                                    .frame(width: 22, height: 22)
+                            )
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("自定义强调色")
+                        .accessibilityLabel("自定义强调色")
+                    }
+                }
+
+                if isCustomColorOpen {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 7) {
+                            ForEach(inlinePaletteHexes, id: \.self) { hex in
+                                let col = Color(hexString: hex) ?? theme.accent
+                                Button {
+                                    customHexDraft = hex
+                                    customHexError = nil
+                                    viewModel.selectCustomAccent(hex: hex)
+                                } label: {
+                                    Circle()
+                                        .fill(col)
+                                        .frame(width: 15, height: 15)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(
+                                                    Color.normalizedHex(customHexDraft) == hex ? theme.text : Color.clear,
+                                                    lineWidth: 1.5
+                                                )
+                                                .frame(width: 19, height: 19)
+                                        )
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("预设色值 \(hex)")
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color(hexString: customHexDraft) ?? theme.accent)
+                                .frame(width: 16, height: 16)
+                                .overlay(Circle().strokeBorder(theme.border, lineWidth: 1))
+
+                            MagpieInputBox(cornerRadius: 6) {
+                                AsciiInputField(
+                                    text: $customHexDraft,
+                                    placeholder: "#4F46E5",
+                                    isSecure: false,
+                                    isMonospaced: true,
+                                    horizontalInset: 8,
+                                    verticalInset: 4,
+                                    onSubmit: submitCustomHex
+                                )
+                            }
+
+                            Button {
+                                submitCustomHex()
+                            } label: {
+                                Text("应用")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.onAccent)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(theme.accent)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if let customHexError {
+                            Text(customHexError)
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.red)
+                        }
+                    }
+                    .padding(9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.canvas)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.hairline, lineWidth: 1)
+                    )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .magpieCard(cornerRadius: 12)
+    }
+
+    private func appearanceButton(mode: AppAppearance, label: String) -> some View {
+        let isActive = viewModel.appearance == mode
+        return Button {
+            viewModel.setAppearance(mode)
+        } label: {
+            Text(label)
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                .foregroundColor(isActive ? theme.text : theme.muted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isActive ? theme.card : Color.clear)
+                        .shadow(color: isActive ? theme.pillShadow : .clear, radius: 1.5, x: 0, y: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 2. Local Quota & Per-SIM Ledger Card (Works Offline)
+
+    private var localQuotaCard: some View {
+        let summary = viewModel.trafficSummary(for: selectedQuotaCard)
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("本地套餐与流量（按卡独立保存）")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.text)
+                Spacer()
+                Text(String(format: "已用 %.2f GB", summary.usedGB))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundColor(theme.muted)
+            }
+
+            // Offline-capable SIM selector strip matching this device's supported slots
+            HStack(spacing: 2) {
+                ForEach(viewModel.supportedCards) { card in
+                    let isSelected = (selectedQuotaCard == card)
+                    Button {
+                        selectedQuotaCard = card
+                        loadQuotaFields(for: card)
+                    } label: {
+                        Text(card.shortTitle)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .foregroundColor(isSelected ? theme.text : theme.muted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? theme.card : Color.clear)
+                                    .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.track)
+            )
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("月套餐总额 (GB)")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.muted)
+                    MagpieInputBox(cornerRadius: 8) {
+                        AsciiInputField(
+                            text: $quotaGBDraft,
+                            placeholder: "0 为不限",
+                            isSecure: false,
+                            isMonospaced: true,
+                            horizontalInset: 9,
+                            verticalInset: 6,
+                            onSubmit: submitSaveLocalQuota
+                        )
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("每月清零日 (1~28)")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.muted)
+                    MagpieInputBox(cornerRadius: 8) {
+                        AsciiInputField(
+                            text: $resetDayDraft,
+                            placeholder: "1~28",
+                            isSecure: false,
+                            isMonospaced: true,
+                            horizontalInset: 9,
+                            verticalInset: 6,
+                            onSubmit: submitSaveLocalQuota
+                        )
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    submitSaveLocalQuota()
+                } label: {
+                    Text("保存本地套餐")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.onAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.accent)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    isConfirmingResetZero = false
+                    calibrateGBDraft = String(format: "%.2f", summary.usedGB)
+                    isCalibrateOpen.toggle()
+                } label: {
+                    Text(isCalibrateOpen ? "收起校准" : "校准/归零")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .magpieCard(cornerRadius: 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isCalibrateOpen {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        MagpieInputBox(cornerRadius: 6) {
+                            AsciiInputField(
+                                text: $calibrateGBDraft,
+                                placeholder: "校准本月已用 (GB)",
+                                isSecure: false,
+                                isMonospaced: true,
+                                horizontalInset: 8,
+                                verticalInset: 5,
+                                onSubmit: submitCalibrateUsage
+                            )
+                        }
+
+                        Button {
+                            submitCalibrateUsage()
+                        } label: {
+                            Text("确认校准")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.onAccent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(theme.accent)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if isConfirmingResetZero {
+                            Button {
+                                viewModel.resetLocalUsage(for: selectedQuotaCard)
+                                calibrateGBDraft = "0.00"
+                                isConfirmingResetZero = false
+                                isCalibrateOpen = false
+                            } label: {
+                                Text("确认归零")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(theme.red)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                isConfirmingResetZero = true
+                            } label: {
+                                Text("归零")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.red)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(theme.red.opacity(0.11))
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text("按运营商 1 GB = 1024 MB 换算，仅修改本地统计，不影响网页后台。")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.muted)
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.canvas)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.hairline, lineWidth: 1)
+                )
+            }
+        }
+        .padding(14)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    // MARK: - 3. Device Connection & Keychain Card
+
+    private var connectionCard: some View {
+        let trimmedIP = gatewayIPDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSavedForDraftIP = viewModel.hasSavedPassword(for: trimmedIP)
+        let passwordPlaceholder = hasSavedForDraftIP
+            ? "已保存密码（留空则沿用已存钥匙串密码）"
+            : "输入路由器后台管理密码"
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("设备连接")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(theme.text)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("局域网网关 IP（仅限私有网段）")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                MagpieInputBox(cornerRadius: 8) {
+                    AsciiInputField(
+                        text: $gatewayIPDraft,
+                        placeholder: MiFiViewModel.defaultGatewayIP,
+                        isSecure: false,
+                        isMonospaced: true,
+                        horizontalInset: 9,
+                        verticalInset: 6,
+                        onSubmit: {
+                            if !isTestingConnection {
+                                submitSaveAndTestConnection()
+                            }
+                        }
+                    )
+                    .onChange(of: gatewayIPDraft) { newIP in
+                        let normalized = newIP.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !viewModel.hasSavedPassword(for: normalized) {
+                            // Never leave clear-password confirmation open for an IP without a saved password
+                            isConfirmingClearPassword = false
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("后台管理密码（存系统钥匙串，仅写操作时使用）")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                MagpieInputBox(cornerRadius: 8) {
+                    HStack(spacing: 4) {
+                        AsciiInputField(
+                            text: $passwordDraft,
+                            placeholder: passwordPlaceholder,
+                            isSecure: !isPasswordVisible,
+                            isMonospaced: isPasswordVisible,
+                            leadingInset: 9,
+                            trailingInset: 0,
+                            verticalInset: 6,
+                            onSubmit: {
+                                if !isTestingConnection {
+                                    submitSaveAndTestConnection()
+                                }
+                            }
+                        )
+                        .onChange(of: passwordDraft) { _ in
+                            if viewModel.connectionFeedbackIsError,
+                               viewModel.connectionFeedbackText?.contains("该密码刚才验证未通过") == true {
+                                viewModel.clearConnectionFeedback()
+                            }
+                        }
+
+                        Button {
+                            isPasswordVisible.toggle()
+                        } label: {
+                            Image(systemName: isPasswordVisible ? "eye.slash" : "eye")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.muted)
+                                .frame(width: 28, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 3)
+                        .help(isPasswordVisible ? "隐藏密码" : "显示密码")
+                        .accessibilityLabel(isPasswordVisible ? "隐藏密码" : "显示密码")
+                    }
+                }
+            }
+
+            if let msg = viewModel.connectionFeedbackText, !msg.isEmpty {
+                let isErr = viewModel.connectionFeedbackIsError
+                let tintColor = isErr ? theme.red : theme.green
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: isErr ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(tintColor)
+                        .padding(.top, 1)
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(isErr ? tintColor : theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(tintColor.opacity(0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(tintColor.opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            HStack {
+                if isConfirmingClearPassword {
+                    HStack(spacing: 5) {
+                        Button {
+                            isConfirmingClearPassword = false
+                        } label: {
+                            Text("取消")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.muted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            viewModel.clearSavedPassword(for: trimmedIP)
+                            passwordDraft = ""
+                            isConfirmingClearPassword = false
+                        } label: {
+                            Text("确认清除")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(theme.red)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button {
+                        isConfirmingClearPassword = true
+                    } label: {
+                        Text("清除密码")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.red)
+                            .padding(.vertical, 4)
+                            .padding(.trailing, 6)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasSavedForDraftIP)
+                    .opacity(hasSavedForDraftIP ? 1.0 : 0.45)
+                }
+
+                Spacer()
+
+                Button {
+                    submitSaveAndTestConnection()
+                } label: {
+                    Text(isTestingConnection ? "验证中…" : "保存并测试")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.onAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.accent)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isTestingConnection)
+                .opacity(isTestingConnection ? 0.6 : 1.0)
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    // MARK: - 4. System & Auto-Hide Preferences Card
+
+    private var systemPreferencesCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("登录时自动启动")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    Toggle(
+                        "登录时自动启动",
+                        isOn: Binding(
+                            get: { viewModel.launchAtLogin },
+                            set: { _ = viewModel.setLaunchAtLogin($0) }
+                        )
+                    )
+                    .id(viewModel.launchAtLoginSyncRevision)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(theme.accent)
+                    .accessibilityLabel("登录时自动启动")
+                }
+
+                if viewModel.needsLoginItemApproval {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.orange)
+
+                        Text("系统已拦截后台启动，请在登录项中允许 MiFiBar")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            viewModel.openLoginItemsSystemSettings()
+                        } label: {
+                            Text("打开设置 ›")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(theme.accent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            viewModel.dismissLoginItemApprovalBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(theme.muted)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("关闭提示")
+                        .accessibilityLabel("关闭提示")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.orange.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.orange.opacity(0.32), lineWidth: 1)
+                    )
+                }
+            }
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("自动隐藏图标")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    Toggle(
+                        "自动隐藏图标",
+                        isOn: Binding(
+                            get: { viewModel.autoHideWhenDisconnected },
+                            set: { viewModel.setAutoHide($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(theme.accent)
+                    .accessibilityLabel("自动隐藏图标")
+                }
+
+                Text("当连接上随身 WiFi 设备时自动显示，断开后自动隐藏")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    // MARK: - 5. Device Model & Firmware Card
+
+    private var firmwareInfoCard: some View {
+        let model = viewModel.snapshot?.modelName.isEmpty == false
+            ? viewModel.snapshot!.modelName
+            : "MU3356"
+        let fw = viewModel.snapshot?.firmwareVersion ?? ""
+        let displayInfo = fw.isEmpty ? model : "\(model) · \(fw)"
+
+        return HStack {
+            Text("型号 / 固件")
+                .font(.system(size: 12))
+                .foregroundColor(theme.muted)
+            Spacer()
+            Text(displayInfo)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundColor(theme.muted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    // MARK: - Helpers
+
+    private func syncInitialDrafts() {
+        viewModel.syncLaunchAtLoginFromSystem()
+        gatewayIPDraft = viewModel.gatewayIP
+        passwordDraft = ""
+        isPasswordVisible = false
+        isConfirmingClearPassword = false
+        viewModel.clearConnectionFeedback()
+        selectedQuotaCard = viewModel.preferredQuotaSim
+        loadQuotaFields(for: selectedQuotaCard)
+        customHexDraft = viewModel.customAccentHex ?? theme.accentHex
+    }
+
+    private func loadQuotaFields(for card: SimCardOption) {
+        let summary = viewModel.trafficSummary(for: card)
+        if abs(summary.quotaGB.rounded() - summary.quotaGB) < 0.001 {
+            quotaGBDraft = String(format: "%.0f", summary.quotaGB)
+        } else {
+            quotaGBDraft = String(format: "%.1f", summary.quotaGB)
+        }
+        resetDayDraft = "\(summary.resetDay)"
+        isCalibrateOpen = false
+        isConfirmingResetZero = false
+    }
+
+    private func submitCustomHex() {
+        if let normalized = Color.normalizedHex(customHexDraft) {
+            customHexError = nil
+            customHexDraft = normalized
+            viewModel.selectCustomAccent(hex: normalized)
+            isCustomColorOpen = false
+        } else {
+            customHexError = "请输入 6 位十六进制色值（如 #4F46E5）"
+        }
+    }
+
+    private func submitSaveLocalQuota() {
+        let trimmedQuota = quotaGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedQuota: Double
+        if trimmedQuota.isEmpty {
+            parsedQuota = 0
+        } else if let q = Double(trimmedQuota), q.isFinite, q >= 0, q <= 999_999 {
+            parsedQuota = q
+        } else {
+            viewModel.showToast("请输入合法的月套餐额度（纯数字 GB，0 为不限）")
+            return
+        }
+
+        let trimmedDay = resetDayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let d = Int(trimmedDay), (1...28).contains(d) else {
+            viewModel.showToast("清零日需为 1 至 28 之间的整数")
+            return
+        }
+
+        if abs(parsedQuota.rounded() - parsedQuota) < 0.001 {
+            quotaGBDraft = String(format: "%.0f", parsedQuota)
+        } else {
+            quotaGBDraft = String(format: "%.1f", parsedQuota)
+        }
+        resetDayDraft = "\(d)"
+        viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: parsedQuota, resetDay: d)
+    }
+
+    private func submitCalibrateUsage() {
+        let trimmed = calibrateGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let gb = Double(trimmed), gb.isFinite, gb >= 0, gb <= 999_999 else {
+            viewModel.showToast("请输入有效的已用流量数值 (GB)")
+            return
+        }
+        viewModel.calibrateLocalUsage(for: selectedQuotaCard, usedGB: gb)
+        isCalibrateOpen = false
+        isConfirmingResetZero = false
+    }
+
+    private func submitSaveAndTestConnection() {
+        let ip = gatewayIPDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pwdToPass: String? = passwordDraft.isEmpty ? nil : passwordDraft
+        isTestingConnection = true
+        Task {
+            let ok = await viewModel.saveAndTestConnection(gatewayIP: ip, password: pwdToPass)
+            isTestingConnection = false
+            if ok {
+                passwordDraft = ""
+                isPasswordVisible = false
+            }
+        }
+    }
+}

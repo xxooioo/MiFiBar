@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package universal MiFiBar.app
+        run: |
+          RAW_TAG="${GITHUB_REF_NAME}"
+          CLEAN_VERSION="${RAW_TAG#v}"
+          VERSION="$CLEAN_VERSION" bash scripts/package_app.sh
+          MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar
+
+      - name: Create release archive and SHA-256 checksum
+        run: |
+          ARCHIVE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/MiFiBar.app "$ARCHIVE"
+          /usr/bin/shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARCHIVE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          gh release create "${GITHUB_REF_NAME}" \
+            "$ARCHIVE" \
+            "${ARCHIVE}.sha256" \
+            --title "MiFiBar ${GITHUB_REF_NAME}" \
+            --generate-notes

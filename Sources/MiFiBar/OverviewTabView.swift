@@ -1,0 +1,379 @@
+import MiFiBarCore
+import SwiftUI
+
+struct OverviewTabView: View {
+    @ObservedObject var viewModel: MiFiViewModel
+    @Environment(\.magpieTheme) private var theme
+
+    var body: some View {
+        let snap = viewModel.snapshot
+        let traffic = viewModel.trafficSummary(for: snap?.activeSim)
+
+        MagpieScrollView {
+            VStack(spacing: 10) {
+                speedAndThermalCard(snap: snap)
+                cellularSignalCard(snap: snap)
+                trafficCard(traffic: traffic)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func speedAndThermalCard(snap: OverviewSnapshot?) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("实时速率与温度")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.text)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 0) {
+                heroMetricCell(
+                    title: "↓ 下载",
+                    value: formatSpeed(snap?.downloadMbps),
+                    valueColor: theme.text,
+                    subtitle: "Mb/s"
+                )
+
+                Rectangle()
+                    .fill(theme.hairline)
+                    .frame(width: 1)
+
+                heroMetricCell(
+                    title: "↑ 上传",
+                    value: formatSpeed(snap?.uploadMbps),
+                    valueColor: theme.text,
+                    subtitle: "Mb/s"
+                )
+
+                Rectangle()
+                    .fill(theme.hairline)
+                    .frame(width: 1)
+
+                let tempText = snap?.cpuTempC.map { "\($0)°C" } ?? "—"
+                let thermalLevel = snap?.thermalLevel ?? .unknown
+                heroMetricCell(
+                    title: "芯片温度",
+                    value: tempText,
+                    valueColor: theme.thermalColor(thermalLevel),
+                    subtitle: thermalLevel.label
+                )
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .magpieCard(cornerRadius: 12)
+    }
+
+    private func heroMetricCell(
+        title: String,
+        value: String,
+        valueColor: Color,
+        subtitle: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.muted)
+            Text(value)
+                .font(.system(size: 18, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(subtitle)
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.muted)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func cellularSignalCard(snap: OverviewSnapshot?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("蜂窝信号")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.text)
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                signalMetricTile(
+                    label: "RSRP",
+                    value: snap?.rsrp,
+                    unit: "dBm",
+                    grade: snap?.rsrpGrade
+                )
+                signalMetricTile(
+                    label: "SINR",
+                    value: snap?.sinr,
+                    unit: "dB",
+                    grade: snap?.sinrGrade
+                )
+                signalMetricTile(
+                    label: "RSRQ",
+                    value: snap?.rsrq,
+                    unit: "dB",
+                    grade: snap?.rsrqGrade
+                )
+            }
+
+            HStack(spacing: 0) {
+                Text(resolveBandAndQciFooterText(snap))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+                Spacer(minLength: 8)
+                Text(resolveDlUlQamFooterText(snap))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+            .font(.system(size: 11.5))
+            .monospacedDigit()
+            .foregroundColor(theme.muted)
+        }
+        .padding(14)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    private func resolveBandAndQciFooterText(_ snap: OverviewSnapshot?) -> String {
+        guard let snap else { return "—" }
+        var parts: [String] = []
+        if !snap.bandSummary.isEmpty && snap.bandSummary != "—" {
+            parts.append(snap.bandSummary)
+        }
+        if let qci = snap.qciLabel, !qci.isEmpty {
+            parts.append(qci)
+        } else {
+            let legacyFirst = snap.qciSummary.components(separatedBy: " · ").first ?? ""
+            if legacyFirst.hasPrefix("QCI ") {
+                parts.append(legacyFirst)
+            }
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
+    private func resolveDlUlQamFooterText(_ snap: OverviewSnapshot?) -> String {
+        guard let snap else { return "—" }
+        let raw = snap.modulationSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw != "调制 —" else {
+            return "—"
+        }
+        // `modulationSummary` is formatted as `"调制 DL <dl> · UL <ul>"`
+        if raw.hasPrefix("调制 ") {
+            let body = String(raw.dropFirst(3))
+            let converted = body
+                .replacingOccurrences(of: "DL ", with: "下行 ")
+                .replacingOccurrences(of: "UL ", with: "上行 ")
+            return converted
+        }
+        return raw
+    }
+
+    private func signalMetricTile(
+        label: String,
+        value: Double?,
+        unit: String,
+        grade: SignalGrade?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                Spacer(minLength: 2)
+                if let grade {
+                    let col = theme.gradeColor(grade)
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(col)
+                            .frame(width: 6, height: 6)
+                        Text(grade.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(col)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if let value {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(formatMetricNumber(value))
+                        .font(.system(size: 14, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                    Text(unit)
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.muted)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            } else {
+                Text("—")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(theme.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.canvas)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.hairline, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func trafficCard(traffic: SimTrafficSummary) -> some View {
+        let hasQuota = traffic.quotaGB > 0
+        let totalGB = viewModel.totalTrafficUsedGB
+        let totalText = totalGB >= 1000
+            ? String(format: "%.1f GB", totalGB)
+            : String(format: "%.2f GB", totalGB)
+
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("本卡流量")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(theme.text)
+                    Spacer(minLength: 4)
+                    if hasQuota {
+                        HStack(spacing: 2) {
+                            Text(String(format: "%.2f GB", traffic.usedGB))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.text)
+                            Text("/ \(formatQuotaNumber(traffic.quotaGB)) GB")
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.muted)
+                        }
+                        .monospacedDigit()
+                    } else {
+                        HStack(spacing: 3) {
+                            Text("本月已用")
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.muted)
+                            Text(String(format: "%.2f GB", traffic.usedGB))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(theme.text)
+                        }
+                        .monospacedDigit()
+                    }
+                }
+
+                if hasQuota {
+                    GeometryReader { geo in
+                        let pct = min(1.0, max(0.0, traffic.progressFraction))
+                        let barColor: Color = {
+                            if traffic.isOverQuota { return theme.red }
+                            if traffic.progressFraction >= 0.85 { return theme.orange }
+                            return theme.accent
+                        }()
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(theme.track)
+                            Capsule()
+                                .fill(barColor)
+                                .frame(width: max(pct > 0 ? 4 : 0, geo.size.width * pct))
+                        }
+                    }
+                    .frame(height: 6)
+                }
+
+                HStack {
+                    if hasQuota {
+                        if traffic.isOverQuota {
+                            let over = max(0, traffic.usedGB - traffic.quotaGB)
+                            Text(String(format: "已超出 %.2f GB", over))
+                                .foregroundColor(theme.red)
+                                .lineLimit(1)
+                        } else {
+                            Text(String(format: "剩余 %.2f GB", traffic.remainingGB))
+                                .foregroundColor(theme.muted)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Button {
+                            viewModel.isSettingsOpen = true
+                        } label: {
+                            Text("设置月套餐 ›")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.accent)
+                                .padding(.vertical, 1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Text("每月 \(traffic.resetDay) 日清零")
+                        .foregroundColor(theme.muted)
+                        .lineLimit(1)
+                }
+                .font(.system(size: 11.5))
+                .monospacedDigit()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            HStack {
+                Text("多卡本月合计")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                Spacer(minLength: 6)
+                Text(totalText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(theme.text)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .magpieCard(cornerRadius: 12)
+    }
+
+    private func formatSpeed(_ mbps: Double?) -> String {
+        guard let mbps else { return "—" }
+        if mbps >= 100 {
+            return String(format: "%.0f", mbps)
+        }
+        return String(format: "%.1f", mbps)
+    }
+
+    private func formatMetricNumber(_ val: Double) -> String {
+        if abs(val.rounded() - val) < 0.05 {
+            return String(format: "%.0f", val)
+        }
+        return String(format: "%.1f", val)
+    }
+
+    private func formatQuotaNumber(_ gb: Double) -> String {
+        if abs(gb.rounded() - gb) < 0.001 {
+            return String(format: "%.0f", gb)
+        }
+        return String(format: "%.1f", gb)
+    }
+}

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package universal macOS app
+        run: bash scripts/package_app.sh
+
+      - name: Verify universal architectures and smoke launch
+        run: |
+          ARCHS="$(/usr/bin/lipo -archs dist/MiFiBar.app/Contents/MacOS/MiFiBar)"
+          echo "Built architectures: $ARCHS"
+          [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
+          MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar

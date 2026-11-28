@@ -1,0 +1,1427 @@
+import AppKit
+import Combine
+import Foundation
+import ServiceManagement
+
+public enum LoginItemStatus: Equatable, Sendable {
+    case notRegistered
+    case enabled
+    case requiresApproval
+    case notFound
+}
+
+public protocol LoginItemControlling: Sendable {
+    var isTranslocatedOrReadOnlyVolume: Bool { get }
+    func status() -> LoginItemStatus
+    func register() throws
+    func unregister() throws
+    @MainActor func openSystemSettingsLoginItems()
+}
+
+public struct SystemLoginItemController: LoginItemControlling {
+    public init() {}
+
+    private var isRealAppRuntime: Bool {
+        guard ProcessInfo.processInfo.environment["MIFIBAR_SMOKE_EXIT_AFTER"] == nil else {
+            return false
+        }
+        return Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    public var isTranslocatedOrReadOnlyVolume: Bool {
+        let url = Bundle.main.bundleURL
+        if url.path.contains("/AppTranslocation/") {
+            return true
+        }
+        return (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+    }
+
+    public func status() -> LoginItemStatus {
+        guard isRealAppRuntime else { return .notFound }
+        switch SMAppService.mainApp.status {
+        case .notRegistered: return .notRegistered
+        case .enabled: return .enabled
+        case .requiresApproval: return .requiresApproval
+        case .notFound: return .notFound
+        @unknown default: return .notFound
+        }
+    }
+
+    public func register() throws {
+        guard isRealAppRuntime else { return }
+        try SMAppService.mainApp.register()
+    }
+
+    public func unregister() throws {
+        guard isRealAppRuntime else { return }
+        try SMAppService.mainApp.unregister()
+    }
+
+    @MainActor
+    public func openSystemSettingsLoginItems() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+}
+
+public final class InMemoryLoginItemController: LoginItemControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentStatus: LoginItemStatus
+    public var simulatedTranslocated: Bool
+    public var postRegisterStatus: LoginItemStatus = .enabled
+    public var registerError: Error?
+    public var clearErrorOnUnregister: Bool = false
+
+    public init(initialStatus: LoginItemStatus = .notFound, simulatedTranslocated: Bool = false) {
+        self.currentStatus = initialStatus
+        self.simulatedTranslocated = simulatedTranslocated
+    }
+
+    public var isTranslocatedOrReadOnlyVolume: Bool {
+        lock.withLock { simulatedTranslocated }
+    }
+
+    public func status() -> LoginItemStatus {
+        lock.withLock { currentStatus }
+    }
+
+    public func setStatus(_ newStatus: LoginItemStatus) {
+        lock.withLock { currentStatus = newStatus }
+    }
+
+    public func register() throws {
+        try lock.withLock {
+            if let err = registerError {
+                currentStatus = postRegisterStatus
+                throw err
+            }
+            currentStatus = postRegisterStatus
+        }
+    }
+
+    public func unregister() throws {
+        lock.withLock {
+            currentStatus = .notRegistered
+            if clearErrorOnUnregister {
+                registerError = nil
+                postRegisterStatus = .enabled
+            }
+        }
+    }
+
+    @MainActor
+    public func openSystemSettingsLoginItems() {}
+}
+
+@MainActor
+public final class MiFiViewModel: ObservableObject {
+    /// Factory default LAN management IP on ZTE F50 Pro (`MU3356`).
+    public static let defaultGatewayIP = "192.168.0.1"
+
+    // MARK: - Published Preferences
+    @Published public var appearance: AppAppearance
+    @Published public var presetAccent: PresetAccent
+    @Published public var customAccentHex: String?
+    @Published public var gatewayIP: String
+    @Published public private(set) var launchAtLogin: Bool
+    @Published public private(set) var autoHideWhenDisconnected: Bool
+    @Published public private(set) var needsLoginItemApproval: Bool = false
+    @Published public private(set) var launchAtLoginSyncRevision: UInt64 = 0
+
+    // MARK: - Published Runtime State
+    @Published public var selectedTab: MainTab {
+        didSet {
+            if selectedTab != oldValue, isPopoverOpen, isOnline {
+                Task { [weak self] in
+                    await self?.refreshActiveTabDetails()
+                }
+            }
+        }
+    }
+    @Published public var isSettingsOpen: Bool = false {
+        didSet {
+            if isSettingsOpen, toastShowsOpenSettings {
+                toastDismissTask?.cancel()
+                toastText = nil
+                toastShowsOpenSettings = false
+            }
+        }
+    }
+    @Published public var isPopoverOpen: Bool = false
+    @Published public var isOnline: Bool = false
+    @Published public var isConnecting: Bool = false
+    @Published public var isOnTargetNetwork: Bool = true
+    @Published public private(set) var isInitialBootstrapPending: Bool = false
+    @Published public private(set) var hasPollFailedInCurrentEpoch: Bool = false
+    @Published public var snapshot: OverviewSnapshot?
+    @Published public var onlineDevices: [ConnectedDevice] = []
+    @Published public var blockedDevices: [BlockedDevice] = []
+    @Published public var aclMode: String = "2"
+    @Published public var smsItems: [SmsItem] = []
+    @Published public var smsUsedCount: Int = 0
+    @Published public var smsTotalCapacity: Int = 150
+    @Published public var isWriteBusy: Bool = false
+    @Published public var switchingTargetSim: SimCardOption?
+    @Published public var bannerText: String?
+    @Published public var toastText: String?
+    @Published public var toastShowsOpenSettings: Bool = false
+    @Published public var connectionFeedbackText: String?
+    @Published public var connectionFeedbackIsError: Bool = false
+    @Published public var smsDraftRecipient: String {
+        didSet { defaults.set(smsDraftRecipient, forKey: Keys.smsDraftRecipient) }
+    }
+    @Published public var smsDraftBody: String {
+        didSet { defaults.set(smsDraftBody, forKey: Keys.smsDraftBody) }
+    }
+
+    // MARK: - Internal Dependencies & State
+
+    private enum Keys {
+        static let appearance = "com.mifibar.pref.appearance"
+        static let presetAccent = "com.mifibar.pref.presetAccent"
+        static let customAccentHex = "com.mifibar.pref.customAccentHex"
+        static let gatewayIP = "com.mifibar.pref.gatewayIP"
+        static let gatewayManuallyPinned = "com.mifibar.pref.gatewayManuallyPinned"
+        static let autoHide = "com.mifibar.pref.autoHide"
+        static let supportedCards = "com.mifibar.pref.supportedCards"
+        static let cachedSnapshot = "com.mifibar.cache.snapshot"
+        static let cachedSnapshotIP = "com.mifibar.cache.snapshotIP"
+        static let smsDraftRecipient = "com.mifibar.draft.smsRecipient"
+        static let smsDraftBody = "com.mifibar.draft.smsBody"
+    }
+
+    private let defaults: UserDefaults
+    private let credentials: CredentialStoring
+    private let routerClient: RouterClient
+    private let ledgerStore: TrafficLedgerStore
+    private let routeMonitor: GatewayRouteMonitor
+    private let loginItems: LoginItemControlling
+
+    private struct ActiveCellRadioCache {
+        var identity: String
+        var primaryBand: String?
+        var fallbackBandToken: String?
+        var bandwidthToken: String?
+        var pciText: String
+        var qciLabel: String?
+        var modulationSummary: String?
+        var compactModulationText: String?
+        var modulationCapturedAt: Date?
+        var sinr: Double?
+        var sinrGrade: SignalGrade?
+        var sinrRsrpAtCapture: Double?
+        var sinrCapturedAt: Date?
+        var rsrq: Double?
+        var rsrqGrade: SignalGrade?
+        var rsrqRsrpAtCapture: Double?
+        var rsrqCapturedAt: Date?
+    }
+
+    private var lastRawStations: [RawStationEntry] = []
+    private var lastUserIpAddr: String = ""
+    private var lastActiveCellRadio: ActiveCellRadioCache?
+    private var lastObservedRouterIPs: [String] = []
+    private var sessionEpoch: UInt64 = 0
+
+    private var pollLoopTask: Task<Void, Never>?
+    private var toastDismissTask: Task<Void, Never>?
+    private var graceTimerTask: Task<Void, Never>?
+    private var graceDeadline: Date = .distantPast
+    @Published private var isInGracePeriod: Bool = false
+
+    // MARK: - Initializers
+
+    public convenience init() {
+        let defs = UserDefaults.standard
+        let creds = ClassicKeychainStore()
+        let client = RouterClient(credentials: creds)
+        let ledger = TrafficLedgerStore(defaults: defs)
+        let monitor = GatewayRouteMonitor()
+        self.init(
+            defaults: defs,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: ledger,
+            routeMonitor: monitor,
+            loginItems: SystemLoginItemController()
+        )
+    }
+
+    public init(
+        defaults: UserDefaults,
+        credentials: CredentialStoring,
+        routerClient: RouterClient,
+        ledgerStore: TrafficLedgerStore,
+        routeMonitor: GatewayRouteMonitor = GatewayRouteMonitor(),
+        loginItems: LoginItemControlling = InMemoryLoginItemController()
+    ) {
+        self.defaults = defaults
+        self.credentials = credentials
+        self.routerClient = routerClient
+        self.ledgerStore = ledgerStore
+        self.routeMonitor = routeMonitor
+        self.loginItems = loginItems
+
+        self.appearance = AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
+        self.presetAccent = PresetAccent(rawValue: defaults.string(forKey: Keys.presetAccent) ?? "") ?? .indigo
+        self.customAccentHex = defaults.string(forKey: Keys.customAccentHex)
+
+        if let storedIP = defaults.string(forKey: Keys.gatewayIP),
+           GatewayIPValidator.isValidRFC1918(storedIP) {
+            self.gatewayIP = storedIP
+        } else if let lastVerifiedIP = defaults.string(forKey: Keys.cachedSnapshotIP),
+                  GatewayIPValidator.isValidRFC1918(lastVerifiedIP) {
+            self.gatewayIP = lastVerifiedIP
+            defaults.set(lastVerifiedIP, forKey: Keys.gatewayIP)
+        } else {
+            self.gatewayIP = Self.defaultGatewayIP
+        }
+
+        if defaults.object(forKey: Keys.autoHide) == nil {
+            self.autoHideWhenDisconnected = false
+        } else {
+            self.autoHideWhenDisconnected = defaults.bool(forKey: Keys.autoHide)
+        }
+        self.launchAtLogin = (loginItems.status() == .enabled)
+
+        self.selectedTab = .overview
+        self.smsDraftRecipient = defaults.string(forKey: Keys.smsDraftRecipient) ?? ""
+        self.smsDraftBody = defaults.string(forKey: Keys.smsDraftBody) ?? ""
+
+        // Restore cached snapshot (with live speeds nil so UI displays `—` until first refresh)
+        if defaults.string(forKey: Keys.cachedSnapshotIP) == self.gatewayIP,
+           let data = defaults.data(forKey: Keys.cachedSnapshot),
+           var cached = try? JSONDecoder().decode(OverviewSnapshot.self, from: data) {
+            cached.downloadMbps = nil
+            cached.uploadMbps = nil
+            self.snapshot = cached
+        }
+    }
+
+    // MARK: - Computed State
+
+    public var isWriteLocked: Bool {
+        isWriteBusy
+    }
+
+    /// Transient-only bottom-left status text (empty in normal online state so there is zero static noise).
+    public var footerStatusText: String {
+        if let target = switchingTargetSim {
+            return "正在切换至 \(target.shortTitle)…"
+        }
+        if isWriteBusy {
+            return "正在执行操作…"
+        }
+        if isConnecting && !isOnline {
+            return "正在同步…"
+        }
+        if !isOnline {
+            return "未连接到设备"
+        }
+        return ""
+    }
+
+    public var shouldShowStatusItem: Bool {
+        !autoHideWhenDisconnected || isPopoverOpen || isWriteBusy || isInGracePeriod || isOnTargetNetwork
+    }
+
+    public var lastOfflineTrafficHint: String {
+        ledgerStore.lastOfflineHint(
+            supportedCards: supportedCards,
+            preferredSim: snapshot?.activeSim
+        )
+    }
+
+    /// Hardware-supported SIM slots reported by this F50 Pro (`is_support_psim` + `is_support_esim_cm/ct/cu`), persisted for offline Settings use.
+    public var supportedCards: [SimCardOption] {
+        if let cards = snapshot?.supportedCards, !cards.isEmpty {
+            return cards
+        }
+        if let saved = defaults.stringArray(forKey: Keys.supportedCards) {
+            let decoded = saved.compactMap(SimCardOption.init(rawValue:))
+            if !decoded.isEmpty {
+                return decoded
+            }
+        }
+        return SimCardOption.defaultSupportedCards
+    }
+
+    // MARK: - Lifecycle & Zero-Packet Network Monitoring
+
+    public func startMonitoring() {
+        isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+        lastObservedRouterIPs = routeMonitor.activeRouterIPs()
+
+        routeMonitor.onNetworkChange = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleNetworkEnvironmentChange()
+            }
+        }
+        routeMonitor.onWillSleep = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.sessionEpoch &+= 1
+                self.lastActiveCellRadio = nil
+                await self.routerClient.resetSession()
+            }
+        }
+        routeMonitor.onSleepOrWake = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.sessionEpoch &+= 1
+                self.lastActiveCellRadio = nil
+                self.hasPollFailedInCurrentEpoch = false
+                self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
+                self.isOnTargetNetwork = self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP)
+                await self.routerClient.resetSession()
+                if self.isPopoverOpen {
+                    await self.refreshNow()
+                }
+            }
+        }
+        routeMonitor.start()
+    }
+
+    private func handleNetworkEnvironmentChange() {
+        let reachable = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+        let currentRouters = routeMonitor.activeRouterIPs()
+        let routeChanged = (reachable != isOnTargetNetwork) || (currentRouters != lastObservedRouterIPs)
+        guard routeChanged else { return }
+
+        lastObservedRouterIPs = currentRouters
+        hasPollFailedInCurrentEpoch = false
+        if !isWriteBusy {
+            sessionEpoch &+= 1
+            lastActiveCellRadio = nil
+            Task { await routerClient.resetSession() }
+        }
+
+        if reachable {
+            cancelGracePeriod()
+            isOnTargetNetwork = true
+            if isPopoverOpen {
+                Task { await refreshNow() }
+            }
+        } else {
+            if isOnTargetNetwork {
+                // 10s debounce grace window on disconnect to prevent menu-bar flicker
+                extendGracePeriod(seconds: 10.0)
+            }
+            isOnTargetNetwork = false
+            isInitialBootstrapPending = false
+            if !isPopoverOpen {
+                isOnline = false
+            } else if !defaults.bool(forKey: Keys.gatewayManuallyPinned), !currentRouters.isEmpty {
+                Task { await refreshNow() }
+            }
+        }
+    }
+
+    private func cancelGracePeriod() {
+        graceTimerTask?.cancel()
+        graceTimerTask = nil
+        graceDeadline = .distantPast
+        isInGracePeriod = false
+    }
+
+    private func extendGracePeriod(seconds: TimeInterval) {
+        let clamped = max(1.0, seconds)
+        let candidateDeadline = Date().addingTimeInterval(clamped)
+        if isInGracePeriod && candidateDeadline <= graceDeadline {
+            return
+        }
+        graceTimerTask?.cancel()
+        graceDeadline = candidateDeadline
+        isInGracePeriod = true
+        graceTimerTask = Task { [weak self] in
+            let ns = UInt64(clamped * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.graceDeadline = .distantPast
+            self?.isInGracePeriod = false
+        }
+    }
+
+    public func popoverDidOpen() {
+        guard !isPopoverOpen else { return }
+        isPopoverOpen = true
+        syncLaunchAtLoginFromSystem()
+        isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+
+        if !isOnline {
+            if snapshot != nil {
+                var snap = snapshot
+                snap?.downloadMbps = nil
+                snap?.uploadMbps = nil
+                snapshot = snap
+            }
+            isInitialBootstrapPending = isOnTargetNetwork && snapshot != nil && !hasPollFailedInCurrentEpoch
+            isConnecting = true
+        } else {
+            isInitialBootstrapPending = false
+        }
+
+        startOpenPopoverPolling()
+    }
+
+    public func popoverDidClose() {
+        isPopoverOpen = false
+        isConnecting = false
+        isInitialBootstrapPending = false
+        // Immediately stop ALL read polling (closed panel = strictly 0 read requests!)
+        pollLoopTask?.cancel()
+        pollLoopTask = nil
+    }
+
+    private func startOpenPopoverPolling() {
+        pollLoopTask?.cancel()
+        pollLoopTask = Task { [weak self] in
+            guard let self = self else { return }
+            var tickIndex = 0
+            while !Task.isCancelled && self.isPopoverOpen {
+                let fetchAllDetails = (tickIndex % 2 == 0)
+                await self.performPollCycle(includeTabDetails: fetchAllDetails)
+                tickIndex &+= 1
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
+        }
+    }
+
+    public func refreshNow() async {
+        await performPollCycle(includeTabDetails: true)
+    }
+
+    private func performPollCycle(includeTabDetails: Bool) async {
+        let epoch = sessionEpoch
+        var ip = gatewayIP
+        if !isOnline {
+            isConnecting = true
+        }
+
+        do {
+            let parsed = try await fetchOverviewWithAutoDiscoveryIfNeeded(initialIP: ip, epoch: epoch)
+            ip = parsed.resolvedIP
+            guard epoch == sessionEpoch, ip == gatewayIP else {
+                if !isPopoverOpen { isConnecting = false }
+                return
+            }
+
+            let mergedSnap = mergeSameCellIdleRadio(
+                snapshot: parsed.result.snapshot,
+                cellIdentity: parsed.result.radioCellIdentity
+            )
+
+            isConnecting = false
+            isInitialBootstrapPending = false
+            hasPollFailedInCurrentEpoch = false
+            isOnline = true
+            isOnTargetNetwork = true
+            snapshot = mergedSnap
+            lastRawStations = parsed.result.rawStations
+            lastUserIpAddr = parsed.result.userIpAddr
+
+            // Cache snapshot & hardware-supported SIM slots for instant cold/offline open
+            defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+            if let encoded = try? JSONEncoder().encode(mergedSnap) {
+                defaults.set(encoded, forKey: Keys.cachedSnapshot)
+                defaults.set(ip, forKey: Keys.cachedSnapshotIP)
+            }
+
+            // Update local anti-reset traffic ledger
+            ledgerStore.ingestReading(
+                sim: mergedSnap.activeSim,
+                iccid: parsed.result.simIccid,
+                modemMainState: parsed.result.modemMainState,
+                isSwitchingSim: switchingTargetSim != nil,
+                rxBytes: parsed.result.rxBytes,
+                txBytes: parsed.result.txBytes,
+                monthlyTimeSeconds: parsed.result.monthlyTimeSeconds
+            )
+
+            // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
+            let localId = LocalNetworkInspector.activeIdentity()
+            if selectedTab == .devices || (includeTabDetails && onlineDevices.isEmpty) {
+                if let devResult = try? await routerClient.fetchDevicesAndAcl(
+                    ip: ip,
+                    rawStations: parsed.result.rawStations,
+                    userIpAddr: parsed.result.userIpAddr,
+                    localIdentity: localId
+                ), epoch == sessionEpoch {
+                    onlineDevices = devResult.online
+                    blockedDevices = devResult.blocked
+                    aclMode = devResult.acl.aclMode.isEmpty ? "2" : devResult.acl.aclMode
+                }
+            } else {
+                // Keep online device count fresh from overview's `station_list` without extra requests
+                onlineDevices = TelemetryParser.parseConnectedDevices(
+                    stations: parsed.result.rawStations,
+                    hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
+                    userIpAddr: parsed.result.userIpAddr,
+                    localIPv4s: localId.ipv4Addresses,
+                    localMacsLower: localId.macAddressesLower
+                )
+            }
+
+            let localUnreadCount = smsItems.filter { $0.tag == .unread }.count
+            let smsNeedsSync = (smsItems.isEmpty && mergedSnap.unreadSmsCount > 0)
+                || (!smsItems.isEmpty && localUnreadCount != mergedSnap.unreadSmsCount)
+            if selectedTab == .sms || (includeTabDetails && smsNeedsSync) {
+                if let smsResult = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
+                    smsItems = smsResult.items
+                    smsUsedCount = smsResult.used
+                    smsTotalCapacity = smsResult.total
+                }
+            }
+        } catch {
+            guard epoch == sessionEpoch else {
+                if !isPopoverOpen {
+                    isConnecting = false
+                    isInitialBootstrapPending = false
+                }
+                return
+            }
+            isConnecting = false
+            isInitialBootstrapPending = false
+            // During active SIM switch (~15-30s), brief poll hiccups are expected; don't drop UI to offline screen
+            if switchingTargetSim == nil {
+                hasPollFailedInCurrentEpoch = true
+                isOnline = false
+                lastActiveCellRadio = nil
+            }
+        }
+    }
+
+    /// Probes `initialIP` first when it is reachable on an active subnet; if unreachable or not `MU3356` and the user
+    /// has not manually pinned a custom IP in Settings, probes active physical/USB `SCDynamicStore` router IPs via
+    /// unauthenticated `fetchOverview` and adopts the first verified `MU3356` gateway.
+    private func fetchOverviewWithAutoDiscoveryIfNeeded(
+        initialIP: String,
+        epoch: UInt64
+    ) async throws -> (resolvedIP: String, result: ParsedOverviewResult) {
+        let isPinned = defaults.bool(forKey: Keys.gatewayManuallyPinned)
+        if isPinned || switchingTargetSim != nil {
+            let res = try await routerClient.fetchOverview(ip: initialIP)
+            return (initialIP, res)
+        }
+
+        let candidates: [String] = {
+            let activeRouters = routeMonitor.activeRouterIPs().filter { $0 != initialIP }
+            guard !activeRouters.isEmpty else { return [initialIP] }
+            if routeMonitor.checkReachable(gatewayIP: initialIP) {
+                return [initialIP] + activeRouters
+            } else {
+                // Skip waiting for an unreachable default subnet timeout when an active router gateway is present!
+                return activeRouters + [initialIP]
+            }
+        }()
+
+        var lastError: Error?
+        for candidate in candidates {
+            guard epoch == sessionEpoch else { throw CancellationError() }
+            do {
+                let res = try await routerClient.fetchOverview(ip: candidate)
+                if candidate != self.gatewayIP, epoch == sessionEpoch {
+                    resetGatewayRuntimeState()
+                    await routerClient.resetSession()
+                    self.gatewayIP = candidate
+                    defaults.set(candidate, forKey: Keys.gatewayIP)
+                    self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: candidate)
+                }
+                return (candidate, res)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? RouterClientError.networkFailure("无法连接 \(initialIP)")
+    }
+
+    private func resetGatewayRuntimeState() {
+        isOnline = false
+        isConnecting = false
+        isInitialBootstrapPending = false
+        hasPollFailedInCurrentEpoch = false
+        snapshot = nil
+        onlineDevices = []
+        blockedDevices = []
+        aclMode = "2"
+        smsItems = []
+        smsUsedCount = 0
+        smsTotalCapacity = 150
+        lastRawStations = []
+        lastUserIpAddr = ""
+        lastActiveCellRadio = nil
+        bannerText = nil
+    }
+
+    private static func splitBandSummary(_ summary: String) -> (band: String?, bw: String?) {
+        guard !summary.isEmpty, summary != "—" else { return (nil, nil) }
+        let parts = summary.components(separatedBy: " · ")
+        if parts.count == 2 {
+            return (parts[0], parts[1])
+        }
+        return (summary, nil)
+    }
+
+    /// Extracts the base PCell (and NSA PSCell) band combo from `bandToken` without secondary CA SCells.
+    private static func baseAnchorBandCombo(from bandToken: String?, primaryBand: String?) -> String? {
+        guard let token = bandToken, !token.isEmpty else {
+            return primaryBand
+        }
+        let parts = token.split(separator: "+").map(String.init)
+        let firstLte = parts.first { $0.hasPrefix("B") }
+        let firstNr = parts.first { $0.hasPrefix("N") }
+        switch (firstLte, firstNr) {
+        case let (lte?, nr?):
+            return "\(lte)+\(nr)"
+        case let (lte?, nil):
+            return lte
+        case let (nil, nr?):
+            return nr
+        case (nil, nil):
+            return primaryBand ?? token
+        }
+    }
+
+    /// Smooths out F50 Pro 5G RRC-Idle telemetry drops (`Nr_band_widths`, `Nr_pci`, `Nr_snr`, `nr_rsrq` -> `""`)
+    /// strictly while camped on the exact same `(sim, badge, cellId, arfcn)`.
+    /// Caches PCell bandwidth separately from transient CA SCell tokens so deactivated SCells never linger in RRC Idle.
+    private func mergeSameCellIdleRadio(
+        snapshot incoming: OverviewSnapshot,
+        cellIdentity: String?
+    ) -> OverviewSnapshot {
+        guard let identity = cellIdentity, incoming.networkBadge != "无服务" else {
+            lastActiveCellRadio = nil
+            return incoming
+        }
+
+        let now = Date()
+        let (inBand, inBw) = Self.splitBandSummary(incoming.bandSummary)
+        var merged = incoming
+
+        if let cache = lastActiveCellRadio, cache.identity == identity {
+            if merged.primaryBand == nil {
+                merged.primaryBand = cache.primaryBand
+            }
+            if inBand == nil, let fallbackBand = cache.fallbackBandToken {
+                if let bw = cache.bandwidthToken {
+                    merged.bandSummary = "\(fallbackBand) · \(bw)"
+                } else {
+                    merged.bandSummary = fallbackBand
+                }
+            } else if let liveBand = inBand, inBw == nil, let bw = cache.bandwidthToken {
+                merged.bandSummary = "\(liveBand) · \(bw)"
+            }
+            if merged.pciText == "PCI —" && cache.pciText != "PCI —" {
+                merged.pciText = cache.pciText
+            }
+            if merged.qciLabel == nil, let cachedQci = cache.qciLabel {
+                merged.qciLabel = cachedQci
+            }
+            if let modAt = cache.modulationCapturedAt,
+               now.timeIntervalSince(modAt) <= 60.0 {
+                if merged.compactModulationText == nil, let cachedMod = cache.compactModulationText {
+                    merged.compactModulationText = cachedMod
+                }
+                if (merged.modulationSummary == "调制 —" || merged.modulationSummary.isEmpty),
+                   let cachedSummary = cache.modulationSummary {
+                    merged.modulationSummary = cachedSummary
+                }
+            }
+
+            if merged.sinr == nil,
+               let cachedSinr = cache.sinr,
+               let capturedAt = cache.sinrCapturedAt,
+               now.timeIntervalSince(capturedAt) <= 60.0 {
+                let driftOk = (merged.rsrp == nil || cache.sinrRsrpAtCapture == nil)
+                    || abs(merged.rsrp! - cache.sinrRsrpAtCapture!) <= 10.0
+                if driftOk {
+                    merged.sinr = cachedSinr
+                    merged.sinrGrade = cache.sinrGrade
+                }
+            }
+
+            if merged.rsrq == nil,
+               let cachedRsrq = cache.rsrq,
+               let capturedAt = cache.rsrqCapturedAt,
+               now.timeIntervalSince(capturedAt) <= 60.0 {
+                let driftOk = (merged.rsrp == nil || cache.rsrqRsrpAtCapture == nil)
+                    || abs(merged.rsrp! - cache.rsrqRsrpAtCapture!) <= 10.0
+                if driftOk {
+                    merged.rsrq = cachedRsrq
+                    merged.rsrqGrade = cache.rsrqGrade
+                }
+            }
+
+            // Refresh cache fields independently from genuine live values only
+            var updated = cache
+            if let livePrimary = incoming.primaryBand {
+                updated.primaryBand = livePrimary
+            }
+            if let anchorCombo = Self.baseAnchorBandCombo(from: inBand, primaryBand: incoming.primaryBand) {
+                if incoming.networkBadge == "5G NSA",
+                   !anchorCombo.contains("+"),
+                   let prevCombo = cache.fallbackBandToken,
+                   prevCombo.contains("+") {
+                    updated.fallbackBandToken = prevCombo
+                    if let prevPrimary = cache.primaryBand, prevPrimary.hasPrefix("N") {
+                        updated.primaryBand = prevPrimary
+                        merged.primaryBand = prevPrimary
+                    }
+                    if inBw == nil, let bw = cache.bandwidthToken {
+                        merged.bandSummary = "\(prevCombo) · \(bw)"
+                    } else if inBw == nil {
+                        merged.bandSummary = prevCombo
+                    }
+                } else {
+                    updated.fallbackBandToken = anchorCombo
+                }
+            }
+            if let liveBw = inBw {
+                updated.bandwidthToken = liveBw
+            }
+            if incoming.pciText != "PCI —" {
+                updated.pciText = incoming.pciText
+            }
+            if let qci = incoming.qciLabel {
+                updated.qciLabel = qci
+            }
+            if let mod = incoming.compactModulationText {
+                updated.compactModulationText = mod
+                updated.modulationSummary = incoming.modulationSummary
+                updated.modulationCapturedAt = now
+            }
+            if let s = incoming.sinr {
+                updated.sinr = s
+                updated.sinrGrade = incoming.sinrGrade
+                updated.sinrRsrpAtCapture = incoming.rsrp
+                updated.sinrCapturedAt = now
+            }
+            if let q = incoming.rsrq {
+                updated.rsrq = q
+                updated.rsrqGrade = incoming.rsrqGrade
+                updated.rsrqRsrpAtCapture = incoming.rsrp
+                updated.rsrqCapturedAt = now
+            }
+            lastActiveCellRadio = updated
+        } else {
+            lastActiveCellRadio = ActiveCellRadioCache(
+                identity: identity,
+                primaryBand: incoming.primaryBand,
+                fallbackBandToken: Self.baseAnchorBandCombo(from: inBand, primaryBand: incoming.primaryBand),
+                bandwidthToken: inBw,
+                pciText: incoming.pciText,
+                qciLabel: incoming.qciLabel,
+                modulationSummary: incoming.compactModulationText != nil ? incoming.modulationSummary : nil,
+                compactModulationText: incoming.compactModulationText,
+                modulationCapturedAt: incoming.compactModulationText != nil ? now : nil,
+                sinr: incoming.sinr,
+                sinrGrade: incoming.sinrGrade,
+                sinrRsrpAtCapture: incoming.sinr != nil ? incoming.rsrp : nil,
+                sinrCapturedAt: incoming.sinr != nil ? now : nil,
+                rsrq: incoming.rsrq,
+                rsrqGrade: incoming.rsrqGrade,
+                rsrqRsrpAtCapture: incoming.rsrq != nil ? incoming.rsrp : nil,
+                rsrqCapturedAt: incoming.rsrq != nil ? now : nil
+            )
+        }
+
+        return merged
+    }
+
+    private func refreshActiveTabDetails() async {
+        guard isOnline else { return }
+        let ip = gatewayIP
+        let epoch = sessionEpoch
+        switch selectedTab {
+        case .devices:
+            let localId = LocalNetworkInspector.activeIdentity()
+            if let res = try? await routerClient.fetchDevicesAndAcl(
+                ip: ip,
+                rawStations: lastRawStations,
+                userIpAddr: lastUserIpAddr,
+                localIdentity: localId
+            ), epoch == sessionEpoch {
+                onlineDevices = res.online
+                blockedDevices = res.blocked
+                aclMode = res.acl.aclMode.isEmpty ? "2" : res.acl.aclMode
+            }
+        case .sms:
+            if let res = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
+                smsItems = res.items
+                smsUsedCount = res.used
+                smsTotalCapacity = res.total
+            }
+        case .overview, .sim:
+            break
+        }
+    }
+
+    public func openWebAdmin() {
+        guard GatewayIPValidator.isValidRFC1918(gatewayIP),
+              let url = URL(string: "http://\(gatewayIP)") else {
+            showToast("当前网关地址无效")
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func showToast(
+        _ message: String,
+        openSettingsAction: Bool = false,
+        durationSeconds: TimeInterval? = nil
+    ) {
+        toastDismissTask?.cancel()
+        toastShowsOpenSettings = openSettingsAction
+        toastText = message
+        let seconds = durationSeconds ?? (openSettingsAction ? 4.5 : 2.8)
+        let ns = UInt64(max(1.0, seconds) * 1_000_000_000)
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.toastText = nil
+            self?.toastShowsOpenSettings = false
+        }
+    }
+
+    public func clearConnectionFeedback() {
+        connectionFeedbackText = nil
+        connectionFeedbackIsError = false
+    }
+
+    public func dismissBanner() {
+        bannerText = nil
+    }
+
+    // MARK: - Appearance & Preferences
+
+    public func setAppearance(_ mode: AppAppearance) {
+        appearance = mode
+        defaults.set(mode.rawValue, forKey: Keys.appearance)
+    }
+
+    public func selectPresetAccent(_ accent: PresetAccent) {
+        presetAccent = accent
+        customAccentHex = nil
+        defaults.set(accent.rawValue, forKey: Keys.presetAccent)
+        defaults.removeObject(forKey: Keys.customAccentHex)
+    }
+
+    public func selectCustomAccent(hex: String) {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let formatted = cleaned.hasPrefix("#") ? cleaned.uppercased() : "#\(cleaned.uppercased())"
+        customAccentHex = formatted
+        defaults.set(formatted, forKey: Keys.customAccentHex)
+    }
+
+    /// Reconciles `launchAtLogin` against macOS Login Items (`0` writes to `SMAppService`; never mutates `autoHideWhenDisconnected`).
+    public func syncLaunchAtLoginFromSystem() {
+        switch loginItems.status() {
+        case .enabled:
+            needsLoginItemApproval = false
+            if !launchAtLogin {
+                launchAtLogin = true
+            }
+        case .notRegistered:
+            needsLoginItemApproval = false
+            if launchAtLogin {
+                launchAtLogin = false
+            }
+        case .requiresApproval:
+            if launchAtLogin {
+                launchAtLogin = false
+            }
+        case .notFound:
+            break
+        }
+    }
+
+    @discardableResult
+    public func setLaunchAtLogin(_ enabled: Bool) -> Bool {
+        if enabled {
+            if loginItems.isTranslocatedOrReadOnlyVolume {
+                launchAtLogin = false
+                launchAtLoginSyncRevision &+= 1
+                showToast("请先将 MiFiBar 移入「应用程序」文件夹后再开启开机自启")
+                return false
+            }
+
+            var regError: NSError?
+            if loginItems.status() != .enabled {
+                do {
+                    try loginItems.register()
+                } catch {
+                    let nsErr = error as NSError
+                    // `kSMErrorAlreadyRegistered == 12` can occur after overwriting an ad-hoc signed `.app` bundle;
+                    // unregister stale BTM entry once and re-register cleanly.
+                    if nsErr.code == 12 && loginItems.status() != .enabled {
+                        try? loginItems.unregister()
+                        do {
+                            try loginItems.register()
+                            regError = nil
+                        } catch {
+                            regError = error as NSError
+                        }
+                    } else {
+                        regError = nsErr
+                    }
+                }
+            }
+
+            let postStatus = loginItems.status()
+            if postStatus == .enabled || (postStatus == .notFound && regError == nil) {
+                needsLoginItemApproval = false
+                launchAtLogin = true
+                return true
+            } else {
+                launchAtLogin = false
+                launchAtLoginSyncRevision &+= 1
+                if postStatus == .requiresApproval || regError?.code == 11 {
+                    needsLoginItemApproval = true
+                } else {
+                    needsLoginItemApproval = false
+                    let detail = regError?.localizedDescription ?? "系统未允许注册登录项"
+                    showToast("无法开启登录时自动启动：\(detail)")
+                }
+                return false
+            }
+        } else {
+            try? loginItems.unregister()
+            if loginItems.status() != .enabled {
+                launchAtLogin = false
+                needsLoginItemApproval = false
+                return true
+            } else {
+                launchAtLogin = true
+                launchAtLoginSyncRevision &+= 1
+                showToast("无法取消开机登录项，请在系统设置中移除")
+                return false
+            }
+        }
+    }
+
+    public func dismissLoginItemApprovalBanner() {
+        needsLoginItemApproval = false
+        if loginItems.status() == .requiresApproval {
+            try? loginItems.unregister()
+        }
+    }
+
+    public func setAutoHide(_ enabled: Bool) {
+        if enabled {
+            autoHideWhenDisconnected = true
+            defaults.set(true, forKey: Keys.autoHide)
+            isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+            if !isOnTargetNetwork {
+                showToast("当前未连接设备，关闭面板后图标将自动隐藏")
+            }
+        } else {
+            cancelGracePeriod()
+            autoHideWhenDisconnected = false
+            defaults.set(false, forKey: Keys.autoHide)
+        }
+    }
+
+    public func openLoginItemsSystemSettings() {
+        loginItems.openSystemSettingsLoginItems()
+    }
+
+    // MARK: - Quota & Ledger (1 GB = 1024^3 bytes)
+
+    public var preferredQuotaSim: SimCardOption {
+        let cards = supportedCards
+        if let active = snapshot?.activeSim, cards.contains(active) {
+            return active
+        }
+        if let recorded = ledgerStore.recordedLastActiveSim, cards.contains(recorded) {
+            return recorded
+        }
+        if let withRecord = cards.first(where: { ledgerStore.hasRecord(for: $0) }) {
+            return withRecord
+        }
+        return cards.contains(.sim2) ? .sim2 : (cards.first ?? .sim2)
+    }
+
+    public func trafficSummary(for card: SimCardOption?) -> SimTrafficSummary {
+        let target = card ?? preferredQuotaSim
+        let isLiveActive = (isOnline && snapshot?.activeSim == target)
+        let liveRaw = isLiveActive ? snapshot?.deviceRawUsedBytes : nil
+        return ledgerStore.summary(for: target, liveDeviceRawBytes: liveRaw)
+    }
+
+    public var totalTrafficUsedGB: Double {
+        ledgerStore.totalCurrentCycleUsedGB(supportedCards: supportedCards)
+    }
+
+    public func saveLocalQuota(for card: SimCardOption, quotaGB: Double, resetDay: Int) {
+        let clampedDay = min(28, max(1, resetDay))
+        let cleanQuota = quotaGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, quotaGB)) : 0
+        ledgerStore.saveQuota(for: card, quotaGB: cleanQuota, resetDay: clampedDay)
+        objectWillChange.send()
+        if cleanQuota > 0 {
+            let qText = cleanQuota.rounded() == cleanQuota ? "\(Int(cleanQuota))" : String(format: "%.1f", cleanQuota)
+            showToast("已保存 \(card.shortTitle) 套餐：\(qText) GB，每月 \(clampedDay) 日清零")
+        } else {
+            showToast("已将 \(card.shortTitle) 设为不限套餐（每月 \(clampedDay) 日清零）")
+        }
+    }
+
+    public func calibrateLocalUsage(for card: SimCardOption, usedGB: Double) {
+        let cleanUsed = usedGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, usedGB)) : 0
+        let isActive = isOnline && (snapshot?.activeSim == card)
+        ledgerStore.calibrateUsage(
+            for: card,
+            usedGB: cleanUsed,
+            currentOnlineRawBytes: isActive ? snapshot?.deviceRawUsedBytes : nil,
+            isCurrentlyActiveCard: isActive
+        )
+        objectWillChange.send()
+        showToast(String(format: "已将 %@ 本月已用校准为 %.2f GB", card.shortTitle, cleanUsed))
+    }
+
+    public func resetLocalUsage(for card: SimCardOption) {
+        let isActive = isOnline && (snapshot?.activeSim == card)
+        ledgerStore.resetUsage(
+            for: card,
+            currentOnlineRawBytes: isActive ? snapshot?.deviceRawUsedBytes : nil,
+            isCurrentlyActiveCard: isActive
+        )
+        objectWillChange.send()
+        showToast("已归零 \(card.shortTitle) 本地流量统计")
+    }
+
+    // MARK: - Connection & OTA Guard
+
+    public func hasSavedPassword(for ip: String) -> Bool {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GatewayIPValidator.isValidRFC1918(trimmed) else { return false }
+        return credentials.hasPassword(for: trimmed)
+    }
+
+    public func saveAndTestConnection(gatewayIP newIPRaw: String, password: String?) async -> Bool {
+        let trimmedIP = newIPRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GatewayIPValidator.isValidRFC1918(trimmedIP) else {
+            let msg = RouterClientError.invalidGatewayIP.localizedDescription
+            connectionFeedbackIsError = true
+            connectionFeedbackText = msg
+            return false
+        }
+
+        let ipChanged = (trimmedIP != self.gatewayIP)
+        // Preserve leading/trailing spaces in passwords; only strip stray newline characters.
+        let cleanedPwd = password?.trimmingCharacters(in: .newlines)
+        let hasNewPwd = (cleanedPwd?.isEmpty == false)
+
+        if ipChanged {
+            sessionEpoch &+= 1
+            resetGatewayRuntimeState()
+            await routerClient.resetSession()
+            self.gatewayIP = trimmedIP
+            self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: trimmedIP)
+            if autoHideWhenDisconnected && !self.isOnTargetNetwork {
+                extendGracePeriod(seconds: 10.0)
+            }
+            defaults.set(true, forKey: Keys.gatewayManuallyPinned)
+        }
+        defaults.set(trimmedIP, forKey: Keys.gatewayIP)
+
+        do {
+            // Verify target is genuinely MU3356 BEFORE saving or sending password
+            let parsed = try await routerClient.verifyGatewayAndOptionalAuth(
+                ip: trimmedIP,
+                explicitPassword: hasNewPwd ? cleanedPwd : nil
+            )
+            if hasNewPwd, let pwd = cleanedPwd {
+                try credentials.savePassword(pwd, for: trimmedIP)
+                await routerClient.clearRejectedLatch(for: trimmedIP)
+            }
+            snapshot = parsed.snapshot
+            defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+            isOnline = true
+            isConnecting = false
+            bannerText = nil
+            await refreshNow()
+
+            let successMsg = hasNewPwd ? "密码验证通过并已保存" : "网关连接验证通过 (MU3356)"
+            connectionFeedbackIsError = false
+            connectionFeedbackText = successMsg
+            return true
+        } catch {
+            // Keep Settings connection test errors inside Settings; never pollute main dashboard `bannerText`.
+            let errMsg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            connectionFeedbackIsError = true
+            connectionFeedbackText = errMsg
+            return false
+        }
+    }
+
+    public func clearSavedPassword(for targetIP: String? = nil) {
+        let ip = (targetIP ?? gatewayIP).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return }
+        credentials.deletePassword(for: ip)
+        bannerText = nil
+        connectionFeedbackText = nil
+        connectionFeedbackIsError = false
+        let isCurrent = (ip == gatewayIP)
+        let client = routerClient
+        Task {
+            await client.clearRejectedLatch(for: ip)
+            if isCurrent {
+                await client.resetSession()
+            }
+        }
+        objectWillChange.send()
+        showToast("已清除 \(ip) 保存的管理密码")
+    }
+
+    // MARK: - Router Write Actions (Bounded Unstructured Tasks Survive Popover Close)
+
+    private func runProtectedWrite(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+        guard !isWriteLocked else {
+            throw RouterClientError.writeRejected("正在执行上一项操作，请稍候")
+        }
+
+        isWriteBusy = true
+        extendGracePeriod(seconds: 45.0)
+        defer {
+            isWriteBusy = false
+            extendGracePeriod(seconds: 15.0)
+        }
+
+        // Run inside an unstructured Task so closing the popover never aborts an in-flight POST/poll
+        let task = Task {
+            try await operation()
+        }
+        try await task.value
+        if bannerText != nil {
+            bannerText = nil
+        }
+    }
+
+    private func handleWriteError(_ error: Error) {
+        let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        switch error {
+        case RouterClientError.missingPassword:
+            showToast("请先填写后台管理密码", openSettingsAction: !isSettingsOpen)
+        case RouterClientError.badPassword, RouterClientError.badPasswordRepeated:
+            showToast("密码已修改，请在设置中更新", openSettingsAction: !isSettingsOpen)
+        case RouterClientError.duplicateUser:
+            showToast("网页后台正在登录使用中，请退出网页后再操作", durationSeconds: 3.8)
+        case RouterClientError.simSlotEmpty, RouterClientError.simPinRequired:
+            showToast(msg, durationSeconds: 4.0)
+        default:
+            showToast(msg)
+        }
+    }
+
+    public func renameDevice(_ device: ConnectedDevice, to newName: String) async -> Bool {
+        let validName: String
+        switch DeviceNameValidator.validate(newName) {
+        case .success(let v):
+            validName = v
+        case .failure(let err):
+            showToast(err.localizedDescription)
+            return false
+        }
+
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            try await runProtectedWrite {
+                try await client.renameDevice(ip: ip, wireMac: device.wireMac, newName: validName)
+            }
+            if let idx = onlineDevices.firstIndex(where: { $0.id == device.id }) {
+                onlineDevices[idx].name = validName
+            }
+            await refreshActiveTabDetails()
+            showToast("已重命名为「\(validName)」")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func blockDevice(_ device: ConnectedDevice) async -> Bool {
+        if device.isSelf {
+            showToast(RouterClientError.selfBlockForbidden.localizedDescription)
+            return false
+        }
+        let ip = gatewayIP
+        let userIp = lastUserIpAddr
+        let localId = LocalNetworkInspector.activeIdentity()
+        let client = routerClient
+
+        do {
+            try await runProtectedWrite {
+                try await client.blockDevice(ip: ip, device: device, userIpAddr: userIp, localIdentity: localId)
+            }
+            await refreshNow()
+            await refreshActiveTabDetails()
+            showToast("已将「\(device.name)」加入黑名单")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func unblockDevice(_ device: BlockedDevice) async -> Bool {
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            try await runProtectedWrite {
+                try await client.unblockDevice(ip: ip, wireMac: device.wireMac)
+            }
+            await refreshNow()
+            await refreshActiveTabDetails()
+            showToast("已将「\(device.name)」移出黑名单")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func markSmsRead(_ item: SmsItem) async {
+        guard item.tag == .unread, !isWriteLocked else { return }
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            try await runProtectedWrite {
+                try await client.markSmsRead(ip: ip, id: item.id)
+            }
+            if let idx = smsItems.firstIndex(where: { $0.id == item.id }) {
+                smsItems[idx].tag = .read
+            }
+            if let snap = snapshot, snap.unreadSmsCount > 0 {
+                snapshot?.unreadSmsCount = max(0, snap.unreadSmsCount - 1)
+            }
+            showToast("已标记为已读")
+        } catch {
+            handleWriteError(error)
+        }
+    }
+
+    public func copyOtp(_ item: SmsItem, code: String) async {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(code, forType: .string)
+
+        // Only fire `SET_MSG_READ` when SMS is unread (`tag == 1`), write is unlocked, and password is saved
+        guard item.tag == .unread, !isWriteLocked, hasSavedPassword(for: gatewayIP) else {
+            showToast("已复制验证码 \(code)")
+            return
+        }
+
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            try await runProtectedWrite {
+                try await client.markSmsRead(ip: ip, id: item.id)
+            }
+            if let idx = smsItems.firstIndex(where: { $0.id == item.id }) {
+                smsItems[idx].tag = .read
+            }
+            if let snap = snapshot, snap.unreadSmsCount > 0 {
+                snapshot?.unreadSmsCount = max(0, snap.unreadSmsCount - 1)
+            }
+            showToast("已复制验证码 \(code) 并同步标已读")
+        } catch {
+            showToast("已复制验证码 \(code)")
+        }
+    }
+
+    public func deleteSms(_ item: SmsItem) async -> Bool {
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            try await runProtectedWrite {
+                try await client.deleteSms(ip: ip, id: item.id)
+            }
+            smsItems.removeAll { $0.id == item.id }
+            smsUsedCount = max(0, smsUsedCount - 1)
+            if item.tag == .unread, let snap = snapshot, snap.unreadSmsCount > 0 {
+                snapshot?.unreadSmsCount = max(0, snap.unreadSmsCount - 1)
+            }
+            showToast("已删除短信")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func sendSms(to recipient: String, body: String) async -> Bool {
+        let activeSim = snapshot?.activeSim
+        let used = smsUsedCount
+        let total = smsTotalCapacity
+        let ip = gatewayIP
+        let client = routerClient
+
+        do {
+            try await runProtectedWrite {
+                try await client.sendSms(
+                    ip: ip,
+                    recipient: recipient,
+                    body: body,
+                    activeSim: activeSim,
+                    smsUsed: used,
+                    smsTotal: total
+                )
+            }
+            // Clear draft ONLY after confirmed send (`sms_cmd_status_result == "3"`)
+            smsDraftRecipient = ""
+            smsDraftBody = ""
+            await refreshNow()
+            await refreshActiveTabDetails()
+            showToast("短信已发送至 \(recipient.trimmingCharacters(in: .whitespacesAndNewlines))")
+            return true
+        } catch {
+            // Refresh SMS list even on failure because firmware writes `tag=3` failed record into NV
+            await refreshActiveTabDetails()
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func switchSim(to target: SimCardOption) async -> Bool {
+        if snapshot?.activeSim == target {
+            return true
+        }
+        guard !isWriteLocked else {
+            showToast("正在执行操作，请稍候")
+            return false
+        }
+
+        isWriteBusy = true
+        switchingTargetSim = target
+        lastActiveCellRadio = nil
+        extendGracePeriod(seconds: 60.0)
+
+        let ip = gatewayIP
+        let client = routerClient
+
+        defer {
+            switchingTargetSim = nil
+            isWriteBusy = false
+            extendGracePeriod(seconds: 15.0)
+        }
+
+        do {
+            let task = Task {
+                try await client.switchSim(ip: ip, target: target)
+            }
+            try await task.value
+            switchingTargetSim = nil
+            bannerText = nil
+            await refreshNow()
+            showToast("已切换至 \(target.shortTitle)")
+            return true
+        } catch {
+            switchingTargetSim = nil
+            await refreshNow()
+            handleWriteError(error)
+            return false
+        }
+    }
+}

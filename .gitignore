@@ -1,0 +1,13 @@
+.DS_Store
+._*
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+dist/
+*.app/
+*.zip
+*.dmg
+.venv/
+.vscode/
+.idea/

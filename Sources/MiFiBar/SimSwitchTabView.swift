@@ -1,0 +1,308 @@
+import MiFiBarCore
+import SwiftUI
+
+struct SimSwitchTabView: View {
+    @ObservedObject var viewModel: MiFiViewModel
+    @Environment(\.magpieTheme) private var theme
+
+    @State private var pendingCard: SimCardOption?
+
+    var body: some View {
+        let snap = viewModel.snapshot
+        let activeSim = snap?.activeSim
+        let supported = Set(viewModel.supportedCards)
+        let physicalCards = [SimCardOption.sim1, .sim2].filter { supported.contains($0) }
+        let esimCards = [SimCardOption.esimCM, .esimCT, .esimCU].filter { supported.contains($0) }
+
+        MagpieScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if !physicalCards.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("实体 SIM 卡槽")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.muted)
+
+                        HStack(spacing: 8) {
+                            ForEach(physicalCards) { card in
+                                simCardButton(card: card, activeSim: activeSim, snap: snap)
+                            }
+                        }
+                    }
+                }
+
+                if !esimCards.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(esimCards.count >= 3 ? "内置官方三网 eSIM" : "内置官方流量 eSIM")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.muted)
+
+                        HStack(spacing: 8) {
+                            ForEach(esimCards) { card in
+                                simCardButton(card: card, activeSim: activeSim, snap: snap)
+                            }
+                        }
+                    }
+                }
+
+                if snap?.isDualSimSmartSwitchOn == true && activeSim?.isBuiltInESIM == true {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.accent)
+                        Text("网页后台已开启「智能切卡」，无信号或未激活时可能自动切回另一张卡")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(theme.accentSoft)
+                    )
+                }
+
+                if let switchingTarget = viewModel.switchingTargetSim {
+                    switchingProgressBox(target: switchingTarget)
+                } else if let target = pendingCard {
+                    confirmSwitchBox(target: target)
+                } else {
+                    idleConnectionBox(snap: snap)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: viewModel.switchingTargetSim) { newVal in
+            if newVal != nil {
+                pendingCard = nil
+            }
+        }
+        .onChange(of: activeSim) { newActive in
+            if let newActive, pendingCard == newActive {
+                pendingCard = nil
+            }
+        }
+    }
+
+    private func simCardButton(
+        card: SimCardOption,
+        activeSim: SimCardOption?,
+        snap: OverviewSnapshot?
+    ) -> some View {
+        let isCurrent = (card == activeSim)
+        let isPending = (card == pendingCard) && !isCurrent
+        let traffic = viewModel.trafficSummary(for: card)
+
+        let subtitle: String = {
+            if isCurrent, let snap {
+                let carrier = snap.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !carrier.isEmpty {
+                    return "\(carrier) · \(snap.networkBadge)"
+                }
+                return snap.networkBadge
+            }
+            return card.isBuiltInESIM ? "纯流量通道" : "支持收发短信"
+        }()
+
+        let usageColor: Color = traffic.isOverQuota ? theme.red : theme.muted
+
+        let borderColor: Color = {
+            if isCurrent { return theme.accent }
+            if isPending { return theme.orange.opacity(0.65) }
+            return theme.border
+        }()
+
+        return Button {
+            handleSelect(card: card, activeSim: activeSim)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Text(card.shortTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(isCurrent ? theme.accent : theme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 2)
+                    if isCurrent {
+                        Text("当前")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(theme.onAccent)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(theme.accent)
+                            )
+                    }
+                }
+                .frame(minHeight: 18)
+
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Text(formatCardTraffic(traffic))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundColor(usageColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isCurrent ? theme.accentSoft : theme.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func formatCardTraffic(_ traffic: SimTrafficSummary) -> String {
+        let usedText = traffic.usedGB >= 1000
+            ? String(format: "%.1f", traffic.usedGB)
+            : String(format: "%.2f", traffic.usedGB)
+        if traffic.quotaGB > 0 {
+            let quotaText = abs(traffic.quotaGB.rounded() - traffic.quotaGB) < 0.001
+                ? String(format: "%.0f", traffic.quotaGB)
+                : String(format: "%.1f", traffic.quotaGB)
+            return "已用 \(usedText) / \(quotaText) GB"
+        }
+        return "本月已用 \(usedText) GB"
+    }
+
+    private func switchingProgressBox(target: SimCardOption) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(theme.accent)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("正在切换至 \(target.shortTitle)…")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.text)
+                Text("预计 15～30 秒，收起面板也会持续跟踪进度，请勿断电。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.accentSoft)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.accentBorder, lineWidth: 1)
+        )
+    }
+
+    private func confirmSwitchBox(target: SimCardOption) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("确认切换至 \(target.fullTitle)？")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(theme.text)
+
+            Text("切换将中断当前网络连接约 15～30 秒，完成后自动重连。")
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.muted)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Spacer()
+                Button {
+                    pendingCard = nil
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.text)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .magpieCard(cornerRadius: 8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let chosen = target
+                    pendingCard = nil
+                    Task {
+                        _ = await viewModel.switchSim(to: chosen)
+                    }
+                } label: {
+                    Text(viewModel.isWriteBusy ? "切换中…" : "确认切卡")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.onAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.accent)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isWriteLocked)
+                .opacity(viewModel.isWriteLocked ? 0.5 : 1.0)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(theme.orange.opacity(0.10))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func idleConnectionBox(snap: OverviewSnapshot?) -> some View {
+        let status = snap?.pppStatusText ?? "未连接"
+        let connected = snap?.isConnected == true
+
+        return HStack {
+            Text("当前联网状态")
+                .font(.system(size: 12))
+                .foregroundColor(theme.muted)
+            Spacer()
+            Text(status)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(connected ? theme.green : theme.muted)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    private func handleSelect(card: SimCardOption, activeSim: SimCardOption?) {
+        if viewModel.isWriteLocked {
+            viewModel.showToast("正在执行操作，请稍候")
+            return
+        }
+        // Clicking the currently active SIM silently dismisses any pending confirm box.
+        if card == activeSim {
+            pendingCard = nil
+            return
+        }
+        pendingCard = card
+    }
+}
