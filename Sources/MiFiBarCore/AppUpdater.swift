@@ -211,9 +211,10 @@ public struct GitHubReleaseSource: UpdateFeedSource {
             throw AppUpdateError.missingDownloadAsset
         }
 
-        let shaAssetURL = wire.assets.first(where: {
-            $0.name == "\(zipAsset.name).sha256" || $0.name.hasSuffix(".sha256")
-        }).flatMap { URL(string: $0.browser_download_url) }
+        let shaAsset = wire.assets.first(where: { $0.name == "\(zipAsset.name).sha256" })
+            ?? wire.assets.first(where: { $0.name.hasSuffix(".zip.sha256") })
+            ?? wire.assets.first(where: { $0.name.hasSuffix(".sha256") && !$0.name.hasSuffix(".dmg.sha256") })
+        let shaAssetURL = shaAsset.flatMap { URL(string: $0.browser_download_url) }
 
         let inlineSha = Self.extractInlineSHA256(from: zipAsset.digest)
         let cleanedNotes = Self.cleanReleaseNotes(wire.body ?? "")
@@ -312,7 +313,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.0.2") {
+    public init(appVersion: String = "1.0.3") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -570,7 +571,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.0.2") {
+    public init(fallbackVersion: String = "1.0.3") {
         self.fallbackVersion = fallbackVersion
     }
 

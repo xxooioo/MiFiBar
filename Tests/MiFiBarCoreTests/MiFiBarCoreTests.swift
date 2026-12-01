@@ -1759,12 +1759,24 @@ struct MiFiBarCoreTests {
                   "tag_name": "v1.0.2",
                   "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.2",
                   "body": "Update notes",
-                  "assets": [{
-                    "name": "MiFiBar-v1.0.2-macOS-universal.zip",
-                    "size": \(validZipBytes.count),
-                    "digest": "sha256:\(validShaHex)",
-                    "browser_download_url": "https://objects.githubusercontent.com/MiFiBar-v1.0.2.zip"
-                  }]
+                  "assets": [
+                    {
+                      "name": "MiFiBar-v1.0.2-macOS-universal.dmg",
+                      "size": 2400000,
+                      "browser_download_url": "https://objects.githubusercontent.com/MiFiBar-v1.0.2.dmg"
+                    },
+                    {
+                      "name": "MiFiBar-v1.0.2-macOS-universal.zip",
+                      "size": \(validZipBytes.count),
+                      "digest": "sha256:\(validShaHex)",
+                      "browser_download_url": "https://objects.githubusercontent.com/MiFiBar-v1.0.2.zip"
+                    },
+                    {
+                      "name": "MiFiBar-v1.0.2-macOS-universal.zip.sha256",
+                      "size": 102,
+                      "browser_download_url": "https://objects.githubusercontent.com/MiFiBar-v1.0.2.zip.sha256"
+                    }
+                  ]
                 }
                 """
                 return (200, Data(json.utf8))
