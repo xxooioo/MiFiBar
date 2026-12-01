@@ -405,6 +405,10 @@ final class RomanSecureTextField: NSSecureTextField, AsciiCapableTextField {
 final class AsciiFieldContainerView: NSView {
     private(set) var textField: NSTextField
     private(set) var currentIsSecure: Bool
+    var onFocusChange: ((Bool) -> Void)?
+    private var responderObservation: NSKeyValueObservation?
+    private var keyWindowObservers: [NSObjectProtocol] = []
+    private var lastReportedFocused: Bool = false
     var contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) {
         didSet {
             if contentInsets.top != oldValue.top
@@ -485,6 +489,52 @@ final class AsciiFieldContainerView: NSView {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        tearDownFocusObservers()
+        if let win = window {
+            responderObservation = win.observe(\.firstResponder, options: [.initial, .new]) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshFocusState()
+                }
+            }
+            let nc = NotificationCenter.default
+            keyWindowObservers.append(
+                nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshFocusState() }
+                }
+            )
+            keyWindowObservers.append(
+                nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshFocusState() }
+                }
+            )
+            refreshFocusState()
+        } else if lastReportedFocused {
+            lastReportedFocused = false
+            onFocusChange?(false)
+        }
+    }
+
+    private func tearDownFocusObservers() {
+        responderObservation?.invalidate()
+        responderObservation = nil
+        let nc = NotificationCenter.default
+        for obs in keyWindowObservers {
+            nc.removeObserver(obs)
+        }
+        keyWindowObservers.removeAll()
+    }
+
+    func refreshFocusState() {
+        let nowFocused = (window?.isKeyWindow ?? false)
+            && ((textField as? AsciiCapableTextField)?.isCurrentlyFocusedInWindow ?? false)
+        if nowFocused != lastReportedFocused {
+            lastReportedFocused = nowFocused
+            onFocusChange?(nowFocused)
+        }
+    }
+
     func replaceField(with newField: NSTextField, isSecure: Bool) {
         let oldField = textField
         oldField.removeFromSuperview()
@@ -539,6 +589,7 @@ struct AsciiInputField: NSViewRepresentable {
         let theme = context.environment.magpieTheme
         let field = Self.createInnerField(isSecure: isSecure, coordinator: context.coordinator)
         let container = AsciiFieldContainerView(field: field, isSecure: isSecure)
+        container.onFocusChange = context.environment.onMagpieInputFocusChange
         container.contentInsets = resolvedInsets
         container.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
         applyVisualStyle(to: field, in: container, theme: theme)
@@ -548,6 +599,7 @@ struct AsciiInputField: NSViewRepresentable {
 
     func updateNSView(_ container: AsciiFieldContainerView, context: Context) {
         context.coordinator.parent = self
+        container.onFocusChange = context.environment.onMagpieInputFocusChange
         container.contentInsets = resolvedInsets
         let theme = context.environment.magpieTheme
         let desiredAppearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
@@ -743,6 +795,7 @@ struct PinyinSafeSmsEditor: NSViewRepresentable {
 
         let textView = PlaceholderTextView()
         textView.delegate = context.coordinator
+        textView.onFocusChange = context.environment.onMagpieInputFocusChange
         textView.drawsBackground = false
         textView.isRichText = false
         textView.importsGraphics = false
@@ -782,6 +835,7 @@ struct PinyinSafeSmsEditor: NSViewRepresentable {
             scrollView.scrollerStyle = .overlay
         }
         guard let textView = context.coordinator.textView else { return }
+        textView.onFocusChange = context.environment.onMagpieInputFocusChange
         textView.placeholderString = placeholder
         textView.placeholderColor = placeholderColor
         textView.textColor = textColor
@@ -814,11 +868,57 @@ struct PinyinSafeSmsEditor: NSViewRepresentable {
 }
 
 final class PlaceholderTextView: NSTextView {
+    var onFocusChange: ((Bool) -> Void)?
+    private var responderObservation: NSKeyValueObservation?
+    private var keyWindowObservers: [NSObjectProtocol] = []
+    private var lastReportedFocused: Bool = false
+
     var placeholderString: String = "" {
         didSet { needsDisplay = true }
     }
     var placeholderColor: NSColor = .placeholderTextColor {
         didSet { needsDisplay = true }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        responderObservation?.invalidate()
+        responderObservation = nil
+        let nc = NotificationCenter.default
+        for obs in keyWindowObservers {
+            nc.removeObserver(obs)
+        }
+        keyWindowObservers.removeAll()
+
+        if let win = window {
+            responderObservation = win.observe(\.firstResponder, options: [.initial, .new]) { [weak self] _, _ in
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshFocusState()
+                }
+            }
+            keyWindowObservers.append(
+                nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshFocusState() }
+                }
+            )
+            keyWindowObservers.append(
+                nc.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshFocusState() }
+                }
+            )
+            refreshFocusState()
+        } else if lastReportedFocused {
+            lastReportedFocused = false
+            onFocusChange?(false)
+        }
+    }
+
+    private func refreshFocusState() {
+        let nowFocused = (window?.isKeyWindow ?? false) && (window?.firstResponder === self)
+        if nowFocused != lastReportedFocused {
+            lastReportedFocused = nowFocused
+            onFocusChange?(nowFocused)
+        }
     }
 
     override func didChangeText() {
@@ -871,21 +971,55 @@ final class PlaceholderTextView: NSTextView {
     }
 }
 
-/// Styled Magpie input container.
+private struct MagpieInputFocusCallbackKey: EnvironmentKey {
+    static let defaultValue: ((Bool) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var onMagpieInputFocusChange: ((Bool) -> Void)? {
+        get { self[MagpieInputFocusCallbackKey.self] }
+        set { self[MagpieInputFocusCallbackKey.self] = newValue }
+    }
+}
+
+/// Styled Magpie input container with active focus ring.
 struct MagpieInputBox<Content: View>: View {
     @Environment(\.magpieTheme) private var theme
     var cornerRadius: CGFloat = 8
+    var isFocused: Bool? = nil
     @ViewBuilder let content: () -> Content
 
+    @State private var isChildFocused: Bool = false
+
+    private var resolvedFocused: Bool {
+        isFocused ?? isChildFocused
+    }
+
     var body: some View {
+        let active = resolvedFocused
         content()
+            .environment(\.onMagpieInputFocusChange) { focused in
+                if isChildFocused != focused {
+                    isChildFocused = focused
+                }
+            }
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(theme.canvas)
+                    .fill(active ? theme.card : theme.canvas)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(theme.border, lineWidth: 1)
+                    .strokeBorder(active ? theme.accent : theme.border, lineWidth: 1)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
+                    .strokeBorder(
+                        active ? theme.accent.opacity(theme.isDark ? 0.28 : 0.18) : Color.clear,
+                        lineWidth: 2.5
+                    )
+                    .padding(-2)
+                    .allowsHitTesting(false)
+            )
+            .animation(.easeOut(duration: 0.14), value: active)
     }
 }

@@ -147,7 +147,7 @@ public enum RouterClientError: LocalizedError, Equatable, Sendable {
         case .esimSmsDisabled:
             return "当前内置 eSIM 为纯流量通道，不支持发送短信"
         case .smsCapacityFull:
-            return "设备短信存储已满（150/150），请先删除旧短信"
+            return "设备短信存储已满，请先清理旧短信"
         case .invalidRecipient:
             return "请输入合法的收件人号码"
         case .smsBodyInvalid(let msg):
@@ -256,6 +256,10 @@ public actor RouterClient {
         do {
             let (data, _) = try await transport.send(req, isWrite: isWriteContext)
             return data
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
         } catch let e as RouterClientError {
             throw e
         } catch let urlErr as URLError {
@@ -313,7 +317,7 @@ public actor RouterClient {
         let (lData, cData) = try await (listData, capData)
         let items = TelemetryParser.parseSmsList(data: lData, now: now)
         let cap = TelemetryParser.parseSmsCapacity(data: cData) ?? (used: items.count, total: 150)
-        return (items, cap.used, cap.total)
+        return (items, max(cap.used, items.count), cap.total)
     }
 
     // MARK: - Single-Flight Pre-Write Auth & AD Signing
@@ -585,26 +589,53 @@ public actor RouterClient {
     }
 
     public func markSmsRead(ip: String, id: String) async throws {
-        let cleanId = id.trimmingCharacters(in: CharacterSet(charactersIn: "; "))
-        guard !cleanId.isEmpty else { return }
+        try await markSmsReadBatch(ip: ip, ids: [id])
+    }
+
+    public func markSmsReadBatch(ip: String, ids: [String]) async throws {
+        var seen = Set<String>()
+        var cleanIds: [String] = []
+        cleanIds.reserveCapacity(ids.count)
+        for raw in ids {
+            let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "; \t\r\n"))
+            if !cleaned.isEmpty, !seen.contains(cleaned) {
+                seen.insert(cleaned)
+                cleanIds.append(cleaned)
+            }
+        }
+        guard !cleanIds.isEmpty else { return }
         try await executeSignedWrite(ip: ip, pairs: [
             ("isTest", "false"),
             ("goformId", "SET_MSG_READ"),
-            ("msg_id", "\(cleanId);"),
+            ("msg_id", cleanIds.joined(separator: ";") + ";"),
             ("tag", "0")
         ])
     }
 
     public func deleteSms(ip: String, id: String) async throws {
-        let cleanId = id.trimmingCharacters(in: CharacterSet(charactersIn: "; "))
-        guard !cleanId.isEmpty else { return }
+        try await deleteSmsBatch(ip: ip, ids: [id])
+    }
+
+    public func deleteSmsBatch(ip: String, ids: [String]) async throws {
+        var seen = Set<String>()
+        var cleanIds: [String] = []
+        cleanIds.reserveCapacity(ids.count)
+        for raw in ids {
+            let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "; \t\r\n"))
+            if !cleaned.isEmpty, !seen.contains(cleaned) {
+                seen.insert(cleaned)
+                cleanIds.append(cleaned)
+            }
+        }
+        guard !cleanIds.isEmpty else { return }
         try await executeSignedWrite(ip: ip, pairs: [
             ("isTest", "false"),
             ("goformId", "DELETE_SMS"),
-            ("msg_id", "\(cleanId);"),
+            ("msg_id", cleanIds.joined(separator: ";") + ";"),
             ("notCallback", "true")
         ])
-        try await pollSmsCommandStatus(ip: ip, smsCmd: 6, maxSeconds: 15)
+        let timeoutSec: TimeInterval = cleanIds.count > 20 ? 30 : 15
+        try await pollSmsCommandStatus(ip: ip, smsCmd: 6, maxSeconds: timeoutSec)
     }
 
     public func sendSms(

@@ -21,7 +21,7 @@ enum MenuBarIconRenderer {
                 let path = NSBezierPath(roundedRect: rect, xRadius: 1.0, yRadius: 1.0)
                 let alpha: CGFloat
                 if !isOnline {
-                    alpha = index < 2 ? 0.45 : 0.22
+                    alpha = 0.22
                 } else {
                     alpha = index < clampedBars ? 1.0 : 0.28
                 }
@@ -60,7 +60,7 @@ struct SteppedSignalBarsIcon: View {
                     let s = specs[idx]
                     let opacity: Double = {
                         if isOffline {
-                            return idx < 2 ? 1.0 : 0.28
+                            return 0.28
                         }
                         return idx < max(0, min(4, activeBars)) ? 1.0 : 0.28
                     }()

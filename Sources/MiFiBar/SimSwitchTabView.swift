@@ -166,7 +166,7 @@ struct SimSwitchTabView: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MagpieButtonStyle(pressScale: 0.985))
     }
 
     private func formatCardTraffic(_ traffic: SimTrafficSummary) -> String {
@@ -224,38 +224,29 @@ struct SimSwitchTabView: View {
 
             HStack(spacing: 8) {
                 Spacer()
-                Button {
+                MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
                     pendingCard = nil
-                } label: {
+                } label: { _ in
                     Text("取消")
                         .font(.system(size: 12))
                         .foregroundColor(theme.text)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .magpieCard(cornerRadius: 8)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
 
-                Button {
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
                     let chosen = target
                     pendingCard = nil
                     Task {
                         _ = await viewModel.switchSim(to: chosen)
                     }
-                } label: {
+                } label: { _ in
                     Text(viewModel.isWriteBusy ? "切换中…" : "确认切卡")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .disabled(viewModel.isWriteLocked)
                 .opacity(viewModel.isWriteLocked ? 0.5 : 1.0)
             }

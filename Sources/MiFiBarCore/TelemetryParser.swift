@@ -964,11 +964,16 @@ public enum TelemetryParser {
         guard let wire = try? JSONDecoder().decode(SmsCapacityWireResponse.self, from: data) else {
             return nil
         }
-        let total = wire.sms_nv_total?.intValue ?? 150
-        let rev = wire.sms_nv_rev_total?.intValue ?? 0
-        let sent = wire.sms_nv_send_total?.intValue ?? 0
-        let draft = wire.sms_nv_draftbox_total?.intValue ?? 0
-        return (max(0, rev + sent + draft), max(1, total))
+        let rawTotal = wire.sms_nv_total?.intValue
+        let rawRev = wire.sms_nv_rev_total?.intValue
+        let rawSent = wire.sms_nv_send_total?.intValue
+        let rawDraft = wire.sms_nv_draftbox_total?.intValue
+        guard rawTotal != nil || rawRev != nil || rawSent != nil else {
+            return nil
+        }
+        let total = (rawTotal ?? 0) > 0 ? rawTotal! : 150
+        let used = max(0, (rawRev ?? 0) + (rawSent ?? 0) + (rawDraft ?? 0))
+        return (used, total)
     }
 
     public static func parseSmsList(data: Data, now: Date = Date()) -> [SmsItem] {

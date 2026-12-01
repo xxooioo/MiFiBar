@@ -161,7 +161,6 @@ public final class MiFiViewModel: ObservableObject {
     @Published public var smsTotalCapacity: Int = 150
     @Published public var isWriteBusy: Bool = false
     @Published public var switchingTargetSim: SimCardOption?
-    @Published public var bannerText: String?
     @Published public var toastText: String?
     @Published public var toastShowsOpenSettings: Bool = false
     @Published public var connectionFeedbackText: String?
@@ -221,6 +220,7 @@ public final class MiFiViewModel: ObservableObject {
     private var lastActiveCellRadio: ActiveCellRadioCache?
     private var lastObservedRouterIPs: [String] = []
     private var sessionEpoch: UInt64 = 0
+    private var lastSyncedSmsEpoch: UInt64?
 
     private var pollLoopTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
@@ -435,15 +435,22 @@ public final class MiFiViewModel: ObservableObject {
         graceTimerTask = Task { [weak self] in
             let ns = UInt64(clamped * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
-            guard !Task.isCancelled else { return }
-            self?.graceDeadline = .distantPast
-            self?.isInGracePeriod = false
+            guard !Task.isCancelled, let self else { return }
+            self.graceDeadline = .distantPast
+            self.isInGracePeriod = false
+            // Zero-packet re-check after transient link bounce in case interface came back without a second key edge
+            if !self.isOnTargetNetwork, self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP) {
+                self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
+                self.hasPollFailedInCurrentEpoch = false
+                self.isOnTargetNetwork = true
+            }
         }
     }
 
     public func popoverDidOpen() {
         guard !isPopoverOpen else { return }
         isPopoverOpen = true
+        lastSyncedSmsEpoch = nil
         syncLaunchAtLoginFromSystem()
         isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
 
@@ -487,6 +494,7 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func refreshNow() async {
+        lastSyncedSmsEpoch = nil
         await performPollCycle(includeTabDetails: true)
     }
 
@@ -564,15 +572,20 @@ public final class MiFiViewModel: ObservableObject {
             let localUnreadCount = smsItems.filter { $0.tag == .unread }.count
             let smsNeedsSync = (smsItems.isEmpty && mergedSnap.unreadSmsCount > 0)
                 || (!smsItems.isEmpty && localUnreadCount != mergedSnap.unreadSmsCount)
+                || (lastSyncedSmsEpoch != epoch)
             if selectedTab == .sms || (includeTabDetails && smsNeedsSync) {
                 if let smsResult = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
+                    lastSyncedSmsEpoch = epoch
                     smsItems = smsResult.items
                     smsUsedCount = smsResult.used
                     smsTotalCapacity = smsResult.total
                 }
             }
         } catch {
-            guard epoch == sessionEpoch else {
+            let isCancelled = Task.isCancelled
+                || (error is CancellationError)
+                || ((error as? URLError)?.code == .cancelled)
+            guard epoch == sessionEpoch, !isCancelled else {
                 if !isPopoverOpen {
                     isConnecting = false
                     isInitialBootstrapPending = false
@@ -627,7 +640,14 @@ public final class MiFiViewModel: ObservableObject {
                     self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: candidate)
                 }
                 return (candidate, res)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
             } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
                 lastError = error
             }
         }
@@ -646,10 +666,10 @@ public final class MiFiViewModel: ObservableObject {
         smsItems = []
         smsUsedCount = 0
         smsTotalCapacity = 150
+        lastSyncedSmsEpoch = nil
         lastRawStations = []
         lastUserIpAddr = ""
         lastActiveCellRadio = nil
-        bannerText = nil
     }
 
     private static func splitBandSummary(_ summary: String) -> (band: String?, bw: String?) {
@@ -846,6 +866,7 @@ public final class MiFiViewModel: ObservableObject {
             }
         case .sms:
             if let res = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
+                lastSyncedSmsEpoch = epoch
                 smsItems = res.items
                 smsUsedCount = res.used
                 smsTotalCapacity = res.total
@@ -885,10 +906,6 @@ public final class MiFiViewModel: ObservableObject {
     public func clearConnectionFeedback() {
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
-    }
-
-    public func dismissBanner() {
-        bannerText = nil
     }
 
     // MARK: - Appearance & Preferences
@@ -1054,11 +1071,14 @@ public final class MiFiViewModel: ObservableObject {
 
     public func saveLocalQuota(for card: SimCardOption, quotaGB: Double, resetDay: Int) {
         let clampedDay = min(28, max(1, resetDay))
-        let cleanQuota = quotaGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, quotaGB)) : 0
+        let clampedQuota = quotaGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, quotaGB)) : 0
+        let cleanQuota = (clampedQuota * 10).rounded() / 10
         ledgerStore.saveQuota(for: card, quotaGB: cleanQuota, resetDay: clampedDay)
         objectWillChange.send()
         if cleanQuota > 0 {
-            let qText = cleanQuota.rounded() == cleanQuota ? "\(Int(cleanQuota))" : String(format: "%.1f", cleanQuota)
+            let qText = abs(cleanQuota.rounded() - cleanQuota) < 0.001
+                ? String(format: "%.0f", cleanQuota)
+                : String(format: "%.1f", cleanQuota)
             showToast("已保存 \(card.shortTitle) 套餐：\(qText) GB，每月 \(clampedDay) 日清零")
         } else {
             showToast("已将 \(card.shortTitle) 设为不限套餐（每月 \(clampedDay) 日清零）")
@@ -1098,6 +1118,11 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func saveAndTestConnection(gatewayIP newIPRaw: String, password: String?) async -> Bool {
+        guard !isWriteLocked else {
+            connectionFeedbackIsError = true
+            connectionFeedbackText = "正在执行操作，请稍候再试"
+            return false
+        }
         let trimmedIP = newIPRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard GatewayIPValidator.isValidRFC1918(trimmedIP) else {
             let msg = RouterClientError.invalidGatewayIP.localizedDescription
@@ -1138,7 +1163,6 @@ public final class MiFiViewModel: ObservableObject {
             defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
             isOnline = true
             isConnecting = false
-            bannerText = nil
             await refreshNow()
 
             let successMsg = hasNewPwd ? "密码验证通过并已保存" : "网关连接验证通过 (MU3356)"
@@ -1146,7 +1170,7 @@ public final class MiFiViewModel: ObservableObject {
             connectionFeedbackText = successMsg
             return true
         } catch {
-            // Keep Settings connection test errors inside Settings; never pollute main dashboard `bannerText`.
+            // Keep Settings connection test errors inside Settings; never pollute main dashboard toast.
             let errMsg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             connectionFeedbackIsError = true
             connectionFeedbackText = errMsg
@@ -1155,10 +1179,13 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func clearSavedPassword(for targetIP: String? = nil) {
+        guard !isWriteLocked else {
+            showToast("正在执行操作，请稍候")
+            return
+        }
         let ip = (targetIP ?? gatewayIP).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else { return }
         credentials.deletePassword(for: ip)
-        bannerText = nil
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
         let isCurrent = (ip == gatewayIP)
@@ -1192,9 +1219,6 @@ public final class MiFiViewModel: ObservableObject {
             try await operation()
         }
         try await task.value
-        if bannerText != nil {
-            bannerText = nil
-        }
     }
 
     private func handleWriteError(_ error: Error) {
@@ -1331,6 +1355,46 @@ public final class MiFiViewModel: ObservableObject {
         }
     }
 
+    public var unreadSmsItems: [SmsItem] {
+        smsItems.filter { $0.tag == .unread }
+    }
+
+    public var nonUnreadSmsItems: [SmsItem] {
+        smsItems.filter { $0.tag != .unread }
+    }
+
+    public func markAllSmsRead() async -> Bool {
+        let unread = unreadSmsItems.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !unread.isEmpty else { return true }
+        let ids = unread.map(\.id)
+        let idSet = Set(ids)
+        let ip = gatewayIP
+        let client = routerClient
+
+        do {
+            try await runProtectedWrite {
+                try await client.markSmsReadBatch(ip: ip, ids: ids)
+            }
+            for idx in smsItems.indices where idSet.contains(smsItems[idx].id) {
+                smsItems[idx].tag = .read
+            }
+            snapshot?.unreadSmsCount = 0
+            await refreshActiveTabDetails()
+            showToast("已将 \(idSet.count) 条短信标为已读")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    /// Returns up to `limit` oldest non-unread SMS items (since `smsItems` is sorted newest-first, takes suffix).
+    public func oldestNonUnreadSmsItems(limit: Int = 20) -> [SmsItem] {
+        let candidates = nonUnreadSmsItems
+        guard limit > 0 else { return [] }
+        return Array(candidates.suffix(limit))
+    }
+
     public func deleteSms(_ item: SmsItem) async -> Bool {
         let ip = gatewayIP
         let client = routerClient
@@ -1343,7 +1407,35 @@ public final class MiFiViewModel: ObservableObject {
             if item.tag == .unread, let snap = snapshot, snap.unreadSmsCount > 0 {
                 snapshot?.unreadSmsCount = max(0, snap.unreadSmsCount - 1)
             }
+            lastSyncedSmsEpoch = nil
+            await refreshActiveTabDetails()
             showToast("已删除短信")
+            return true
+        } catch {
+            handleWriteError(error)
+            return false
+        }
+    }
+
+    public func deleteSmsBatch(_ items: [SmsItem]) async -> Bool {
+        let validItems = items.filter {
+            $0.tag != .unread && !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !validItems.isEmpty else { return true }
+        let ids = validItems.map(\.id)
+        let idSet = Set(ids)
+        let ip = gatewayIP
+        let client = routerClient
+
+        do {
+            try await runProtectedWrite {
+                try await client.deleteSmsBatch(ip: ip, ids: ids)
+            }
+            smsItems.removeAll { idSet.contains($0.id) }
+            smsUsedCount = max(0, smsUsedCount - idSet.count)
+            lastSyncedSmsEpoch = nil
+            await refreshActiveTabDetails()
+            showToast("已清理 \(idSet.count) 条短信")
             return true
         } catch {
             handleWriteError(error)
@@ -1413,7 +1505,6 @@ public final class MiFiViewModel: ObservableObject {
             }
             try await task.value
             switchingTargetSim = nil
-            bannerText = nil
             await refreshNow()
             showToast("已切换至 \(target.shortTitle)")
             return true

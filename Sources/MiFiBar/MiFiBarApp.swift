@@ -340,7 +340,7 @@ final class StatusBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             activeBars: clampedBars,
             isOnline: onlineOrCached
         )
-        button.appearsDisabled = !onlineOrCached
+        button.appearsDisabled = false
     }
 
     private func refreshStatusItemVisibility() {

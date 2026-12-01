@@ -92,15 +92,6 @@ public enum ThermalLevel: String, Codable, Equatable, Sendable {
     case warm
     case hot
     case unknown
-
-    public var label: String {
-        switch self {
-        case .normal: return "温度正常"
-        case .warm: return "温度偏高"
-        case .hot: return "温度过热"
-        case .unknown: return "—"
-        }
-    }
 }
 
 public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable {

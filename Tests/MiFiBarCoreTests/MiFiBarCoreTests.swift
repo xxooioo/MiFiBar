@@ -742,9 +742,9 @@ struct MiFiBarCoreTests {
         #expect(loginPostCount == 2)
     }
 
-    @Test("MiFiViewModel preserves password spaces, keeps Settings test errors out of bannerText, and clears banners")
+    @Test("MiFiViewModel preserves password spaces, keeps Settings test errors out of toastText, and clears feedback")
     @MainActor
-    func viewModelPasswordSpacesAndBannerIsolation() async throws {
+    func viewModelPasswordSpacesAndFeedbackIsolation() async throws {
         let suiteName = "com.mifibar.tests.vm.\(UUID().uuidString)"
         let defs = UserDefaults(suiteName: suiteName)!
         defer { defs.removePersistentDomain(forName: suiteName) }
@@ -784,17 +784,16 @@ struct MiFiBarCoreTests {
         let monitor = GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in true })
         let vm = MiFiViewModel(defaults: defs, credentials: creds, routerClient: client, ledgerStore: ledger, routeMonitor: monitor)
 
-        // 1. Failing `saveAndTestConnection` sets `connectionFeedbackText` (error) WITHOUT polluting `bannerText`
+        // 1. Failing `saveAndTestConnection` sets `connectionFeedbackText` (error) WITHOUT polluting `toastText`
         let failOk = await vm.saveAndTestConnection(gatewayIP: "192.168.8.1", password: "wrong_pwd")
         #expect(failOk == false)
         #expect(vm.connectionFeedbackIsError == true)
         #expect(vm.connectionFeedbackText == "后台管理密码错误（剩余 4 次尝试机会）")
-        #expect(vm.bannerText == nil)
+        #expect(vm.toastText == nil)
 
-        // 1b. Missing password on write triggers bottom toast with `toastShowsOpenSettings == true` (no top `bannerText` push-down), and opening Settings auto-clears it
+        // 1b. Missing password on write triggers bottom toast with `toastShowsOpenSettings == true`, and opening Settings auto-clears it
         let missingDelOk = await vm.deleteSms(SmsItem(id: "1", number: "10001", body: "hi", displayTime: "12:00", rawDate: "", tag: .read, otpCode: nil))
         #expect(missingDelOk == false)
-        #expect(vm.bannerText == nil)
         #expect(vm.toastText == "请先填写后台管理密码")
         #expect(vm.toastShowsOpenSettings == true)
         vm.isSettingsOpen = true
@@ -802,37 +801,28 @@ struct MiFiBarCoreTests {
         #expect(vm.toastShowsOpenSettings == false)
         vm.isSettingsOpen = false
 
-        // 2. Repeated wrong password in `saveAndTestConnection` shows repeated-block message, still no `bannerText`
+        // 2. Repeated wrong password in `saveAndTestConnection` shows repeated-block message, still no `toastText`
         let repeatOk = await vm.saveAndTestConnection(gatewayIP: "192.168.8.1", password: "wrong_pwd")
         #expect(repeatOk == false)
         #expect(vm.connectionFeedbackIsError == true)
         #expect(vm.connectionFeedbackText?.contains("已自动拦截") == true)
-        #expect(vm.bannerText == nil)
+        #expect(vm.toastText == nil)
 
-        // 3. `dismissBanner()` clears an active `bannerText`
-        vm.bannerText = "后台管理密码错误，请在设置中更新密码"
-        vm.dismissBanner()
-        #expect(vm.bannerText == nil)
-
-        // 4. Password with leading/trailing spaces (plus trailing newline) preserves spaces intact & clears `bannerText`
-        vm.bannerText = "网页后台正在登录使用中，请退出网页后再操作"
+        // 3. Password with leading/trailing spaces (plus trailing newline) preserves spaces intact
         let passOk = await vm.saveAndTestConnection(gatewayIP: "192.168.8.1", password: spacedPassword + "\n")
         #expect(passOk == true)
         #expect(creds.readPassword(for: "192.168.8.1") == spacedPassword)
-        #expect(vm.bannerText == nil)
         #expect(vm.connectionFeedbackIsError == false)
         #expect(vm.connectionFeedbackText == "密码验证通过并已保存")
 
-        // 5. `clearSavedPassword()` clears saved credential, `bannerText`, and `connectionFeedbackText` (and supports explicit `targetIP`)
+        // 4. `clearSavedPassword()` clears saved credential and `connectionFeedbackText` (and supports explicit `targetIP`)
         try creds.savePassword("other_pwd", for: "192.168.0.1")
         vm.clearSavedPassword(for: " 192.168.0.1 ")
         #expect(creds.readPassword(for: "192.168.0.1") == nil)
         #expect(creds.readPassword(for: "192.168.8.1") == spacedPassword)
 
-        vm.bannerText = "测试横幅"
         vm.clearSavedPassword()
         #expect(creds.readPassword(for: "192.168.8.1") == nil)
-        #expect(vm.bannerText == nil)
         #expect(vm.connectionFeedbackText == nil)
     }
 
@@ -987,12 +977,10 @@ struct MiFiBarCoreTests {
         #expect(abs(vm.trafficSummary(for: .sim2).usedGB - 2.0) < 0.001)
 
         // Switch to Telecom eSIM while `!isPopoverOpen` -> must clear `switchingTargetSim` BEFORE `refreshNow()` and anchor ledger!
-        vm.bannerText = "旧提示横幅"
         let switched = await vm.switchSim(to: .esimCT)
         #expect(switched == true)
         #expect(vm.isPopoverOpen == false)
         #expect(vm.switchingTargetSim == nil)
-        #expect(vm.bannerText == nil)
         #expect(vm.snapshot?.activeSim == .esimCT)
         #expect(vm.preferredQuotaSim == .esimCT)
         #expect(ledger.lastActiveSim == .esimCT)
@@ -1317,7 +1305,6 @@ struct MiFiBarCoreTests {
         // Unactivated modem poll (`modem_init_complete` not reached yet) still resolves eSIM-only slots without leaking `.sim2`
         await vm.refreshNow()
         #expect(vm.isOnline == true)
-        #expect(vm.bannerText == nil)
         #expect(vm.isWriteLocked == false)
         #expect(vm.supportedCards == [.esimCT, .esimCU])
         #expect(vm.preferredQuotaSim == .esimCT)
@@ -1338,6 +1325,231 @@ struct MiFiBarCoreTests {
         )
         let renamed = await vm.renameDevice(dev, to: "My iPad")
         #expect(renamed == true)
-        #expect(vm.bannerText == nil)
+        #expect(vm.toastText == "已重命名为「My iPad」")
+    }
+
+    @Test("Closing popover mid-poll cancels URLSession cleanly without poisoning isOnline or hasPollFailedInCurrentEpoch")
+    @MainActor
+    func closingPopoverMidPollPreservesOnlineStatusItemState() async throws {
+        let suiteName = "com.mifibar.tests.cancelpoll.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        final class SlowOnSecondOverviewTransport: RouterHTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var overviewCalls = 0
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if q.contains("model_name") && q.contains("multi_data=1") {
+                    let callNum: Int = {
+                        lock.lock(); defer { lock.unlock() }
+                        overviewCalls += 1
+                        return overviewCalls
+                    }()
+                    if callNum >= 2 {
+                        do {
+                            try await Task.sleep(nanoseconds: 5_000_000_000)
+                        } catch {
+                            throw URLError(.cancelled)
+                        }
+                    }
+                    let json = #"{"model_name":"MU3356","network_type":"5G","ppp_status":"ipv4_connected","network_signalbar":"4","Nr_bands":"1","mc_modem_main_state":"modem_init_complete"}"#
+                    return (Data(json.utf8), resp)
+                }
+                return (Data("{}".utf8), resp)
+            }
+
+            func resetCookies() {}
+        }
+
+        let transport = SlowOnSecondOverviewTransport()
+        let creds = InMemoryCredentialStore()
+        let client = RouterClient(transport: transport, credentials: creds)
+        let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger")
+        let monitor = GatewayRouteMonitor(routerIPsOverride: { ["192.168.8.1"] }, reachableOverride: { $0 == "192.168.8.1" })
+        defs.set("192.168.8.1", forKey: "com.mifibar.pref.gatewayIP")
+        let vm = MiFiViewModel(defaults: defs, credentials: creds, routerClient: client, ledgerStore: ledger, routeMonitor: monitor)
+        vm.startMonitoring()
+
+        // First poll establishes online state (`4` signal bars)
+        await vm.refreshNow()
+        #expect(vm.isOnline == true)
+        #expect(vm.hasPollFailedInCurrentEpoch == false)
+
+        // Opening popover starts background poll #2 (which hangs in flight); closing popover cancels it via URLError(.cancelled)
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        vm.popoverDidClose()
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        // Menu bar icon must remain online (never poisoned to offline gray by panel-close cancellation!)
+        #expect(vm.isOnline == true)
+        #expect(vm.hasPollFailedInCurrentEpoch == false)
+        #expect(vm.isOnTargetNetwork == true)
+    }
+
+    @Test("Batch SMS cleanup selects oldest 20 non-unread messages, skips unread, and posts single semicolon-joined DELETE_SMS")
+    @MainActor
+    func batchSmsCleanupOldest20AndAllRead() async throws {
+        let suiteName = "com.mifibar.tests.batchsms.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+        defs.set("192.168.8.1", forKey: "com.mifibar.pref.gatewayIP")
+
+        let creds = InMemoryCredentialStore(initial: ["192.168.8.1": "admin"])
+        let wa = "F50ProV1.0.0B28"
+        let cr = "MU3356V1.0.0B28"
+        let rd = "a1b2c3d4"
+        let expectedAD = ZteCrypto.writeADSignature(waInnerVersion: wa, crVersion: cr, rd: rd)
+
+        final class DeletedMsgIdCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastMsgId: String = ""
+            private var lastMarkedReadMsgId: String = ""
+            private var deletedSet: Set<String> = []
+            private var markedReadSet: Set<String> = []
+
+            func record(_ rawMsgId: String) {
+                lock.lock(); defer { lock.unlock() }
+                lastMsgId = rawMsgId
+                let ids = rawMsgId.split(separator: ";").map(String.init)
+                deletedSet.formUnion(ids)
+            }
+            func recordMarkedRead(_ rawMsgId: String) {
+                lock.lock(); defer { lock.unlock() }
+                lastMarkedReadMsgId = rawMsgId
+                let ids = rawMsgId.split(separator: ";").map(String.init)
+                markedReadSet.formUnion(ids)
+            }
+            func getLastMsgId() -> String {
+                lock.lock(); defer { lock.unlock() }
+                return lastMsgId
+            }
+            func getLastMarkedReadMsgId() -> String {
+                lock.lock(); defer { lock.unlock() }
+                return lastMarkedReadMsgId
+            }
+            func isDeleted(_ id: String) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                return deletedSet.contains(id)
+            }
+            func isMarkedRead(_ id: String) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                return markedReadSet.contains(id)
+            }
+            func deletedCount() -> Int {
+                lock.lock(); defer { lock.unlock() }
+                return deletedSet.count
+            }
+        }
+        let capture = DeletedMsgIdCapture()
+
+        let transport = MockTransport()
+        transport.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "GET" {
+                if q.contains("loginfo") {
+                    return (200, #"{"model_name":"MU3356","wa_inner_version":"\#(wa)","cr_version":"\#(cr)","loginfo":"ok","login_lock_time":"0","psw_fail_num_str":"5"}"#)
+                }
+                if q.contains("model_name") && q.contains("multi_data=1") {
+                    return (200, #"{"model_name":"MU3356","wa_inner_version":"\#(wa)","cr_version":"\#(cr)","network_type":"5G","ppp_status":"ipv4_connected","sms_unread_num":2,"mc_modem_main_state":"modem_init_complete"}"#)
+                }
+                if q.contains("cmd=sms_data_total") {
+                    // 25 read/sent messages (IDs 1..25) + 2 unread messages (IDs 26, 27, plus an old unread ID 3!)
+                    var entries: [String] = []
+                    for id in 1...27 {
+                        if capture.isDeleted("\(id)") { continue }
+                        let isInitiallyUnread = (id == 3 || id == 27)
+                        let tag = (isInitiallyUnread && !capture.isMarkedRead("\(id)")) ? 1 : (id % 5 == 0 ? 2 : 0)
+                        let hexBody = SmsComposerHelper.encodeUnicodeHex("Msg-\(id)")
+                        entries.append(#"{"id":"\#(id)","number":"10001","content":"\#(hexBody)","date":"26,12,01,12,00,00,+32","tag":"\#(tag)"}"#)
+                    }
+                    return (200, #"{"messages":[\#(entries.joined(separator: ","))]}"#)
+                }
+                if q.contains("cmd=sms_capacity_info") {
+                    let rem = 27 - capture.deletedCount()
+                    return (200, #"{"sms_nv_total":150,"sms_nv_rev_total":\#(rem),"sms_nv_send_total":0,"sms_nv_draftbox_total":0}"#)
+                }
+                if q.contains("cmd=RD") {
+                    return (200, #"{"RD":"\#(rd)"}"#)
+                }
+                if q.contains("cmd=sms_cmd_status_info") {
+                    return (200, #"{"sms_cmd_status_result":"3"}"#)
+                }
+            } else if req.httpMethod == "POST" {
+                let body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if body.contains("goformId=DELETE_SMS") && body.contains("AD=\(expectedAD)") {
+                    if let comp = URLComponents(string: "http://localhost?\(body)"),
+                       let msgId = comp.queryItems?.first(where: { $0.name == "msg_id" })?.value {
+                        capture.record(msgId)
+                        return (200, #"{"result":"success"}"#)
+                    }
+                }
+                if body.contains("goformId=SET_MSG_READ") && body.contains("AD=\(expectedAD)") && body.contains("tag=0") {
+                    if let comp = URLComponents(string: "http://localhost?\(body)"),
+                       let msgId = comp.queryItems?.first(where: { $0.name == "msg_id" })?.value {
+                        capture.recordMarkedRead(msgId)
+                        return (200, #"{"result":"success"}"#)
+                    }
+                }
+                return (200, #"{"result":"failure"}"#)
+            }
+            return (200, "{}")
+        }
+
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 1_000_000)
+        let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger")
+        let monitor = GatewayRouteMonitor(routerIPsOverride: { ["192.168.8.1"] }, reachableOverride: { _ in true })
+        let vm = MiFiViewModel(defaults: defs, credentials: creds, routerClient: client, ledgerStore: ledger, routeMonitor: monitor)
+
+        await vm.refreshNow()
+        #expect(vm.smsItems.count == 27)
+        #expect(vm.smsUsedCount == 27)
+        #expect(vm.smsTotalCapacity == 150)
+        #expect(vm.nonUnreadSmsItems.count == 25)
+
+        // Oldest 20 non-unread must skip unread ID 3 and pick the 20 oldest read/sent IDs (1,2,4..21)!
+        let oldest20 = vm.oldestNonUnreadSmsItems(limit: 20)
+        #expect(oldest20.count == 20)
+        #expect(!oldest20.contains(where: { $0.id == "3" || $0.id == "27" }))
+        #expect(oldest20.contains(where: { $0.id == "1" }))
+        #expect(oldest20.contains(where: { $0.id == "21" }))
+        #expect(!oldest20.contains(where: { $0.id == "22" }))
+
+        let ok = await vm.deleteSmsBatch(oldest20)
+        #expect(ok == true)
+        #expect(capture.getLastMsgId().hasSuffix(";"))
+        #expect(vm.smsItems.count == 7)
+        #expect(vm.smsUsedCount == 7)
+        // Both unread messages (ID 3 and ID 27) + newest 5 read messages (22..26) remain intact
+        let remainingUnreadIds = vm.smsItems.filter { $0.tag == SmsTag.unread }.map { $0.id }.sorted()
+        #expect(remainingUnreadIds == ["27", "3"])
+
+        // Direct guard inside `deleteSmsBatch`: passing unread items directly must also skip unread messages
+        let unreadOnly = vm.smsItems.filter { $0.tag == SmsTag.unread }
+        #expect(unreadOnly.count == 2)
+        let skippedUnreadOk = await vm.deleteSmsBatch(unreadOnly)
+        #expect(skippedUnreadOk == true)
+        #expect(vm.smsItems.count == 7)
+
+        // Batch mark-all-read marks both remaining unread messages as read in a single SET_MSG_READ request
+        let markedOk = await vm.markAllSmsRead()
+        #expect(markedOk == true)
+        #expect(capture.getLastMarkedReadMsgId() == "27;3;")
+        #expect(vm.unreadSmsItems.isEmpty)
+        #expect(vm.snapshot?.unreadSmsCount == 0)
+
+        // Uninitialized empty-string / zero SMS capacity payloads fall back safely without 0/1 false full alerts
+        #expect(TelemetryParser.parseSmsCapacity(data: Data(#"{}"#.utf8)) == nil)
+        #expect(TelemetryParser.parseSmsCapacity(data: Data(#"{"sms_nv_total":"","sms_nv_rev_total":""}"#.utf8)) == nil)
+        let zeroTotalCap = TelemetryParser.parseSmsCapacity(data: Data(#"{"sms_nv_total":"0","sms_nv_rev_total":"0","sms_nv_send_total":"0"}"#.utf8))
+        #expect(zeroTotalCap?.used == 0)
+        #expect(zeroTotalCap?.total == 150)
+
+        // Local quota rounds to 0.1 GB so stored value always matches 1-decimal display
+        vm.saveLocalQuota(for: .sim1, quotaGB: 12.25, resetDay: 1)
+        #expect(abs(vm.trafficSummary(for: .sim1).quotaGB - 12.3) < 0.0001)
     }
 }

@@ -49,8 +49,6 @@ struct PopoverRootView: View {
         return VStack(spacing: 0) {
             topHeaderBar
 
-            stateBannerIfNeeded
-
             if showOfflineGate {
                 offlineGateView
             } else {
@@ -184,75 +182,6 @@ struct PopoverRootView: View {
         return viewModel.gatewayIP
     }
 
-    // MARK: - State Banner
-
-    @ViewBuilder
-    private var stateBannerIfNeeded: some View {
-        if let banner = viewModel.bannerText, !banner.isEmpty {
-            let showOpenSettings = banner.contains("密码")
-                || banner.contains("设置")
-                || banner.contains("白名单")
-                || banner.contains("网关")
-
-            HStack(spacing: 6) {
-                Text(banner)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(theme.text)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                if showOpenSettings {
-                    Button {
-                        viewModel.isSettingsOpen = true
-                    } label: {
-                        Text("打开设置")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(theme.text)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2.5)
-                            .magpieCard(cornerRadius: 6)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    viewModel.dismissBanner()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(theme.muted)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(theme.card.opacity(0.65))
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("关闭提示")
-                .accessibilityLabel("关闭提示")
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(theme.card)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(theme.orange.opacity(0.12))
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(theme.orange.opacity(0.38), lineWidth: 1)
-            )
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-        }
-    }
-
     // MARK: - Offline Gate View
 
     private var offlineGateView: some View {
@@ -260,7 +189,7 @@ struct PopoverRootView: View {
             Spacer()
 
             ZStack {
-                SteppedSignalBarsIcon(activeBars: 2, isOffline: true, color: theme.muted)
+                SteppedSignalBarsIcon(activeBars: 0, isOffline: true, color: theme.muted)
                     .frame(width: 20, height: 16)
             }
             .frame(width: 44, height: 44)
@@ -281,36 +210,27 @@ struct PopoverRootView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
                     Task { await viewModel.refreshNow() }
-                } label: {
+                } label: { _ in
                     Text(viewModel.isConnecting ? "连接中…" : "重试连接")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .disabled(viewModel.isConnecting)
                 .opacity(viewModel.isConnecting ? 0.6 : 1.0)
 
-                Button {
+                MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
                     viewModel.isSettingsOpen = true
-                } label: {
+                } label: { _ in
                     Text("打开设置")
                         .font(.system(size: 12))
                         .foregroundColor(theme.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .magpieCard(cornerRadius: 8)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
 
             if !viewModel.lastOfflineTrafficHint.isEmpty {
@@ -331,9 +251,7 @@ struct PopoverRootView: View {
 
     private var authenticatedTabsShell: some View {
         let activeToast: String? = {
-            guard let toast = viewModel.toastText,
-                  !toast.isEmpty,
-                  toast != viewModel.bannerText else {
+            guard let toast = viewModel.toastText, !toast.isEmpty else {
                 return nil
             }
             return toast
@@ -415,6 +333,16 @@ struct PopoverRootView: View {
             }
             return viewModel.smsItems.filter { $0.tag == .unread }.count
         }()
+        let isSmsFull = viewModel.smsTotalCapacity > 0 && viewModel.smsUsedCount >= viewModel.smsTotalCapacity
+        let smsBadgeText: String? = {
+            if isSmsFull && unreadCount == 0 {
+                return "满"
+            }
+            if unreadCount > 0 {
+                return unreadCount > 99 ? "99+" : "\(unreadCount)"
+            }
+            return nil
+        }()
 
         return HStack(spacing: 2) {
             tabPill(tab: .overview, title: "概览")
@@ -426,7 +354,8 @@ struct PopoverRootView: View {
             tabPill(
                 tab: .sms,
                 title: "短信",
-                unreadBadge: unreadCount > 0 ? (unreadCount > 99 ? "99+" : "\(unreadCount)") : nil
+                unreadBadge: smsBadgeText,
+                isAlertBadge: isSmsFull
             )
             tabPill(tab: .sim, title: "切卡")
         }
@@ -441,47 +370,22 @@ struct PopoverRootView: View {
         tab: MainTab,
         title: String,
         secondaryCount: String? = nil,
-        unreadBadge: String? = nil
+        unreadBadge: String? = nil,
+        isAlertBadge: Bool = false
     ) -> some View {
         let isActive = viewModel.selectedTab == tab
         return Button {
             viewModel.selectedTab = tab
         } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                    .foregroundColor(isActive ? theme.text : theme.muted)
-
-                if let secondaryCount {
-                    Text(secondaryCount)
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundColor(theme.muted)
-                }
-
-                if let unreadBadge {
-                    Text(unreadBadge)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(theme.accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 0.5)
-                        .background(
-                            Capsule()
-                                .fill(theme.accentSoft)
-                        )
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5.5)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isActive ? theme.card : Color.clear)
-                    .shadow(color: isActive ? theme.pillShadow : .clear, radius: 1.5, x: 0, y: 1)
+            TabPillLabel(
+                title: title,
+                isActive: isActive,
+                secondaryCount: secondaryCount,
+                unreadBadge: unreadBadge,
+                isAlertBadge: isAlertBadge
             )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MagpieButtonStyle(pressScale: 1.0))
     }
 
     // MARK: - Bottom Bar
@@ -505,6 +409,55 @@ struct PopoverRootView: View {
                 .fill(theme.border)
                 .frame(height: 1)
         }
+    }
+}
+
+private struct TabPillLabel: View {
+    @Environment(\.magpieTheme) private var theme
+    @Environment(\.isMagpieButtonHovered) private var isHovered
+    let title: String
+    let isActive: Bool
+    let secondaryCount: String?
+    let unreadBadge: String?
+    var isAlertBadge: Bool = false
+
+    var body: some View {
+        let badgeFg = isAlertBadge ? theme.red : theme.accent
+        let badgeBg = isAlertBadge ? theme.red.opacity(0.14) : theme.accentSoft
+
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                .foregroundColor(isActive ? theme.text : (isHovered ? theme.text : theme.muted))
+
+            if let secondaryCount {
+                Text(secondaryCount)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundColor(theme.muted)
+            }
+
+            if let unreadBadge {
+                Text(unreadBadge)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(badgeFg)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 0.5)
+                    .background(
+                        Capsule()
+                            .fill(badgeBg)
+                    )
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isActive ? theme.card : (isHovered ? theme.hover.opacity(0.65) : Color.clear))
+                .shadow(color: isActive ? theme.pillShadow : .clear, radius: 1.5, x: 0, y: 1)
+        )
+        .contentShape(Rectangle())
     }
 }
 

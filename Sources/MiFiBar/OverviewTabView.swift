@@ -23,82 +23,127 @@ struct OverviewTabView: View {
 
     @ViewBuilder
     private func speedAndThermalCard(snap: OverviewSnapshot?) -> some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("实时速率与温度")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(theme.text)
                 Spacer()
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
 
-            Rectangle()
-                .fill(theme.hairline)
-                .frame(height: 1)
-
-            HStack(spacing: 0) {
-                heroMetricCell(
-                    title: "↓ 下载",
-                    value: formatSpeed(snap?.downloadMbps),
-                    valueColor: theme.text,
-                    subtitle: "Mb/s"
+            HStack(spacing: 8) {
+                speedMetricTile(
+                    label: "下行速率",
+                    arrowSystemName: "arrow.down",
+                    mbps: snap?.downloadMbps
                 )
-
-                Rectangle()
-                    .fill(theme.hairline)
-                    .frame(width: 1)
-
-                heroMetricCell(
-                    title: "↑ 上传",
-                    value: formatSpeed(snap?.uploadMbps),
-                    valueColor: theme.text,
-                    subtitle: "Mb/s"
+                speedMetricTile(
+                    label: "上行速率",
+                    arrowSystemName: "arrow.up",
+                    mbps: snap?.uploadMbps
                 )
-
-                Rectangle()
-                    .fill(theme.hairline)
-                    .frame(width: 1)
-
-                let tempText = snap?.cpuTempC.map { "\($0)°C" } ?? "—"
-                let thermalLevel = snap?.thermalLevel ?? .unknown
-                heroMetricCell(
-                    title: "芯片温度",
-                    value: tempText,
-                    valueColor: theme.thermalColor(thermalLevel),
-                    subtitle: thermalLevel.label
+                cpuThermalTile(
+                    tempC: snap?.cpuTempC,
+                    level: snap?.thermalLevel ?? .unknown
                 )
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(14)
         .magpieCard(cornerRadius: 12)
     }
 
-    private func heroMetricCell(
-        title: String,
-        value: String,
-        valueColor: Color,
-        subtitle: String
+    private func speedMetricTile(
+        label: String,
+        arrowSystemName: String,
+        mbps: Double?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 11.5))
-                .foregroundColor(theme.muted)
-            Text(value)
-                .font(.system(size: 18, weight: .bold))
-                .monospacedDigit()
-                .foregroundColor(valueColor)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Image(systemName: arrowSystemName)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(theme.subtle)
+            }
+
+            if let mbps {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(formatSpeed(mbps))
+                        .font(.system(size: 14, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                    Text("Mb/s")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.muted)
+                }
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            Text(subtitle)
-                .font(.system(size: 11.5))
-                .foregroundColor(theme.muted)
-                .lineLimit(1)
+            } else {
+                Text("—")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(theme.muted)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.canvas)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func cpuThermalTile(
+        tempC: Int?,
+        level: ThermalLevel
+    ) -> some View {
+        let col = theme.thermalColor(level)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text("CPU温度")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+
+            if let tempC {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text("\(tempC)")
+                        .font(.system(size: 14, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundColor(col)
+                    Text("°C")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(col)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            } else {
+                Text("—")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(theme.muted)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.canvas)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.hairline, lineWidth: 1)
+        )
     }
 
     @ViewBuilder

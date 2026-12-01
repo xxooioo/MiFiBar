@@ -119,7 +119,7 @@ struct DevicesTabView: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
     }
 
     @ViewBuilder
@@ -150,29 +150,19 @@ struct DevicesTabView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 5) {
-                    Button {
+                    MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
                         confirmBlockID = nil
                         renameError = nil
                         renameDraft = dev.name
                         editingDeviceID = dev.id
                         isRenameFieldFocused = true
-                    } label: {
+                    } label: { _ in
                         Text("改名")
                             .font(.system(size: 11.5))
                             .foregroundColor(theme.text)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 2.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(theme.canvas)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(theme.border, lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                     .disabled(locked)
                     .opacity(locked ? 0.45 : 1.0)
 
@@ -194,23 +184,17 @@ struct DevicesTabView: View {
                             .help("禁止拉黑当前本机，防止断开管理连接")
                     } else {
                         let disableBlock = locked || aclBlocked
-                        Button {
+                        MagpieHoverFillButton(kind: .dangerSoft(cornerRadius: 6)) {
                             editingDeviceID = nil
                             renameError = nil
                             confirmBlockID = dev.id
-                        } label: {
+                        } label: { _ in
                             Text("拉黑")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.red)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(theme.red.opacity(0.11))
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(disableBlock)
                         .opacity(disableBlock ? 0.45 : 1.0)
                     }
@@ -228,7 +212,7 @@ struct DevicesTabView: View {
             if isEditing {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        MagpieInputBox(cornerRadius: 6) {
+                        MagpieInputBox(cornerRadius: 6, isFocused: isRenameFieldFocused) {
                             TextField("输入设备备注名（1~32 字符）", text: $renameDraft)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12))
@@ -250,36 +234,27 @@ struct DevicesTabView: View {
                                 )
                         }
 
-                        Button {
+                        MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
                             submitRename(for: dev)
-                        } label: {
+                        } label: { _ in
                             Text(viewModel.isWriteBusy ? "保存中…" : "保存")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.onAccent)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(theme.accent)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.5 : 1.0)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 6)) {
                             clearInlineState()
-                        } label: {
+                        } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
-                                .magpieCard(cornerRadius: 6)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                     }
 
                     if let renameError {
@@ -299,37 +274,28 @@ struct DevicesTabView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     HStack(spacing: 5) {
-                        Button {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
                             clearInlineState()
-                        } label: {
+                        } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .magpieCard(cornerRadius: 5)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 5)) {
                             Task {
                                 let ok = await viewModel.blockDevice(dev)
                                 if ok { clearInlineState() }
                             }
-                        } label: {
+                        } label: { _ in
                             Text(viewModel.isWriteBusy ? "处理中…" : "确认拉黑")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(theme.red)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.5 : 1.0)
                     }
@@ -361,31 +327,26 @@ struct DevicesTabView: View {
                     .foregroundColor(theme.text)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button {
+                MagpieHoverFillButton(kind: .accentSoft(cornerRadius: 6)) {
                     confirmUnblockID = isConfirmingUnblock ? nil : dev.id
-                } label: {
+                } label: { _ in
                     Text("移出黑名单")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(theme.accent)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(theme.accentSoft)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .disabled(locked)
                 .opacity(locked ? 0.45 : 1.0)
             }
 
             HStack {
                 Text("已拦截（离线）")
+                    .font(.system(size: 11.5))
                 Spacer()
                 Text(dev.displayMac)
+                    .font(.system(size: 11.5, design: .monospaced))
             }
-            .font(.system(size: 11.5, design: .monospaced))
             .foregroundColor(theme.muted)
 
             if isConfirmingUnblock {
@@ -396,37 +357,28 @@ struct DevicesTabView: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     HStack(spacing: 5) {
-                        Button {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
                             confirmUnblockID = nil
-                        } label: {
+                        } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .magpieCard(cornerRadius: 5)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .primary(cornerRadius: 5)) {
                             Task {
                                 let ok = await viewModel.unblockDevice(dev)
                                 if ok { confirmUnblockID = nil }
                             }
-                        } label: {
+                        } label: { _ in
                             Text(viewModel.isWriteBusy ? "处理中…" : "确认移出")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.onAccent)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(theme.accent)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.5 : 1.0)
                     }

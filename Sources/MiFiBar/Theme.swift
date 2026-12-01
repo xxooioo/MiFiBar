@@ -161,3 +161,163 @@ extension View {
         modifier(MagpieCardModifier(cornerRadius: cornerRadius))
     }
 }
+
+// MARK: - Interactive Button Style (Hover + Press Feedback)
+
+private struct MagpieButtonHoveredKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var isMagpieButtonHovered: Bool {
+        get { self[MagpieButtonHoveredKey.self] }
+        set { self[MagpieButtonHoveredKey.self] = newValue }
+    }
+}
+
+struct MagpieButtonStyle: ButtonStyle {
+    var pressScale: CGFloat = 0.97
+
+    func makeBody(configuration: Configuration) -> some View {
+        MagpieButtonStyleBody(configuration: configuration, pressScale: pressScale)
+    }
+}
+
+private struct MagpieButtonStyleBody: View {
+    let configuration: ButtonStyle.Configuration
+    let pressScale: CGFloat
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let activePress = configuration.isPressed && isEnabled
+        configuration.label
+            .environment(\.isMagpieButtonHovered, isHovered && isEnabled)
+            .brightness((isHovered && isEnabled && !activePress) ? 0.02 : 0)
+            .scaleEffect((activePress && !reduceMotion) ? pressScale : 1.0)
+            .opacity(activePress ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: activePress)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .onChange(of: isEnabled) { enabled in
+                if !enabled {
+                    isHovered = false
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                if isHovered {
+                    isHovered = false
+                }
+            }
+    }
+}
+
+struct MagpieHoverFillButton<Label: View>: View {
+    enum Kind {
+        case card(cornerRadius: CGFloat)
+        case canvas(cornerRadius: CGFloat)
+        case primary(cornerRadius: CGFloat)
+        case accentSoft(cornerRadius: CGFloat)
+        case dangerSoft(cornerRadius: CGFloat)
+        case dangerSolid(cornerRadius: CGFloat)
+        case ghost(cornerRadius: CGFloat)
+        case ghostDanger(cornerRadius: CGFloat)
+    }
+
+    let kind: Kind
+    let action: () -> Void
+    @ViewBuilder let label: (_ isHovered: Bool) -> Label
+
+    var body: some View {
+        Button(action: action) {
+            MagpieHoverFillLabel(kind: kind, label: label)
+        }
+        .buttonStyle(MagpieButtonStyle())
+    }
+}
+
+private struct MagpieHoverFillLabel<Label: View>: View {
+    @Environment(\.magpieTheme) private var theme
+    @Environment(\.isMagpieButtonHovered) private var isHovered
+    let kind: MagpieHoverFillButton<Label>.Kind
+    let label: (_ isHovered: Bool) -> Label
+
+    var body: some View {
+        switch kind {
+        case .card(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(isHovered ? theme.hover : theme.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .strokeBorder(theme.border, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+
+        case .canvas(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(isHovered ? theme.hover : theme.canvas)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .strokeBorder(theme.border, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+
+        case .primary(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(theme.accent.opacity(isHovered ? 0.90 : 1.0))
+                )
+                .contentShape(Rectangle())
+
+        case .accentSoft(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(theme.accent.opacity(isHovered ? (theme.isDark ? 0.26 : 0.18) : (theme.isDark ? 0.18 : 0.12)))
+                )
+                .contentShape(Rectangle())
+
+        case .dangerSoft(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(theme.red.opacity(isHovered ? 0.18 : 0.11))
+                )
+                .contentShape(Rectangle())
+
+        case .dangerSolid(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(theme.red.opacity(isHovered ? 0.88 : 1.0))
+                )
+                .contentShape(Rectangle())
+
+        case .ghost(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(isHovered ? theme.hover : Color.clear)
+                )
+                .contentShape(Rectangle())
+
+        case .ghostDanger(let r):
+            label(isHovered)
+                .background(
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .fill(isHovered ? theme.red.opacity(0.11) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+    }
+}

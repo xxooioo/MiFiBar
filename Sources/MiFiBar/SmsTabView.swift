@@ -3,63 +3,154 @@ import MiFiBarCore
 import SwiftUI
 
 struct SmsTabView: View {
+    private enum CleanupMode {
+        case oldest20
+        case allRead
+    }
+
     @ObservedObject var viewModel: MiFiViewModel
     @Environment(\.magpieTheme) private var theme
 
     @State private var isComposeOpen: Bool = false
     @State private var isConfirmingSend: Bool = false
+    @State private var isCleanupOpen: Bool = false
+    @State private var pendingCleanupMode: CleanupMode?
     @State private var confirmDeleteID: String?
+    @State private var copiedSmsID: String?
+    @State private var copyFeedbackGeneration: UInt64 = 0
 
     var body: some View {
         let locked = viewModel.isWriteLocked
         let activeSim = viewModel.snapshot?.activeSim
         let isBuiltInESIM = activeSim?.isBuiltInESIM == true
-        let isStorageFull = viewModel.smsTotalCapacity > 0 && viewModel.smsUsedCount >= viewModel.smsTotalCapacity
+        let totalCap = viewModel.smsTotalCapacity
+        let usedCount = viewModel.smsUsedCount
+        let isStorageFull = totalCap > 0 && usedCount >= totalCap
+        let remainingSlots = max(0, totalCap - usedCount)
+        let isNearFull = totalCap > 0 && !isStorageFull && remainingSlots <= 10
+        let unread = viewModel.unreadSmsItems
+        let nonUnread = viewModel.nonUnreadSmsItems
+        let hasAnySms = !viewModel.smsItems.isEmpty
+        let canOpenCleanup = hasAnySms && !locked
+        let cleanupHelpText: String = {
+            if isCleanupOpen { return "收起批量清理面板" }
+            if !hasAnySms { return "当前暂无短信记录" }
+            if locked { return "正在执行操作，请稍候" }
+            return "批量标为已读或清理历史短信"
+        }()
         let canCompose = !locked && !isBuiltInESIM && !isStorageFull
         let composeHelpText: String = {
             if isComposeOpen { return "收起写短信面板" }
             if isBuiltInESIM { return "当前内置流量 eSIM 不支持发送短信" }
             if isStorageFull {
-                return "设备短信存储已满（\(viewModel.smsUsedCount)/\(viewModel.smsTotalCapacity)），请先删除旧短信"
+                return "设备短信存储已满（\(usedCount)/\(totalCap)），请先清理旧短信"
             }
             if locked { return "正在执行操作，请稍候" }
             return "撰写并发送新短信"
         }()
 
         VStack(spacing: 0) {
-            // Top Capacity + Compose Button Bar
-            HStack {
+            // Top Capacity + Cleanup + Compose Button Bar
+            HStack(spacing: 6) {
                 let simSuffix = activeSim?.shortTitle ?? "设备存储"
-                Text("已存 \(viewModel.smsUsedCount) / \(viewModel.smsTotalCapacity) 条 · \(simSuffix)")
+                let countColor: Color = {
+                    if isStorageFull { return theme.red }
+                    if isNearFull { return theme.orange }
+                    return theme.muted
+                }()
+                Text("已存 \(usedCount) / \(totalCap) 条 · \(simSuffix)")
                     .font(.system(size: 12))
                     .monospacedDigit()
-                    .foregroundColor(isStorageFull ? theme.red : theme.muted)
+                    .foregroundColor(countColor)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.9)
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
-                Button {
+                MagpieHoverFillButton(
+                    kind: isCleanupOpen ? .accentSoft(cornerRadius: 8) : .card(cornerRadius: 8)
+                ) {
+                    isComposeOpen = false
+                    isConfirmingSend = false
+                    pendingCleanupMode = nil
+                    confirmDeleteID = nil
+                    isCleanupOpen.toggle()
+                } label: { _ in
+                    Text(isCleanupOpen ? "收起清理" : "清理")
+                        .font(.system(size: 12, weight: isCleanupOpen ? .medium : .regular))
+                        .foregroundColor(isCleanupOpen ? theme.accent : theme.text)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                }
+                .disabled(!canOpenCleanup && !isCleanupOpen)
+                .opacity((!canOpenCleanup && !isCleanupOpen) ? 0.45 : 1.0)
+                .help(cleanupHelpText)
+
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
+                    isCleanupOpen = false
+                    pendingCleanupMode = nil
+                    confirmDeleteID = nil
                     isConfirmingSend = false
                     isComposeOpen.toggle()
-                } label: {
+                } label: { _ in
                     Text(isComposeOpen ? "收起" : "写短信")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .disabled(!canCompose && !isComposeOpen)
                 .opacity((!canCompose && !isComposeOpen) ? 0.45 : 1.0)
                 .help(composeHelpText)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
+
+            // Capacity Full / Near-Full Inline Alert Banner (directly below capacity row)
+            if isStorageFull || isNearFull {
+                let alertColor = isStorageFull ? theme.red : theme.orange
+                let alertText = isStorageFull
+                    ? "短信存储已满（\(usedCount)/\(totalCap)），无法收发新短信"
+                    : "短信空间仅剩 \(remainingSlots) 条（\(usedCount)/\(totalCap)），建议及时清理"
+
+                HStack(spacing: 6) {
+                    Text(alertText)
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundColor(isStorageFull ? alertColor : theme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+                    Spacer(minLength: 4)
+                    if !isCleanupOpen && hasAnySms {
+                        MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
+                            isComposeOpen = false
+                            isConfirmingSend = false
+                            pendingCleanupMode = nil
+                            isCleanupOpen = true
+                        } label: { _ in
+                            Text("立即清理 ›")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(alertColor)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1.5)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(alertColor.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(alertColor.opacity(0.32), lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
 
             // Built-in eSIM SMS hard-disable notice
             if isBuiltInESIM {
@@ -85,6 +176,13 @@ struct SmsTabView: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
+            }
+
+            // Collapsible Batch Cleanup Card
+            if isCleanupOpen && hasAnySms {
+                cleanupCard(unread: unread, nonUnread: nonUnread, locked: locked)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
 
             // Collapsible Compose Card
@@ -120,6 +218,157 @@ struct SmsTabView: View {
                 isConfirmingSend = false
             }
         }
+        .onChange(of: hasAnySms) { hasItems in
+            if !hasItems {
+                isCleanupOpen = false
+                pendingCleanupMode = nil
+            }
+        }
+        .onChange(of: nonUnread.isEmpty) { isEmpty in
+            if isEmpty {
+                pendingCleanupMode = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cleanupCard(unread: [SmsItem], nonUnread: [SmsItem], locked: Bool) -> some View {
+        let oldest20 = viewModel.oldestNonUnreadSmsItems(limit: 20)
+        let hasUnread = !unread.isEmpty
+        let hasNonUnread = !nonUnread.isEmpty
+        let clearReadTitle = hasNonUnread ? "清空已读 (\(nonUnread.count))" : "清空已读"
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("删除操作将自动保留未读短信")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.muted)
+                Spacer()
+                if hasUnread {
+                    Text("未读 \(unread.count) 条")
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundColor(theme.accent)
+                }
+            }
+
+            HStack(spacing: 6) {
+                MagpieHoverFillButton(kind: .accentSoft(cornerRadius: 7)) {
+                    pendingCleanupMode = nil
+                    Task {
+                        _ = await viewModel.markAllSmsRead()
+                    }
+                } label: { _ in
+                    Text("全部标为已读")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                }
+                .disabled(locked || !hasUnread)
+                .opacity((locked || !hasUnread) ? 0.45 : 1.0)
+
+                MagpieHoverFillButton(
+                    kind: pendingCleanupMode == .oldest20 ? .accentSoft(cornerRadius: 7) : .canvas(cornerRadius: 7)
+                ) {
+                    pendingCleanupMode = (pendingCleanupMode == .oldest20) ? nil : .oldest20
+                } label: { _ in
+                    Text("删最早 20 条")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(pendingCleanupMode == .oldest20 ? theme.accent : theme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                }
+                .disabled(locked || !hasNonUnread)
+                .opacity((locked || !hasNonUnread) ? 0.45 : 1.0)
+
+                MagpieHoverFillButton(kind: .dangerSoft(cornerRadius: 7)) {
+                    pendingCleanupMode = (pendingCleanupMode == .allRead) ? nil : .allRead
+                } label: { _ in
+                    Text(clearReadTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(theme.red)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                }
+                .disabled(locked || !hasNonUnread)
+                .opacity((locked || !hasNonUnread) ? 0.45 : 1.0)
+            }
+
+            if let mode = pendingCleanupMode {
+                let targets = (mode == .oldest20) ? oldest20 : nonUnread
+                let confirmTitle: String = {
+                    switch mode {
+                    case .oldest20:
+                        return nonUnread.count > 20
+                            ? "确认删除最早的 \(targets.count) 条已读/已发短信？"
+                            : "当前共 \(targets.count) 条已读/已发短信，确认全部删除？"
+                    case .allRead:
+                        return "确认清空全部 \(targets.count) 条已读/已发短信？"
+                    }
+                }()
+
+                HStack(spacing: 8) {
+                    Text(confirmTitle)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 5) {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
+                            pendingCleanupMode = nil
+                        } label: { _ in
+                            Text("取消")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.text)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                        }
+
+                        MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 5)) {
+                            let batch = targets
+                            Task {
+                                let ok = await viewModel.deleteSmsBatch(batch)
+                                if ok {
+                                    pendingCleanupMode = nil
+                                    confirmDeleteID = nil
+                                    isCleanupOpen = false
+                                }
+                            }
+                        } label: { _ in
+                            Text(viewModel.isWriteBusy ? "清理中…" : "确认删除")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                        }
+                        .disabled(locked)
+                        .opacity(locked ? 0.5 : 1.0)
+                    }
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.red.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.red.opacity(0.30), lineWidth: 1)
+                )
+            }
+        }
+        .padding(10)
+        .magpieCard(cornerRadius: 12)
     }
 
     @ViewBuilder
@@ -157,21 +406,15 @@ struct SmsTabView: View {
 
                 Spacer()
 
-                Button {
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
                     validateAndAskSend(counter: counter)
-                } label: {
-                    Text("发送…")
+                } label: { _ in
+                    Text("发送")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .disabled(locked || counter.isOverLimit)
                 .opacity((locked || counter.isOverLimit) ? 0.45 : 1.0)
             }
@@ -187,20 +430,17 @@ struct SmsTabView: View {
 
                     HStack(spacing: 6) {
                         Spacer(minLength: 0)
-                        Button {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
                             isConfirmingSend = false
-                        } label: {
+                        } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .magpieCard(cornerRadius: 5)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .primary(cornerRadius: 5)) {
                             let bodyToSend = viewModel.smsDraftBody
                             Task {
                                 let ok = await viewModel.sendSms(to: cleanRecipient, body: bodyToSend)
@@ -209,19 +449,13 @@ struct SmsTabView: View {
                                     isComposeOpen = false
                                 }
                             }
-                        } label: {
+                        } label: { _ in
                             Text(viewModel.isWriteBusy ? "发送中…" : "确认发送")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.onAccent)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(theme.accent)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.5 : 1.0)
                     }
@@ -244,6 +478,7 @@ struct SmsTabView: View {
     @ViewBuilder
     private func smsCard(item: SmsItem, locked: Bool) -> some View {
         let isConfirmingDelete = confirmDeleteID == item.id
+        let isJustCopied = copiedSmsID == item.id
         let headerNumber = (item.tag == .sent || item.tag == .failed) ? "发往 \(item.number)" : item.number
 
         VStack(alignment: .leading, spacing: 6) {
@@ -269,29 +504,14 @@ struct SmsTabView: View {
                     }
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 6)
 
-                HStack(spacing: 8) {
-                    Text(item.displayTime)
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundColor(theme.muted)
-                    Button {
-                        confirmDeleteID = isConfirmingDelete ? nil : item.id
-                    } label: {
-                        Text("删除")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.muted)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(locked)
-                    .opacity(locked ? 0.45 : 1.0)
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                Text(item.displayTime)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             Text(item.body)
@@ -301,46 +521,52 @@ struct SmsTabView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
 
-            if item.otpCode != nil || item.tag == .unread {
-                HStack(spacing: 6) {
-                    Spacer()
+            HStack(spacing: 6) {
+                if let code = item.otpCode {
+                    MagpieHoverFillButton(kind: .accentSoft(cornerRadius: 6)) {
+                        triggerCopyOtp(item: item, code: code)
+                    } label: { _ in
+                        Text(isJustCopied ? "✓ 已复制 \(code)" : "复制验证码 \(code)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundColor(theme.accent)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 5) {
                     if item.tag == .unread {
-                        Button {
+                        MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
                             Task { await viewModel.markSmsRead(item) }
-                        } label: {
-                            Text("标已读")
+                        } label: { _ in
+                            Text("标为已读")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2.5)
-                                .magpieCard(cornerRadius: 6)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.45 : 1.0)
                     }
 
-                    if let code = item.otpCode {
-                        Button {
-                            Task { await viewModel.copyOtp(item, code: code) }
-                        } label: {
-                            Text("复制 \(code)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundColor(theme.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(theme.accentSoft)
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                    MagpieHoverFillButton(kind: .ghostDanger(cornerRadius: 6)) {
+                        confirmDeleteID = isConfirmingDelete ? nil : item.id
+                    } label: { isHovered in
+                        Text("删除")
+                            .font(.system(size: 11.5))
+                            .foregroundColor((isHovered || isConfirmingDelete) ? theme.red : theme.muted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
                     }
+                    .disabled(locked)
+                    .opacity(locked ? 0.45 : 1.0)
                 }
             }
+            .padding(.top, 1)
 
             if isConfirmingDelete {
                 HStack(spacing: 8) {
@@ -349,37 +575,28 @@ struct SmsTabView: View {
                         .foregroundColor(theme.text)
                     Spacer(minLength: 4)
                     HStack(spacing: 5) {
-                        Button {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
                             confirmDeleteID = nil
-                        } label: {
+                        } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(theme.text)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2.5)
-                                .magpieCard(cornerRadius: 5)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 5)) {
                             Task {
                                 let ok = await viewModel.deleteSms(item)
                                 if ok { confirmDeleteID = nil }
                             }
-                        } label: {
+                        } label: { _ in
                             Text(viewModel.isWriteBusy ? "删除中…" : "删除")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .fill(theme.red)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .disabled(locked)
                         .opacity(locked ? 0.5 : 1.0)
                     }
@@ -397,6 +614,19 @@ struct SmsTabView: View {
         }
         .padding(10)
         .magpieCard(cornerRadius: 12)
+    }
+
+    private func triggerCopyOtp(item: SmsItem, code: String) {
+        copyFeedbackGeneration &+= 1
+        let gen = copyFeedbackGeneration
+        copiedSmsID = item.id
+        Task { @MainActor in
+            await viewModel.copyOtp(item, code: code)
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if copyFeedbackGeneration == gen, copiedSmsID == item.id {
+                copiedSmsID = nil
+            }
+        }
     }
 
     private func smsTagBadge(text: String, textColor: Color, bgColor: Color, hasBorder: Bool) -> some View {

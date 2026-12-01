@@ -33,14 +33,12 @@ struct SettingsView: View {
 
     private var appVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.1"
     }
 
     var body: some View {
         let activeToast: String? = {
-            guard let toast = viewModel.toastText,
-                  !toast.isEmpty,
-                  toast != viewModel.bannerText else {
+            guard let toast = viewModel.toastText, !toast.isEmpty else {
                 return nil
             }
             return toast
@@ -59,7 +57,7 @@ struct SettingsView: View {
                         .padding(.trailing, 6)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MagpieButtonStyle())
 
                 Spacer()
 
@@ -171,81 +169,92 @@ struct SettingsView: View {
                 .fill(theme.hairline)
                 .frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
+            VStack(alignment: .leading, spacing: 9) {
+                let activeAccentName = viewModel.customAccentHex != nil ? "自定义" : viewModel.presetAccent.displayName
+                HStack(alignment: .firstTextBaseline) {
                     Text("强调色")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.text)
                     Spacer()
-                    HStack(spacing: 8) {
-                        ForEach(PresetAccent.allCases, id: \.self) { preset in
-                            let swatchColor = preset.color(isDark: theme.isDark)
-                            let isSelected = (viewModel.customAccentHex == nil && viewModel.presetAccent == preset)
-                            Button {
-                                isCustomColorOpen = false
-                                customHexError = nil
-                                viewModel.selectPresetAccent(preset)
-                            } label: {
-                                Circle()
-                                    .fill(swatchColor)
-                                    .frame(width: 16, height: 16)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(theme.card, lineWidth: isSelected ? 2 : 0)
-                                            .frame(width: 20, height: 20)
-                                    )
-                                    .background(
-                                        Circle()
-                                            .strokeBorder(swatchColor, lineWidth: isSelected ? 1.8 : 0)
-                                            .frame(width: 22, height: 22)
-                                    )
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(preset.displayName)
-                            .accessibilityLabel("强调色：\(preset.displayName)")
-                        }
+                    Text("\(activeAccentName) · \(theme.accentHex)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(theme.muted)
+                        .lineLimit(1)
+                }
 
-                        // Inline Custom '+' Swatch
-                        let customHex = viewModel.customAccentHex
-                        let hasCustom = (customHex != nil)
-                        let customBg = customHex.flatMap(Color.init(hexString:)) ?? theme.card
-                        let customPlusColor = customHex.map(MagpieTheme.onColor(forHex:)) ?? theme.muted
-                        Button {
-                            customHexDraft = customHex ?? theme.accentHex
-                            customHexError = nil
-                            isCustomColorOpen.toggle()
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(customBg)
-                                    .frame(width: 16, height: 16)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(theme.border, lineWidth: 1)
-                                    )
-                                Text("+")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(customPlusColor)
-                                    .offset(y: -0.5)
-                            }
-                            .background(
-                                Circle()
-                                    .strokeBorder(customBg, lineWidth: hasCustom ? 1.8 : 0)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(hasCustom ? theme.border.opacity(0.6) : Color.clear, lineWidth: 0.75)
-                                    )
-                                    .frame(width: 22, height: 22)
-                            )
-                            .frame(width: 22, height: 22)
-                            .contentShape(Circle())
+                HStack(spacing: 0) {
+                    ForEach(Array(PresetAccent.allCases.enumerated()), id: \.element) { idx, preset in
+                        let swatchColor = preset.color(isDark: theme.isDark)
+                        let isSelected = (viewModel.customAccentHex == nil && viewModel.presetAccent == preset)
+                        if idx > 0 {
+                            Spacer(minLength: 2)
                         }
-                        .buttonStyle(.plain)
-                        .help("自定义强调色")
-                        .accessibilityLabel("自定义强调色")
+                        Button {
+                            isCustomColorOpen = false
+                            customHexError = nil
+                            viewModel.selectPresetAccent(preset)
+                        } label: {
+                            Circle()
+                                .fill(swatchColor)
+                                .frame(width: 17, height: 17)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(theme.card, lineWidth: isSelected ? 2 : 0)
+                                        .frame(width: 21, height: 21)
+                                )
+                                .background(
+                                    Circle()
+                                        .strokeBorder(swatchColor, lineWidth: isSelected ? 1.8 : 0)
+                                        .frame(width: 24, height: 24)
+                                )
+                                .frame(width: 28, height: 28)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(MagpieButtonStyle(pressScale: 0.92))
+                        .help(preset.displayName)
+                        .accessibilityLabel("强调色：\(preset.displayName)")
                     }
+
+                    Spacer(minLength: 2)
+
+                    // Inline Custom '+' Swatch
+                    let customHex = viewModel.customAccentHex
+                    let hasCustom = (customHex != nil)
+                    let customBg = customHex.flatMap(Color.init(hexString:)) ?? theme.canvas
+                    let customPlusColor = customHex.map(MagpieTheme.onColor(forHex:)) ?? theme.muted
+                    Button {
+                        customHexDraft = customHex ?? theme.accentHex
+                        customHexError = nil
+                        isCustomColorOpen.toggle()
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(customBg)
+                                .frame(width: 17, height: 17)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(theme.border, lineWidth: 1)
+                                )
+                            Text("+")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(customPlusColor)
+                                .offset(y: -0.5)
+                        }
+                        .background(
+                            Circle()
+                                .strokeBorder(customBg, lineWidth: hasCustom ? 1.8 : 0)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(hasCustom ? theme.border.opacity(0.6) : Color.clear, lineWidth: 0.75)
+                                )
+                                .frame(width: 24, height: 24)
+                        )
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(MagpieButtonStyle(pressScale: 0.92))
+                    .help("自定义强调色")
+                    .accessibilityLabel("自定义强调色")
                 }
 
                 if isCustomColorOpen {
@@ -272,7 +281,7 @@ struct SettingsView: View {
                                         .frame(width: 20, height: 20)
                                         .contentShape(Circle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(MagpieButtonStyle(pressScale: 0.92))
                                 .accessibilityLabel("预设色值 \(hex)")
                             }
                         }
@@ -295,21 +304,15 @@ struct SettingsView: View {
                                 )
                             }
 
-                            Button {
+                            MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
                                 submitCustomHex()
-                            } label: {
+                            } label: { _ in
                                 Text("应用")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(theme.onAccent)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4.5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(theme.accent)
-                                    )
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
 
                         if let customHexError {
@@ -352,13 +355,26 @@ struct SettingsView: View {
                 )
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
     }
 
     // MARK: - 2. Local Quota & Per-SIM Ledger Card (Works Offline)
 
+    private func isLocalQuotaDirty(against summary: SimTrafficSummary) -> Bool {
+        let trimmedQuota = quotaGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftQuota: Double? = trimmedQuota.isEmpty ? 0 : Double(trimmedQuota)
+        let trimmedDay = resetDayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftDay = Int(trimmedDay)
+        guard let q = draftQuota, q.isFinite, q >= 0, q <= 999_999,
+              let d = draftDay, (1...28).contains(d) else {
+            return true
+        }
+        return abs(q - summary.quotaGB) >= 0.005 || d != summary.resetDay
+    }
+
     private var localQuotaCard: some View {
         let summary = viewModel.trafficSummary(for: selectedQuotaCard)
+        let isQuotaDirty = isLocalQuotaDirty(against: summary)
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
@@ -395,7 +411,7 @@ struct SettingsView: View {
                             )
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
                 }
             }
             .padding(2)
@@ -441,36 +457,39 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 8) {
-                Button {
-                    submitSaveLocalQuota()
-                } label: {
-                    Text("保存本地套餐")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
+                if isQuotaDirty {
+                    MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
+                        submitSaveLocalQuota()
+                    } label: { _ in
+                        Text("保存套餐更改")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                } else {
+                    MagpieHoverFillButton(kind: .canvas(cornerRadius: 8)) {
+                        submitSaveLocalQuota()
+                    } label: { isHovered in
+                        Text("已同步本地套餐")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(isHovered ? theme.text : theme.muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
                 }
-                .buttonStyle(.plain)
 
-                Button {
+                MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
                     isConfirmingResetZero = false
                     calibrateGBDraft = String(format: "%.2f", summary.usedGB)
                     isCalibrateOpen.toggle()
-                } label: {
+                } label: { _ in
                     Text(isCalibrateOpen ? "收起校准" : "校准/归零")
                         .font(.system(size: 12))
                         .foregroundColor(theme.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .magpieCard(cornerRadius: 8)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
 
             if isCalibrateOpen {
@@ -488,57 +507,39 @@ struct SettingsView: View {
                             )
                         }
 
-                        Button {
+                        MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
                             submitCalibrateUsage()
-                        } label: {
+                        } label: { _ in
                             Text("确认校准")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.onAccent)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(theme.accent)
-                                )
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
                         if isConfirmingResetZero {
-                            Button {
+                            MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 6)) {
                                 viewModel.resetLocalUsage(for: selectedQuotaCard)
                                 calibrateGBDraft = "0.00"
                                 isConfirmingResetZero = false
                                 isCalibrateOpen = false
-                            } label: {
+                            } label: { _ in
                                 Text("确认归零")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(theme.red)
-                                    )
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         } else {
-                            Button {
+                            MagpieHoverFillButton(kind: .dangerSoft(cornerRadius: 6)) {
                                 isConfirmingResetZero = true
-                            } label: {
+                            } label: { _ in
                                 Text("归零")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(theme.red)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(theme.red.opacity(0.11))
-                                    )
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                         }
                     }
 
@@ -676,67 +677,57 @@ struct SettingsView: View {
             HStack {
                 if isConfirmingClearPassword {
                     HStack(spacing: 5) {
-                        Button {
+                        MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
                             isConfirmingClearPassword = false
-                        } label: {
+                        } label: { isHovered in
                             Text("取消")
                                 .font(.system(size: 11.5))
-                                .foregroundColor(theme.muted)
+                                .foregroundColor(isHovered ? theme.text : theme.muted)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 4)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
 
-                        Button {
+                        MagpieHoverFillButton(kind: .ghostDanger(cornerRadius: 6)) {
                             viewModel.clearSavedPassword(for: trimmedIP)
                             passwordDraft = ""
                             isConfirmingClearPassword = false
-                        } label: {
+                        } label: { _ in
                             Text("确认清除")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(theme.red)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 4)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .disabled(viewModel.isWriteLocked)
+                        .opacity(viewModel.isWriteLocked ? 0.45 : 1.0)
                     }
                 } else {
-                    Button {
+                    MagpieHoverFillButton(kind: .ghostDanger(cornerRadius: 6)) {
                         isConfirmingClearPassword = true
-                    } label: {
+                    } label: { _ in
                         Text("清除密码")
                             .font(.system(size: 11.5))
                             .foregroundColor(theme.red)
                             .padding(.vertical, 4)
-                            .padding(.trailing, 6)
-                            .contentShape(Rectangle())
+                            .padding(.horizontal, 6)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!hasSavedForDraftIP)
-                    .opacity(hasSavedForDraftIP ? 1.0 : 0.45)
+                    .disabled(!hasSavedForDraftIP || viewModel.isWriteLocked)
+                    .opacity((hasSavedForDraftIP && !viewModel.isWriteLocked) ? 1.0 : 0.45)
                 }
 
                 Spacer()
 
-                Button {
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
                     submitSaveAndTestConnection()
-                } label: {
+                } label: { _ in
                     Text(isTestingConnection ? "验证中…" : "保存并测试")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.onAccent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.accent)
-                        )
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(isTestingConnection)
-                .opacity(isTestingConnection ? 0.6 : 1.0)
+                .disabled(isTestingConnection || viewModel.isWriteLocked)
+                .opacity((isTestingConnection || viewModel.isWriteLocked) ? 0.6 : 1.0)
             }
             .padding(.top, 2)
         }
@@ -934,13 +925,14 @@ struct SettingsView: View {
             return
         }
 
-        if abs(parsedQuota.rounded() - parsedQuota) < 0.001 {
-            quotaGBDraft = String(format: "%.0f", parsedQuota)
+        let roundedQuota = (parsedQuota * 10).rounded() / 10
+        if abs(roundedQuota.rounded() - roundedQuota) < 0.001 {
+            quotaGBDraft = String(format: "%.0f", roundedQuota)
         } else {
-            quotaGBDraft = String(format: "%.1f", parsedQuota)
+            quotaGBDraft = String(format: "%.1f", roundedQuota)
         }
         resetDayDraft = "\(d)"
-        viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: parsedQuota, resetDay: d)
+        viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: roundedQuota, resetDay: d)
     }
 
     private func submitCalibrateUsage() {
