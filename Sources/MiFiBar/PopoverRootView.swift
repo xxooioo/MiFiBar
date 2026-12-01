@@ -118,8 +118,11 @@ struct PopoverRootView: View {
 
                 HeaderIconButton(
                     systemName: "gearshape",
-                    tooltip: "设置（外观 / 强调色 / 套餐 / 连接）",
-                    isPopoverOpen: viewModel.isPopoverOpen
+                    tooltip: viewModel.hasAvailableUpdateBadge
+                        ? "设置（发现新版本可更新）"
+                        : "设置（外观 / 强调色 / 套餐 / 连接）",
+                    isPopoverOpen: viewModel.isPopoverOpen,
+                    showsBadgeDot: viewModel.hasAvailableUpdateBadge
                 ) {
                     viewModel.isSettingsOpen = true
                 }
@@ -593,6 +596,7 @@ private struct HeaderIconButton: View {
     let systemName: String
     let tooltip: String
     var isPopoverOpen: Bool = true
+    var showsBadgeDot: Bool = false
     let action: () -> Void
 
     @State private var isHovered: Bool = false
@@ -607,6 +611,18 @@ private struct HeaderIconButton: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isHovered ? theme.hover : Color.clear)
                 )
+                .overlay(alignment: .topTrailing) {
+                    if showsBadgeDot {
+                        Circle()
+                            .fill(theme.accent)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(
+                                Circle()
+                                    .stroke(isHovered ? theme.hover : theme.canvas, lineWidth: 1.5)
+                            )
+                            .offset(x: -4, y: 4)
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

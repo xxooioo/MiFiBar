@@ -29,8 +29,9 @@ jobs:
 
       - name: Create DMG installer, ZIP archive, and SHA-256 checksum
         run: |
-          DMG_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.dmg"
-          ZIP_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          # Fixed versionless filenames keep `/releases/latest/download/<file>` permanent across releases
+          DMG_FILE="MiFiBar-macOS-universal.dmg"
+          ZIP_FILE="MiFiBar-macOS-universal.zip"
           bash scripts/create_dmg.sh "$DMG_FILE"
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/MiFiBar.app "$ZIP_FILE"
           /usr/bin/shasum -a 256 "$ZIP_FILE" > "${ZIP_FILE}.sha256"
@@ -39,8 +40,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DMG_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.dmg"
-          ZIP_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          DMG_FILE="MiFiBar-macOS-universal.dmg"
+          ZIP_FILE="MiFiBar-macOS-universal.zip"
           PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
           COMMIT_BODY="$(git log -1 --format=%b)"
 
@@ -84,8 +85,8 @@ jobs:
             exit 1
           fi
 
-          DMG_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.dmg"
-          ZIP_FILE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          DMG_FILE="MiFiBar-macOS-universal.dmg"
+          ZIP_FILE="MiFiBar-macOS-universal.zip"
           SHA256_HEX="$(awk '{print $1}' "${ZIP_FILE}.sha256")"
           FILE_SIZE="$(wc -c < "$ZIP_FILE" | tr -d ' ')"
           COMMIT_BODY="$(git log -1 --format=%b)"
@@ -121,6 +122,7 @@ jobs:
               "tag_name": tag,
               "release_notes": notes,
               "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
+              "dmg_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest/download/MiFiBar-macOS-universal.dmg",
               "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
               "sha256": os.environ["SHA_ENV"],
               "size": int(os.environ["SIZE_ENV"]),

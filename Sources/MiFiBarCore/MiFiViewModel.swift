@@ -116,6 +116,8 @@ public final class InMemoryLoginItemController: LoginItemControlling, @unchecked
 public final class MiFiViewModel: ObservableObject {
     /// Factory default LAN management IP on ZTE F50 Pro (`MU3356`).
     public static let defaultGatewayIP = "192.168.0.1"
+    /// Interval between silent background update checks when `autoCheckUpdates` is enabled (12 hours).
+    public static let autoUpdateCheckInterval: TimeInterval = 12 * 3600
 
     // MARK: - Published Preferences
     @Published public var appearance: AppAppearance
@@ -124,6 +126,7 @@ public final class MiFiViewModel: ObservableObject {
     @Published public var gatewayIP: String
     @Published public private(set) var launchAtLogin: Bool
     @Published public private(set) var autoHideWhenDisconnected: Bool
+    @Published public private(set) var autoCheckUpdates: Bool
     @Published public private(set) var needsLoginItemApproval: Bool = false
     @Published public private(set) var launchAtLoginSyncRevision: UInt64 = 0
 
@@ -182,6 +185,8 @@ public final class MiFiViewModel: ObservableObject {
         static let gatewayIP = "com.mifibar.pref.gatewayIP"
         static let gatewayManuallyPinned = "com.mifibar.pref.gatewayManuallyPinned"
         static let autoHide = "com.mifibar.pref.autoHide"
+        static let autoCheckUpdates = "com.mifibar.pref.autoCheckUpdates"
+        static let lastUpdateCheckTimestamp = "com.mifibar.pref.lastUpdateCheckTimestamp"
         static let supportedCards = "com.mifibar.pref.supportedCards"
         static let cachedSnapshot = "com.mifibar.cache.snapshot"
         static let cachedSnapshotIP = "com.mifibar.cache.snapshotIP"
@@ -196,6 +201,7 @@ public final class MiFiViewModel: ObservableObject {
     private let routeMonitor: GatewayRouteMonitor
     private let loginItems: LoginItemControlling
     private let appUpdater: AppUpdater
+    private let nowProvider: @Sendable () -> Date
 
     private struct ActiveCellRadioCache {
         var identity: String
@@ -228,6 +234,9 @@ public final class MiFiViewModel: ObservableObject {
     private var toastDismissTask: Task<Void, Never>?
     private var graceTimerTask: Task<Void, Never>?
     private var updateActionTask: Task<Void, Never>?
+    private var autoUpdateCheckTask: Task<Void, Never>?
+    private var periodicUpdateLoopTask: Task<Void, Never>?
+    private var lastSilentUpdateFailureAt: Date?
     private var graceDeadline: Date = .distantPast
     @Published private var isInGracePeriod: Bool = false
 
@@ -256,7 +265,8 @@ public final class MiFiViewModel: ObservableObject {
         ledgerStore: TrafficLedgerStore,
         routeMonitor: GatewayRouteMonitor = GatewayRouteMonitor(),
         loginItems: LoginItemControlling = InMemoryLoginItemController(),
-        appUpdater: AppUpdater? = nil
+        appUpdater: AppUpdater? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.defaults = defaults
         self.credentials = credentials
@@ -265,6 +275,7 @@ public final class MiFiViewModel: ObservableObject {
         self.routeMonitor = routeMonitor
         self.loginItems = loginItems
         self.appUpdater = appUpdater ?? AppUpdater()
+        self.nowProvider = nowProvider
 
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
         self.presetAccent = PresetAccent(rawValue: defaults.string(forKey: Keys.presetAccent) ?? "") ?? .indigo
@@ -285,6 +296,11 @@ public final class MiFiViewModel: ObservableObject {
             self.autoHideWhenDisconnected = false
         } else {
             self.autoHideWhenDisconnected = defaults.bool(forKey: Keys.autoHide)
+        }
+        if defaults.object(forKey: Keys.autoCheckUpdates) == nil {
+            self.autoCheckUpdates = false
+        } else {
+            self.autoCheckUpdates = defaults.bool(forKey: Keys.autoCheckUpdates)
         }
         self.launchAtLogin = (loginItems.status() == .enabled)
 
@@ -381,9 +397,15 @@ public final class MiFiViewModel: ObservableObject {
                 if self.isPopoverOpen {
                     await self.refreshNow()
                 }
+                self.triggerAutoUpdateCheckIfDue()
             }
         }
         routeMonitor.start()
+
+        if ProcessInfo.processInfo.environment["MIFIBAR_SMOKE_EXIT_AFTER"] == nil {
+            startPeriodicAutoUpdateScheduleIfNeeded()
+            triggerAutoUpdateCheckIfDue()
+        }
     }
 
     private func handleNetworkEnvironmentChange() {
@@ -473,6 +495,7 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         startOpenPopoverPolling()
+        triggerAutoUpdateCheckIfDue()
     }
 
     public func popoverDidClose() {
@@ -1521,9 +1544,11 @@ public final class MiFiViewModel: ObservableObject {
         }
     }
 
-    // MARK: - In-App Self-Updater
+    // MARK: - In-App Self-Updater & Project Links
 
-    public static let defaultReleasesURL = URL(string: "https://github.com/xxooioo/MiFiBar/releases/latest")!
+    public static let cnbRepositoryURL = URL(string: "https://cnb.cool/xxooioo/MiFiBar")!
+    public static let githubRepositoryURL = URL(string: "https://github.com/xxooioo/MiFiBar")!
+    public static let defaultReleasesURL = URL(string: "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest")!
 
     public var currentAppVersion: String {
         appUpdater.currentVersion
@@ -1531,6 +1556,90 @@ public final class MiFiViewModel: ObservableObject {
 
     public var canPerformInPlaceUpdate: Bool {
         appUpdater.canUpdateInPlace
+    }
+
+    /// True when a new release has been discovered or is actively downloading/verifying/installing,
+    /// floating `appUpdateCard` to the top of Settings and lighting the header gear badge dot.
+    public var hasProminentUpdateCard: Bool {
+        switch updateState {
+        case .available, .downloading, .verifying, .installing, .failed(_, .some):
+            return true
+        case .idle, .checking, .upToDate, .failed(_, .none):
+            return false
+        }
+    }
+
+    public var hasAvailableUpdateBadge: Bool {
+        hasProminentUpdateCard
+    }
+
+    public func setAutoCheckUpdates(_ enabled: Bool) {
+        autoCheckUpdates = enabled
+        defaults.set(enabled, forKey: Keys.autoCheckUpdates)
+        if enabled {
+            startPeriodicAutoUpdateScheduleIfNeeded()
+            triggerAutoUpdateCheckIfDue()
+        } else {
+            periodicUpdateLoopTask?.cancel()
+            periodicUpdateLoopTask = nil
+            autoUpdateCheckTask?.cancel()
+            autoUpdateCheckTask = nil
+        }
+    }
+
+    public func startPeriodicAutoUpdateScheduleIfNeeded() {
+        periodicUpdateLoopTask?.cancel()
+        periodicUpdateLoopTask = nil
+        guard autoCheckUpdates else { return }
+
+        periodicUpdateLoopTask = Task { @MainActor [weak self] in
+            let sleepNs = UInt64(Self.autoUpdateCheckInterval * 1_000_000_000)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: sleepNs)
+                guard !Task.isCancelled, let self, self.autoCheckUpdates else { return }
+                self.triggerAutoUpdateCheckIfDue()
+            }
+        }
+    }
+
+    /// Performs a silent background update check if `autoCheckUpdates` is ON and >= 12h have elapsed
+    /// since the last successful check. Network errors are ignored silently without alerting the user.
+    public func triggerAutoUpdateCheckIfDue() {
+        guard autoCheckUpdates, autoUpdateCheckTask == nil else { return }
+
+        switch updateState {
+        case .checking, .available, .downloading, .verifying, .installing, .failed(_, .some):
+            return
+        case .idle, .upToDate, .failed(_, .none):
+            break
+        }
+
+        let now = nowProvider()
+        let lastChecked = defaults.double(forKey: Keys.lastUpdateCheckTimestamp)
+        if lastChecked > 0, (now.timeIntervalSince1970 - lastChecked) < Self.autoUpdateCheckInterval {
+            return
+        }
+        if let lastFail = lastSilentUpdateFailureAt, now.timeIntervalSince(lastFail) < 60 {
+            return
+        }
+
+        let updater = appUpdater
+        autoUpdateCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoUpdateCheckTask = nil }
+            do {
+                let candidate = try await updater.checkForUpdates()
+                guard !Task.isCancelled else { return }
+                self.lastSilentUpdateFailureAt = nil
+                self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
+                if let release = candidate {
+                    self.updateState = .available(release)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.lastSilentUpdateFailureAt = self.nowProvider()
+            }
+        }
     }
 
     public func checkForUpdates() async {
@@ -1541,6 +1650,8 @@ public final class MiFiViewModel: ObservableObject {
             break
         }
 
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
         updateActionTask?.cancel()
         updateState = .checking
         let updater = appUpdater
@@ -1550,9 +1661,13 @@ public final class MiFiViewModel: ObservableObject {
             do {
                 if let release = try await updater.checkForUpdates() {
                     guard !Task.isCancelled else { return }
+                    self.lastSilentUpdateFailureAt = nil
+                    self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .available(release)
                 } else {
                     guard !Task.isCancelled else { return }
+                    self.lastSilentUpdateFailureAt = nil
+                    self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .upToDate(checkedVersion: updater.currentVersion)
                 }
             } catch is CancellationError {
@@ -1645,5 +1760,9 @@ public final class MiFiViewModel: ObservableObject {
             }
         }()
         NSWorkspace.shared.open(target)
+    }
+
+    public func openExternalURL(_ url: URL) {
+        NSWorkspace.shared.open(url)
     }
 }

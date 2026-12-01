@@ -1806,4 +1806,158 @@ struct MiFiBarCoreTests {
         #expect(env.launchedStagingDirs.count == 1)
         #expect(env.terminateCalledCount == 1)
     }
+
+    @Test("Auto-check updates defaults to OFF, throttles silent checks to 12 hours, ignores offline errors, and promotes badge/card")
+    @MainActor
+    func autoCheckUpdates12HourThrottleSilentFailureAndBadgePromotion() async throws {
+        final class CountingFeedTransport: UpdaterHTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var requestCount: Int = 0
+            var mode: Mode = .offline
+
+            enum Mode {
+                case offline
+                case upToDate
+                case available(tag: String)
+            }
+
+            func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+                let currentMode: Mode = lock.withLock {
+                    requestCount += 1
+                    return mode
+                }
+                switch currentMode {
+                case .offline:
+                    throw AppUpdateError.networkFailed("offline")
+                case .upToDate:
+                    let json = """
+                    {
+                      "tag_name": "v1.0.3",
+                      "release_notes": "",
+                      "html_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/v1.0.3",
+                      "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
+                      "sha256": "\(String(repeating: "b", count: 64))",
+                      "size": 100
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (Data(json.utf8), resp)
+                case .available(let tag):
+                    let json = """
+                    {
+                      "tag_name": "\(tag)",
+                      "release_notes": "New release",
+                      "html_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/\(tag)",
+                      "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
+                      "sha256": "\(String(repeating: "b", count: 64))",
+                      "size": 100
+                    }
+                    """
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (Data(json.utf8), resp)
+                }
+            }
+
+            func downloadFile(
+                from url: URL,
+                to destinationURL: URL,
+                onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> HTTPURLResponse {
+                throw AppUpdateError.networkFailed("unused")
+            }
+        }
+
+        struct FixedEnv: UpdateEnvironmentProviding {
+            let currentVersion: String = "1.0.3"
+            let currentBundleID: String = "com.mifibar.app"
+            let currentBundleURL: URL = URL(fileURLWithPath: "/Volumes/MiFiBar/MiFiBar.app")
+            let canUpdateInPlace: Bool = false
+            @MainActor func terminateCurrentApp() {}
+            func launchDetachedSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stagingDirectory: URL) throws {}
+        }
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var now: Date
+            init(_ start: Date) { self.now = start }
+            func get() -> Date { lock.withLock { now } }
+            func advance(_ sec: TimeInterval) { lock.withLock { now = now.addingTimeInterval(sec) } }
+        }
+
+        let suiteName = "com.mifibar.tests.autoupdate.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
+        let feedTransport = CountingFeedTransport()
+        let source = StaticManifestUpdateSource(
+            name: "CNB",
+            manifestURL: URL(string: "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/latest.json")!
+        )
+        let updater = AppUpdater(sources: [source], transport: feedTransport, environment: FixedEnv())
+
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater,
+            nowProvider: { clock.get() }
+        )
+
+        // 1. Default OFF: opening popover triggers 0 update checks
+        #expect(vm.autoCheckUpdates == false)
+        #expect(vm.hasProminentUpdateCard == false)
+        #expect(vm.hasAvailableUpdateBadge == false)
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(feedTransport.requestCount == 0)
+
+        // 2. Flipping ON while offline fails silently (stays `.idle`, never shows error state or toast)
+        feedTransport.mode = .offline
+        vm.setAutoCheckUpdates(true)
+        #expect(vm.autoCheckUpdates == true)
+        #expect(defs.bool(forKey: "com.mifibar.pref.autoCheckUpdates") == true)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        #expect(feedTransport.requestCount == 1)
+        #expect(vm.updateState == .idle)
+        #expect(vm.toastText == nil)
+
+        // 3. Coming online (> 60s after silent failure) and opening popover records 12h timestamp while staying `.idle` when up-to-date
+        clock.advance(65)
+        feedTransport.mode = .upToDate
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(feedTransport.requestCount == 2)
+        #expect(vm.updateState == .idle)
+        #expect(vm.hasProminentUpdateCard == false)
+
+        // 4. Within 12h window (11h 59m later): opening popover makes 0 network requests
+        clock.advance(12 * 3600 - 60)
+        feedTransport.mode = .available(tag: "v1.0.4")
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(feedTransport.requestCount == 2)
+        #expect(vm.hasAvailableUpdateBadge == false)
+
+        // 5. Once >= 12h has elapsed: silent check discovers v1.0.4, lights gear badge, and promotes update card to top
+        clock.advance(120)
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(feedTransport.requestCount == 3)
+        #expect(vm.hasAvailableUpdateBadge == true)
+        #expect(vm.hasProminentUpdateCard == true)
+
+        // 6. Failed install on a discovered update keeps `hasProminentUpdateCard == true` so card doesn't jump away
+        await vm.installAvailableUpdate()
+        #expect(vm.hasProminentUpdateCard == true)
+
+        vm.setAutoCheckUpdates(false)
+        #expect(vm.autoCheckUpdates == false)
+    }
 }

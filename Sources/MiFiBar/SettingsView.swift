@@ -80,11 +80,16 @@ struct SettingsView: View {
             // Overlay thin ScrollView (0 layout width shift)
             MagpieScrollView {
                 VStack(spacing: 11) {
+                    if viewModel.hasProminentUpdateCard {
+                        appUpdateCard
+                    }
                     appearanceAndAccentCard
                     localQuotaCard
                     connectionCard
                     systemPreferencesCard
-                    appUpdateCard
+                    if !viewModel.hasProminentUpdateCard {
+                        appUpdateCard
+                    }
                     firmwareInfoCard
                 }
                 .padding(.horizontal, 16)
@@ -1109,12 +1114,42 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("自动检查更新")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    Toggle(
+                        "自动检查更新",
+                        isOn: Binding(
+                            get: { viewModel.autoCheckUpdates },
+                            set: { viewModel.setAutoCheckUpdates($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(theme.accent)
+                    .accessibilityLabel("自动检查更新")
+                }
+
+                Text("开启后每 12 小时静默检查一次新版本")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .magpieCard(cornerRadius: 12)
     }
 
-    // MARK: - 6. Device Model & Firmware Card
+    // MARK: - 6. Device Model, Firmware & Open-Source Repository Card
 
     private var firmwareInfoCard: some View {
         let model = viewModel.snapshot?.modelName.isEmpty == false
@@ -1123,18 +1158,55 @@ struct SettingsView: View {
         let fw = viewModel.snapshot?.firmwareVersion ?? ""
         let displayInfo = fw.isEmpty ? model : "\(model) · \(fw)"
 
-        return HStack {
-            Text("型号 / 固件")
-                .font(.system(size: 12))
-                .foregroundColor(theme.muted)
-            Spacer()
-            Text(displayInfo)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundColor(theme.muted)
-                .lineLimit(1)
+        return VStack(spacing: 0) {
+            HStack {
+                Text("型号 / 固件")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                Spacer()
+                Text(displayInfo)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(theme.muted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 6) {
+                Text("开源仓库")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                Spacer()
+
+                MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
+                    viewModel.openExternalURL(MiFiViewModel.cnbRepositoryURL)
+                } label: { isHovered in
+                    Text("CNB 镜像 ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHovered ? theme.accent : theme.text)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                }
+                .help("打开腾讯云 CNB 国内镜像仓库（免代理高速访问）")
+
+                MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
+                    viewModel.openExternalURL(MiFiViewModel.githubRepositoryURL)
+                } label: { isHovered in
+                    Text("GitHub ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHovered ? theme.accent : theme.text)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                }
+                .help("打开 GitHub 开源主仓库")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8.5)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
         .magpieCard(cornerRadius: 12)
     }
 
