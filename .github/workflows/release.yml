@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run unit tests
         run: swift test
@@ -36,8 +38,99 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ARCHIVE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          COMMIT_BODY="$(git log -1 --format=%b)"
+
+          PREV_TAG_ENV="$PREV_TAG" \
+          CURR_TAG_ENV="${GITHUB_REF_NAME}" \
+          BODY_ENV="$COMMIT_BODY" \
+          python3 - <<'PY' > release_notes.md
+          import os
+
+          raw_body = os.environ.get("BODY_ENV", "")
+          clean_lines = [
+              ln for ln in raw_body.splitlines()
+              if not ln.strip().startswith(("Verified:", "Revert:", "Full Changelog:"))
+          ]
+          notes = "\n".join(clean_lines).strip()
+          prev_tag = os.environ.get("PREV_TAG_ENV", "").strip()
+          curr_tag = os.environ["CURR_TAG_ENV"].strip()
+          changelog_url = (
+              f"https://github.com/xxooioo/MiFiBar/compare/{prev_tag}...{curr_tag}"
+              if prev_tag else f"https://github.com/xxooioo/MiFiBar/commits/{curr_tag}"
+          )
+          if notes:
+              print(f"{notes}\n\n**Full Changelog**: {changelog_url}")
+          else:
+              print(f"**Full Changelog**: {changelog_url}")
+          PY
+
           gh release create "${GITHUB_REF_NAME}" \
             "$ARCHIVE" \
             "${ARCHIVE}.sha256" \
             --title "MiFiBar ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file release_notes.md
+
+      - name: Sync source & latest release artifact to CNB mirror
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -z "${CNB_TOKEN:-}" ]]; then
+            echo "Error: CNB_TOKEN secret is missing; cannot sync primary CNB update source." >&2
+            exit 1
+          fi
+
+          ARCHIVE="MiFiBar-${GITHUB_REF_NAME}-macOS-universal.zip"
+          SHA256_HEX="$(awk '{print $1}' "${ARCHIVE}.sha256")"
+          FILE_SIZE="$(wc -c < "$ARCHIVE" | tr -d ' ')"
+          COMMIT_BODY="$(git log -1 --format=%b)"
+          AUTH_HEADER="Authorization: Basic $(printf 'cnb:%s' "$CNB_TOKEN" | base64 | tr -d '\r\n')"
+          CNB_REPO_URL="https://cnb.cool/xxooioo/MiFiBar.git"
+
+          # 1. Mirror current source commit & version tag to CNB main
+          git -c http.extraHeader="$AUTH_HEADER" push --force "$CNB_REPO_URL" \
+            "HEAD:refs/heads/main" \
+            "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+
+          # 2. Publish single-commit orphan `releases` branch (always ~1.8 MB, never bloats history)
+          SYNC_DIR="$(mktemp -d)"
+          cp "$ARCHIVE" "$SYNC_DIR/MiFiBar-macOS-universal.zip"
+
+          TAG_ENV="${GITHUB_REF_NAME}" \
+          SHA_ENV="$SHA256_HEX" \
+          SIZE_ENV="$FILE_SIZE" \
+          NOTES_ENV="$COMMIT_BODY" \
+          OUT_JSON="$SYNC_DIR/latest.json" \
+          python3 - <<'PY'
+          import json, os
+
+          raw_notes = os.environ.get("NOTES_ENV", "")
+          clean_lines = [
+              ln for ln in raw_notes.splitlines()
+              if not ln.strip().startswith(("Verified:", "Revert:", "Full Changelog:"))
+          ]
+          notes = "\n".join(clean_lines).strip()
+
+          payload = {
+              "tag_name": os.environ["TAG_ENV"],
+              "release_notes": notes,
+              "html_url": "https://cnb.cool/xxooioo/MiFiBar/-/tree/releases",
+              "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
+              "sha256": os.environ["SHA_ENV"],
+              "size": int(os.environ["SIZE_ENV"]),
+          }
+          with open(os.environ["OUT_JSON"], "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          PY
+
+          (
+            cd "$SYNC_DIR"
+            git init -b releases
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add MiFiBar-macOS-universal.zip latest.json
+            git commit -m "release: MiFiBar ${GITHUB_REF_NAME}"
+            git -c http.extraHeader="$AUTH_HEADER" push --force "$CNB_REPO_URL" releases:releases
+          )
+          rm -rf "$SYNC_DIR"

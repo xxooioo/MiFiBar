@@ -1,0 +1,880 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+
+// MARK: - Semantic Version
+
+public struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible {
+    public let components: [Int]
+
+    public var description: String {
+        components.map(String.init).joined(separator: ".")
+    }
+
+    public init?(_ raw: String) {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.contains("-"),
+              !trimmed.contains("+") else {
+            return nil
+        }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var nums: [Int] = []
+        nums.reserveCapacity(parts.count)
+        for part in parts {
+            guard !part.isEmpty, part.allSatisfy(\.isNumber), let val = Int(part), val >= 0 else {
+                return nil
+            }
+            nums.append(val)
+        }
+        self.components = nums
+    }
+
+    public static func == (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        let count = max(lhs.components.count, rhs.components.count)
+        for idx in 0..<count {
+            let l = idx < lhs.components.count ? lhs.components[idx] : 0
+            let r = idx < rhs.components.count ? rhs.components[idx] : 0
+            if l != r { return false }
+        }
+        return true
+    }
+
+    public static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        let count = max(lhs.components.count, rhs.components.count)
+        for idx in 0..<count {
+            let l = idx < lhs.components.count ? lhs.components[idx] : 0
+            let r = idx < rhs.components.count ? rhs.components[idx] : 0
+            if l != r { return l < r }
+        }
+        return false
+    }
+}
+
+// MARK: - Release & Update State Models
+
+public struct AvailableRelease: Equatable, Sendable {
+    public let version: String
+    public let tagName: String
+    public let releaseNotes: String
+    public let htmlURL: URL
+    public let zipDownloadURLs: [URL]
+    public let sha256DownloadURLs: [URL]
+    public let expectedSize: Int?
+    public let inlineSHA256Hex: String?
+
+    public init(
+        version: String,
+        tagName: String,
+        releaseNotes: String,
+        htmlURL: URL,
+        zipDownloadURLs: [URL],
+        sha256DownloadURLs: [URL] = [],
+        expectedSize: Int? = nil,
+        inlineSHA256Hex: String? = nil
+    ) {
+        self.version = version
+        self.tagName = tagName
+        self.releaseNotes = releaseNotes
+        self.htmlURL = htmlURL
+        self.zipDownloadURLs = zipDownloadURLs
+        self.sha256DownloadURLs = sha256DownloadURLs
+        self.expectedSize = expectedSize
+        self.inlineSHA256Hex = inlineSHA256Hex
+    }
+}
+
+public enum AppUpdateState: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(checkedVersion: String)
+    case available(AvailableRelease)
+    case downloading(AvailableRelease, progress: Double)
+    case verifying(AvailableRelease)
+    case installing(AvailableRelease)
+    case failed(message: String, fallbackRelease: AvailableRelease?)
+}
+
+public enum AppUpdateError: LocalizedError, Equatable, Sendable {
+    case networkFailed(String)
+    case invalidReleasePayload
+    case missingDownloadAsset
+    case missingChecksum
+    case sizeMismatch(expected: Int, actual: Int)
+    case checksumMismatch
+    case unpackFailed
+    case invalidAppBundle(String)
+    case codesignInvalid
+    case bundleNotWritable
+    case writeOperationInProgress
+    case installerLaunchFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .networkFailed(let detail):
+            return detail.isEmpty ? "无法连接更新服务器，请检查网络或代理设置" : detail
+        case .invalidReleasePayload:
+            return "更新服务器返回的数据格式无效"
+        case .missingDownloadAsset:
+            return "未在最新发布中找到 macOS 安装包附件"
+        case .missingChecksum:
+            return "未找到安装包 SHA-256 校验信息，已中止更新"
+        case .sizeMismatch:
+            return "安装包下载不完整，请重试"
+        case .checksumMismatch:
+            return "安装包 SHA-256 校验未通过，已放弃替换"
+        case .unpackFailed:
+            return "解压更新安装包失败，请重试"
+        case .invalidAppBundle(let reason):
+            return reason
+        case .codesignInvalid:
+            return "新版应用签名校验未通过，已放弃替换"
+        case .bundleNotWritable:
+            return "当前应用目录无写入权限，请先移入「应用程序」文件夹"
+        case .writeOperationInProgress:
+            return "正在执行随身 Wi-Fi 操作，请等待完成后再更新"
+        case .installerLaunchFailed:
+            return "无法启动更新替换程序，请前往下载页手动覆盖"
+        }
+    }
+}
+
+// MARK: - Transport & Feed Source Abstractions (Multi-Source Ready)
+
+public protocol UpdaterHTTPTransport: Sendable {
+    func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse)
+    func downloadFile(
+        from url: URL,
+        to destinationURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> HTTPURLResponse
+}
+
+public protocol UpdateFeedSource: Sendable {
+    var name: String { get }
+    func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease
+}
+
+/// Primary GitHub Releases source (`repos/<owner>/<repo>/releases/latest`).
+public struct GitHubReleaseSource: UpdateFeedSource {
+    public let name: String
+    public let apiURL: URL
+
+    public init(owner: String = "xxooioo", repo: String = "MiFiBar", name: String = "GitHub") {
+        self.name = name
+        self.apiURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest")!
+    }
+
+    private struct WireRelease: Decodable {
+        struct WireAsset: Decodable {
+            let name: String
+            let size: Int?
+            let digest: String?
+            let browser_download_url: String
+        }
+        let tag_name: String
+        let body: String?
+        let html_url: String
+        let draft: Bool?
+        let prerelease: Bool?
+        let assets: [WireAsset]
+    }
+
+    public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
+        let (data, response) = try await transport.getData(
+            from: apiURL,
+            accept: "application/vnd.github+json"
+        )
+        guard (200...299).contains(response.statusCode) else {
+            if response.statusCode == 403 || response.statusCode == 429 {
+                throw AppUpdateError.networkFailed("GitHub 接口请求受限（HTTP \(response.statusCode)），请稍后再试")
+            }
+            throw AppUpdateError.networkFailed("检查更新失败（HTTP \(response.statusCode)）")
+        }
+
+        guard let wire = try? JSONDecoder().decode(WireRelease.self, from: data),
+              wire.draft != true,
+              wire.prerelease != true,
+              let semver = SemanticVersion(wire.tag_name),
+              let pageURL = URL(string: wire.html_url) else {
+            throw AppUpdateError.invalidReleasePayload
+        }
+
+        guard let zipAsset = wire.assets.first(where: {
+            $0.name.hasSuffix(".zip") && !$0.name.hasSuffix(".sha256")
+        }), let zipURL = URL(string: zipAsset.browser_download_url) else {
+            throw AppUpdateError.missingDownloadAsset
+        }
+
+        let shaAssetURL = wire.assets.first(where: {
+            $0.name == "\(zipAsset.name).sha256" || $0.name.hasSuffix(".sha256")
+        }).flatMap { URL(string: $0.browser_download_url) }
+
+        let inlineSha = Self.extractInlineSHA256(from: zipAsset.digest)
+        let cleanedNotes = Self.cleanReleaseNotes(wire.body ?? "")
+
+        return AvailableRelease(
+            version: semver.description,
+            tagName: wire.tag_name,
+            releaseNotes: cleanedNotes,
+            htmlURL: pageURL,
+            zipDownloadURLs: [zipURL],
+            sha256DownloadURLs: shaAssetURL.map { [$0] } ?? [],
+            expectedSize: zipAsset.size,
+            inlineSHA256Hex: inlineSha
+        )
+    }
+
+    static func extractInlineSHA256(from rawDigest: String?) -> String? {
+        guard let raw = rawDigest?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let hexPart: String
+        if raw.lowercased().hasPrefix("sha256:") {
+            hexPart = String(raw.dropFirst("sha256:".count))
+        } else {
+            hexPart = raw
+        }
+        return parseFirstSHA256Token(in: hexPart)
+    }
+
+    static func parseFirstSHA256Token(in text: String) -> String? {
+        let tokens = text.components(separatedBy: .whitespacesAndNewlines)
+        for token in tokens where token.count == 64 && token.allSatisfy(\.isHexDigit) {
+            return token.lowercased()
+        }
+        return nil
+    }
+
+    static func cleanReleaseNotes(_ raw: String) -> String {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .filter { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                return !trimmed.contains("Full Changelog:")
+            }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Optional static JSON manifest feed source so a domestic mirror / CNB / CDN source can be plugged in seamlessly.
+public struct StaticManifestUpdateSource: UpdateFeedSource {
+    public let name: String
+    public let manifestURL: URL
+
+    public init(name: String, manifestURL: URL) {
+        self.name = name
+        self.manifestURL = manifestURL
+    }
+
+    private struct ManifestPayload: Decodable {
+        let tag_name: String
+        let release_notes: String?
+        let html_url: String
+        let zip_url: String
+        let sha256: String
+        let size: Int?
+    }
+
+    public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
+        let (data, response) = try await transport.getData(from: manifestURL, accept: "application/json")
+        guard (200...299).contains(response.statusCode) else {
+            throw AppUpdateError.networkFailed("\(name) 检查更新失败（HTTP \(response.statusCode)）")
+        }
+        guard let payload = try? JSONDecoder().decode(ManifestPayload.self, from: data),
+              let semver = SemanticVersion(payload.tag_name),
+              let pageURL = URL(string: payload.html_url),
+              let zipURL = URL(string: payload.zip_url),
+              let shaHex = GitHubReleaseSource.parseFirstSHA256Token(in: payload.sha256) else {
+            throw AppUpdateError.invalidReleasePayload
+        }
+        return AvailableRelease(
+            version: semver.description,
+            tagName: payload.tag_name,
+            releaseNotes: GitHubReleaseSource.cleanReleaseNotes(payload.release_notes ?? ""),
+            htmlURL: pageURL,
+            zipDownloadURLs: [zipURL],
+            sha256DownloadURLs: [],
+            expectedSize: payload.size,
+            inlineSHA256Hex: shaHex
+        )
+    }
+}
+
+// MARK: - System Proxy-Aware URLSession Transport
+
+public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
+    private let userAgent: String
+
+    public init(appVersion: String = "1.0.2") {
+        self.userAgent = "MiFiBar/\(appVersion)"
+    }
+
+    private func makeConfiguration(
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSessionConfiguration {
+        // Deliberately do NOT clear `connectionProxyDictionary` so system HTTP/SOCKS proxies accelerate GitHub.
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
+    }
+
+    public func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+        let session = URLSession(configuration: makeConfiguration(requestTimeout: 8.0, resourceTimeout: 12.0))
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        if let accept {
+            req.setValue(accept, forHTTPHeaderField: "Accept")
+        }
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                throw AppUpdateError.networkFailed("更新服务器响应异常")
+            }
+            return (data, http)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
+        } catch let err as AppUpdateError {
+            throw err
+        } catch {
+            throw AppUpdateError.networkFailed("无法连接更新源，请检查网络或代理设置")
+        }
+    }
+
+    public func downloadFile(
+        from url: URL,
+        to destinationURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> HTTPURLResponse {
+        let delegate = DownloadProgressDelegate(destinationURL: destinationURL, onProgress: onProgress)
+        let session = URLSession(
+            configuration: makeConfiguration(requestTimeout: 10.0, resourceTimeout: 90.0),
+            delegate: delegate,
+            delegateQueue: nil
+        )
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+
+        let task = session.downloadTask(with: req)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, session: session, continuation: continuation)
+            }
+        } onCancel: {
+            task.cancel()
+            session.invalidateAndCancel()
+        }
+    }
+}
+
+private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var completedResult: Result<HTTPURLResponse, Error>?
+    private var session: URLSession?
+    private var moveError: Error?
+
+    init(destinationURL: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+    }
+
+    func start(
+        task: URLSessionDownloadTask,
+        session: URLSession,
+        continuation: CheckedContinuation<HTTPURLResponse, Error>
+    ) {
+        lock.lock()
+        if let earlyResult = completedResult {
+            completedResult = nil
+            lock.unlock()
+            session.finishTasksAndInvalidate()
+            continuation.resume(with: earlyResult)
+            return
+        }
+        self.continuation = continuation
+        self.session = session
+        lock.unlock()
+        task.resume()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let ratio = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        onProgress(ratio)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+        } catch {
+            lock.lock()
+            moveError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let result: Result<HTTPURLResponse, Error> = {
+            if let error {
+                if (error as? URLError)?.code == .cancelled {
+                    return .failure(CancellationError())
+                }
+                return .failure(AppUpdateError.networkFailed("下载安装包中断或超时，请重试或改用浏览器下载"))
+            }
+            lock.lock()
+            let savedMoveErr = moveError
+            lock.unlock()
+            if savedMoveErr != nil {
+                return .failure(AppUpdateError.unpackFailed)
+            }
+            guard let http = task.response as? HTTPURLResponse else {
+                return .failure(AppUpdateError.networkFailed("下载响应异常"))
+            }
+            return .success(http)
+        }()
+
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let sess = self.session
+        self.session = nil
+        if cont == nil {
+            completedResult = result
+        }
+        lock.unlock()
+
+        sess?.finishTasksAndInvalidate()
+        cont?.resume(with: result)
+    }
+}
+
+// MARK: - Package Verification & Detached Swap Abstractions
+
+public protocol BundlePackageVerifying: Sendable {
+    func unpackAndVerify(
+        zipURL: URL,
+        stagingDirectory: URL,
+        expectedBundleID: String,
+        expectedVersion: String
+    ) throws -> URL
+}
+
+public struct SystemBundlePackageVerifier: BundlePackageVerifying {
+    public init() {}
+
+    public func unpackAndVerify(
+        zipURL: URL,
+        stagingDirectory: URL,
+        expectedBundleID: String,
+        expectedVersion: String
+    ) throws -> URL {
+        let unpackedDir = stagingDirectory.appendingPathComponent("unpacked", isDirectory: true)
+        try FileManager.default.createDirectory(at: unpackedDir, withIntermediateDirectories: true)
+
+        let dittoStatus = try Self.runTool(
+            executablePath: "/usr/bin/ditto",
+            arguments: ["-x", "-k", zipURL.path, unpackedDir.path]
+        )
+        guard dittoStatus == 0 else {
+            throw AppUpdateError.unpackFailed
+        }
+
+        let appURL = unpackedDir.appendingPathComponent("MiFiBar.app", isDirectory: true)
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard FileManager.default.fileExists(atPath: plistURL.path),
+              let plistData = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
+            throw AppUpdateError.invalidAppBundle("安装包中未找到有效的 MiFiBar.app")
+        }
+
+        let bundleID = (plist["CFBundleIdentifier"] as? String) ?? ""
+        guard bundleID == expectedBundleID else {
+            throw AppUpdateError.invalidAppBundle("安装包应用标识不匹配（\(bundleID)）")
+        }
+
+        let shortVersion = (plist["CFBundleShortVersionString"] as? String) ?? ""
+        guard let actualSemver = SemanticVersion(shortVersion),
+              let targetSemver = SemanticVersion(expectedVersion),
+              actualSemver == targetSemver else {
+            throw AppUpdateError.invalidAppBundle("安装包内部版本号（\(shortVersion)）与目标版本（\(expectedVersion)）不一致")
+        }
+
+        let codesignStatus = try Self.runTool(
+            executablePath: "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", appURL.path]
+        )
+        guard codesignStatus == 0 else {
+            throw AppUpdateError.codesignInvalid
+        }
+
+        return appURL
+    }
+
+    private static func runTool(executablePath: String, arguments: [String]) throws -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        proc.waitUntilExit()
+        return proc.terminationStatus
+    }
+}
+
+public protocol UpdateEnvironmentProviding: Sendable {
+    var currentVersion: String { get }
+    var currentBundleID: String { get }
+    var currentBundleURL: URL { get }
+    var canUpdateInPlace: Bool { get }
+    @MainActor func terminateCurrentApp()
+    func launchDetachedSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stagingDirectory: URL) throws
+}
+
+public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
+    public static let expectedBundleID = "com.mifibar.app"
+    public let fallbackVersion: String
+
+    public init(fallbackVersion: String = "1.0.2") {
+        self.fallbackVersion = fallbackVersion
+    }
+
+    public var currentVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            ?? fallbackVersion
+    }
+
+    public var currentBundleID: String {
+        Self.expectedBundleID
+    }
+
+    public var currentBundleURL: URL {
+        Bundle.main.bundleURL
+    }
+
+    public var canUpdateInPlace: Bool {
+        let bundleURL = currentBundleURL.standardizedFileURL
+        guard bundleURL.pathExtension == "app" else { return false }
+        if bundleURL.path.contains("/AppTranslocation/") {
+            return false
+        }
+        if (try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true {
+            return false
+        }
+        let parentPath = bundleURL.deletingLastPathComponent().path
+        return Darwin.access(parentPath, W_OK) == 0 && Darwin.access(bundleURL.path, W_OK) == 0
+    }
+
+    @MainActor
+    public func terminateCurrentApp() {
+        NSApp.terminate(nil)
+    }
+
+    public func launchDetachedSwapAndRelaunch(
+        stagedAppURL: URL,
+        targetAppURL: URL,
+        stagingDirectory: URL
+    ) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let parentDir = targetAppURL.standardizedFileURL.deletingLastPathComponent()
+        let backupURL = parentDir.appendingPathComponent(".MiFiBar.app.backup-\(pid)", isDirectory: true)
+
+        // Zero string interpolation of paths: all values passed via environment variables.
+        let script = #"""
+        trap '' HUP
+        i=0
+        while kill -0 "$MIFIBAR_OLD_PID" 2>/dev/null && [ "$i" -lt 50 ]; do
+          /bin/sleep 0.1
+          i=$((i + 1))
+        done
+        if kill -0 "$MIFIBAR_OLD_PID" 2>/dev/null; then
+          /bin/rm -rf "$MIFIBAR_STAGING_DIR"
+          exit 1
+        fi
+        /bin/rm -rf "$MIFIBAR_BACKUP_APP"
+        if /bin/mv "$MIFIBAR_TARGET_APP" "$MIFIBAR_BACKUP_APP"; then
+          if /usr/bin/ditto "$MIFIBAR_STAGED_APP" "$MIFIBAR_TARGET_APP"; then
+            /bin/rm -rf "$MIFIBAR_BACKUP_APP" "$MIFIBAR_STAGING_DIR"
+            /usr/bin/open "$MIFIBAR_TARGET_APP"
+            exit 0
+          else
+            /bin/rm -rf "$MIFIBAR_TARGET_APP"
+            /bin/mv "$MIFIBAR_BACKUP_APP" "$MIFIBAR_TARGET_APP"
+          fi
+        fi
+        /bin/rm -rf "$MIFIBAR_STAGING_DIR"
+        exit 1
+        """#
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        var env = ProcessInfo.processInfo.environment
+        env["MIFIBAR_OLD_PID"] = "\(pid)"
+        env["MIFIBAR_STAGED_APP"] = stagedAppURL.path
+        env["MIFIBAR_TARGET_APP"] = targetAppURL.standardizedFileURL.path
+        env["MIFIBAR_BACKUP_APP"] = backupURL.path
+        env["MIFIBAR_STAGING_DIR"] = stagingDirectory.path
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            throw AppUpdateError.installerLaunchFailed
+        }
+    }
+}
+
+// MARK: - AppUpdater Coordinator
+
+@MainActor
+public final class AppUpdater {
+    nonisolated public static let cnbManifestURL = URL(
+        string: "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/latest.json"
+    )!
+
+    nonisolated public static var defaultSources: [UpdateFeedSource] {
+        [
+            StaticManifestUpdateSource(name: "CNB", manifestURL: cnbManifestURL),
+            GitHubReleaseSource(owner: "xxooioo", repo: "MiFiBar", name: "GitHub")
+        ]
+    }
+
+    private let sources: [UpdateFeedSource]
+    private let transport: UpdaterHTTPTransport
+    private let verifier: BundlePackageVerifying
+    private let environment: UpdateEnvironmentProviding
+
+    public init(
+        sources: [UpdateFeedSource] = AppUpdater.defaultSources,
+        transport: UpdaterHTTPTransport? = nil,
+        verifier: BundlePackageVerifying = SystemBundlePackageVerifier(),
+        environment: UpdateEnvironmentProviding = SystemUpdateEnvironment()
+    ) {
+        self.sources = sources
+        self.environment = environment
+        self.transport = transport ?? URLSessionUpdaterTransport(appVersion: environment.currentVersion)
+        self.verifier = verifier
+    }
+
+    public var currentVersion: String {
+        environment.currentVersion
+    }
+
+    public var canUpdateInPlace: Bool {
+        environment.canUpdateInPlace
+    }
+
+    /// Queries configured feed sources in priority order (falling back automatically if primary is unreachable).
+    public func checkForUpdates() async throws -> AvailableRelease? {
+        guard let currentSemver = SemanticVersion(environment.currentVersion) else {
+            throw AppUpdateError.invalidReleasePayload
+        }
+
+        var lastError: Error?
+        for source in sources {
+            try Task.checkCancellation()
+            do {
+                let candidate = try await source.fetchLatestRelease(using: transport)
+                guard let candidateSemver = SemanticVersion(candidate.version) else { continue }
+                return candidateSemver > currentSemver ? candidate : nil
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+
+        if let err = lastError {
+            throw err
+        }
+        return nil
+    }
+
+    /// Downloads, verifies SHA-256 + bundle signature, spawns the atomic swap helper, and terminates current app.
+    public func downloadVerifyAndInstall(
+        release: AvailableRelease,
+        onStageChange: @escaping @MainActor (AppUpdateState) -> Void
+    ) async throws {
+        guard environment.canUpdateInPlace else {
+            throw AppUpdateError.bundleNotWritable
+        }
+
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent(
+            "mifibar-update-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        var handedOffToInstaller = false
+        defer {
+            if !handedOffToInstaller {
+                try? fm.removeItem(at: stagingDir)
+            }
+        }
+
+        // 1. Resolve mandatory SHA-256 digest (inline from API or downloaded from `.sha256` sidecar)
+        let expectedShaHex = try await resolveExpectedSHA256(for: release)
+
+        // 2. Download `.zip` trying primary URLs first, then lazy backup feed sources if configured
+        let zipPath = stagingDir.appendingPathComponent("update.zip")
+        var downloadFinished = false
+        onStageChange(.downloading(release, progress: 0.0))
+        try await downloadZipWithFallback(for: release, to: zipPath) { ratio in
+            Task { @MainActor in
+                guard !downloadFinished else { return }
+                onStageChange(.downloading(release, progress: ratio))
+            }
+        }
+        downloadFinished = true
+
+        // 3. Verify file size + SHA-256 + unpack + Info.plist + codesign off the main actor
+        try Task.checkCancellation()
+        onStageChange(.verifying(release))
+
+        let expectedSize = release.expectedSize
+        let expectedBundleID = environment.currentBundleID
+        let expectedVersion = release.version
+        let pkgVerifier = verifier
+
+        let stagedAppURL = try await Task.detached(priority: .userInitiated) {
+            let zipData: Data
+            do {
+                zipData = try Data(contentsOf: zipPath, options: .mappedIfSafe)
+            } catch {
+                throw AppUpdateError.unpackFailed
+            }
+
+            if let expectedSize, expectedSize > 0, zipData.count != expectedSize {
+                throw AppUpdateError.sizeMismatch(expected: expectedSize, actual: zipData.count)
+            }
+
+            let actualDigest = SHA256.hash(data: zipData)
+                .map { String(format: "%02x", $0) }
+                .joined()
+            guard actualDigest == expectedShaHex.lowercased() else {
+                throw AppUpdateError.checksumMismatch
+            }
+
+            return try pkgVerifier.unpackAndVerify(
+                zipURL: zipPath,
+                stagingDirectory: stagingDir,
+                expectedBundleID: expectedBundleID,
+                expectedVersion: expectedVersion
+            )
+        }.value
+
+        try Task.checkCancellation()
+        onStageChange(.installing(release))
+
+        // 4. Spawn detached swap process and terminate current app
+        try environment.launchDetachedSwapAndRelaunch(
+            stagedAppURL: stagedAppURL,
+            targetAppURL: environment.currentBundleURL,
+            stagingDirectory: stagingDir
+        )
+        handedOffToInstaller = true
+        environment.terminateCurrentApp()
+    }
+
+    private func resolveExpectedSHA256(for release: AvailableRelease) async throws -> String {
+        if let inline = release.inlineSHA256Hex,
+           let valid = GitHubReleaseSource.parseFirstSHA256Token(in: inline) {
+            return valid
+        }
+        for shaURL in release.sha256DownloadURLs {
+            try Task.checkCancellation()
+            if let (data, resp) = try? await transport.getData(from: shaURL, accept: "text/plain"),
+               (200...299).contains(resp.statusCode),
+               let text = String(data: data, encoding: .utf8),
+               let parsed = GitHubReleaseSource.parseFirstSHA256Token(in: text) {
+                return parsed
+            }
+        }
+        throw AppUpdateError.missingChecksum
+    }
+
+    private func downloadZipWithFallback(
+        for release: AvailableRelease,
+        to destinationURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        var candidateURLs = release.zipDownloadURLs
+        guard !candidateURLs.isEmpty else {
+            throw AppUpdateError.missingDownloadAsset
+        }
+
+        var lastError: Error?
+        var queriedBackupSources = false
+        var index = 0
+
+        while index < candidateURLs.count {
+            let url = candidateURLs[index]
+            index += 1
+            try Task.checkCancellation()
+            do {
+                let resp = try await transport.downloadFile(from: url, to: destinationURL, onProgress: onProgress)
+                guard (200...299).contains(resp.statusCode) else {
+                    throw AppUpdateError.networkFailed("下载安装包失败（HTTP \(resp.statusCode)）")
+                }
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                if index == candidateURLs.count && !queriedBackupSources && sources.count > 1 {
+                    queriedBackupSources = true
+                    for source in sources.dropFirst() {
+                        try Task.checkCancellation()
+                        if let mirror = try? await source.fetchLatestRelease(using: transport),
+                           mirror.version == release.version {
+                            for extraURL in mirror.zipDownloadURLs where !candidateURLs.contains(extraURL) {
+                                candidateURLs.append(extraURL)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        throw lastError ?? AppUpdateError.networkFailed("下载安装包失败，请重试")
+    }
+}

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import MiFiBarCore
@@ -1551,5 +1552,246 @@ struct MiFiBarCoreTests {
         // Local quota rounds to 0.1 GB so stored value always matches 1-decimal display
         vm.saveLocalQuota(for: .sim1, quotaGB: 12.25, resetDay: 1)
         #expect(abs(vm.trafficSummary(for: .sim1).quotaGB - 12.3) < 0.0001)
+    }
+
+    // MARK: - 14. In-App Self-Updater (SemVer, Multi-Source Failover, SHA-256 Gate & Write-Lock Guard)
+
+    @Test("SemanticVersion normalizes v-prefix and trailing zeros while rejecting prereleases")
+    func semanticVersionComparisonAndPrereleaseRejection() {
+        #expect(SemanticVersion("v1.0.1") == SemanticVersion("1.0.1"))
+        #expect(SemanticVersion("1.1") == SemanticVersion("1.1.0"))
+        #expect(SemanticVersion("1.0.2")! > SemanticVersion("1.0.1")!)
+        #expect(SemanticVersion("1.1.0")! > SemanticVersion("1.0.9")!)
+        #expect(SemanticVersion("2.0.0")! > SemanticVersion("1.99.99")!)
+        #expect(SemanticVersion("v1.1.0-beta.1") == nil)
+        #expect(SemanticVersion("1.0.0+build2") == nil)
+        #expect(SemanticVersion("") == nil)
+        #expect(SemanticVersion("1..0") == nil)
+    }
+
+    @Test("AppUpdater handles multi-source fallback, SHA-256 mismatch rejection, read-only fallback, and write-lock guard")
+    @MainActor
+    func appUpdaterFallbackChecksumAndWriteLock() async throws {
+        final class MockUpdaterTransport: UpdaterHTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var getHandler: ((URL) throws -> (Int, Data))?
+            var downloadHandler: ((URL, URL) throws -> Int)?
+
+            func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+                let handler = lock.withLock { getHandler }
+                guard let handler else { throw AppUpdateError.networkFailed("unconfigured") }
+                let (code, data) = try handler(url)
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (data, resp)
+            }
+
+            func downloadFile(
+                from url: URL,
+                to destinationURL: URL,
+                onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> HTTPURLResponse {
+                let handler = lock.withLock { downloadHandler }
+                guard let handler else { throw AppUpdateError.networkFailed("unconfigured") }
+                onProgress(0.5)
+                let code = try handler(url, destinationURL)
+                onProgress(1.0)
+                return HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+            }
+        }
+
+        final class MockUpdateEnvironment: UpdateEnvironmentProviding, @unchecked Sendable {
+            let currentVersion: String
+            let currentBundleID: String = "com.mifibar.app"
+            let currentBundleURL: URL = URL(fileURLWithPath: "/Applications/MiFiBar.app")
+            var writable: Bool = true
+            private(set) var launchedStagingDirs: [URL] = []
+            private(set) var terminateCalledCount: Int = 0
+
+            init(currentVersion: String = "1.0.1") {
+                self.currentVersion = currentVersion
+            }
+
+            var canUpdateInPlace: Bool { writable }
+
+            @MainActor
+            func terminateCurrentApp() {
+                terminateCalledCount += 1
+            }
+
+            func launchDetachedSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stagingDirectory: URL) throws {
+                launchedStagingDirs.append(stagingDirectory)
+                // Clean up staging directory immediately in test since no shell process runs
+                try? FileManager.default.removeItem(at: stagingDirectory)
+            }
+        }
+
+        struct MockPackageVerifier: BundlePackageVerifying {
+            func unpackAndVerify(
+                zipURL: URL,
+                stagingDirectory: URL,
+                expectedBundleID: String,
+                expectedVersion: String
+            ) throws -> URL {
+                let appDir = stagingDirectory.appendingPathComponent("unpacked/MiFiBar.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+                return appDir
+            }
+        }
+
+        let validZipBytes = Data("MIFIBAR-FAKE-UNIVERSAL-ZIP-BINARY-V102".utf8)
+        let validShaHex = SHA256.hash(data: validZipBytes).map { String(format: "%02x", $0) }.joined()
+        let wrongShaHex = String(repeating: "a", count: 64)
+
+        let updTransport = MockUpdaterTransport()
+        let env = MockUpdateEnvironment(currentVersion: "1.0.1")
+        let primaryGitHub = GitHubReleaseSource(owner: "xxooioo", repo: "MiFiBar")
+        let backupMirror = StaticManifestUpdateSource(
+            name: "BackupMirror",
+            manifestURL: URL(string: "https://mirror.example.com/mifibar/latest.json")!
+        )
+
+        // 1. Same version returns `.upToDate("1.0.1")`
+        updTransport.getHandler = { url in
+            if url.host == "api.github.com" {
+                let json = """
+                {
+                  "tag_name": "v1.0.1",
+                  "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.1",
+                  "body": "Notes",
+                  "assets": [{
+                    "name": "MiFiBar-v1.0.1-macOS-universal.zip",
+                    "size": \(validZipBytes.count),
+                    "digest": "sha256:\(validShaHex)",
+                    "browser_download_url": "https://github.com/xxooioo/MiFiBar/releases/download/v1.0.1/MiFiBar.zip"
+                  }]
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            throw AppUpdateError.networkFailed("unreachable")
+        }
+
+        let suiteName = "com.mifibar.tests.updater.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        let updater = AppUpdater(
+            sources: [primaryGitHub, backupMirror],
+            transport: updTransport,
+            verifier: MockPackageVerifier(),
+            environment: env
+        )
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater
+        )
+
+        await vm.checkForUpdates()
+        #expect(vm.updateState == .upToDate(checkedVersion: "1.0.1"))
+
+        // 2. Primary GitHub check fails -> automatically falls back to `BackupMirror` and finds v1.0.2
+        updTransport.getHandler = { url in
+            if url.host == "api.github.com" {
+                throw AppUpdateError.networkFailed("GitHub timeout")
+            }
+            let manifest = """
+            {
+              "tag_name": "v1.0.2",
+              "release_notes": "1. 新增应用内一键更新\\nFull Changelog: https://example.com",
+              "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.2",
+              "zip_url": "https://mirror.example.com/mifibar/MiFiBar-v1.0.2.zip",
+              "sha256": "\(wrongShaHex)",
+              "size": \(validZipBytes.count)
+            }
+            """
+            return (200, Data(manifest.utf8))
+        }
+
+        await vm.checkForUpdates()
+        guard case .available(let badHashRelease) = vm.updateState else {
+            Issue.record("Expected .available(v1.0.2), got \(vm.updateState)")
+            return
+        }
+        #expect(badHashRelease.version == "1.0.2")
+        #expect(!badHashRelease.releaseNotes.contains("Full Changelog"))
+
+        // 3. `isWriteLocked` blocks installation without losing `.available` state
+        vm.isWriteBusy = true
+        await vm.installAvailableUpdate()
+        #expect(vm.updateState == .available(badHashRelease))
+        #expect(vm.toastText?.contains("正在执行") == true)
+        vm.isWriteBusy = false
+
+        // 4. Read-only bundle location (`canUpdateInPlace == false`) degrades cleanly with `fallbackRelease` intact
+        env.writable = false
+        await vm.installAvailableUpdate()
+        if case .failed(_, let fallback) = vm.updateState {
+            #expect(fallback?.version == "1.0.2")
+        } else {
+            Issue.record("Expected .failed on non-writable bundle")
+        }
+        env.writable = true
+
+        // 5. SHA-256 mismatch strictly aborts before swap/terminate
+        updTransport.downloadHandler = { _, dest in
+            try validZipBytes.write(to: dest)
+            return 200
+        }
+        await vm.installAvailableUpdate()
+        if case .failed(let errMsg, let fallback) = vm.updateState {
+            #expect(errMsg.contains("SHA-256"))
+            #expect(fallback?.version == "1.0.2")
+        } else {
+            Issue.record("Expected SHA-256 mismatch failure")
+        }
+        #expect(env.launchedStagingDirs.isEmpty)
+        #expect(env.terminateCalledCount == 0)
+
+        // 6. Primary GitHub check succeeds, primary `.zip` download fails -> lazily falls back to `BackupMirror` `.zip`, passes SHA-256 & installs!
+        updTransport.getHandler = { url in
+            if url.host == "api.github.com" {
+                let json = """
+                {
+                  "tag_name": "v1.0.2",
+                  "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.2",
+                  "body": "Update notes",
+                  "assets": [{
+                    "name": "MiFiBar-v1.0.2-macOS-universal.zip",
+                    "size": \(validZipBytes.count),
+                    "digest": "sha256:\(validShaHex)",
+                    "browser_download_url": "https://objects.githubusercontent.com/MiFiBar-v1.0.2.zip"
+                  }]
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            let manifest = """
+            {
+              "tag_name": "v1.0.2",
+              "release_notes": "Update notes",
+              "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.2",
+              "zip_url": "https://mirror.example.com/mifibar/MiFiBar-v1.0.2.zip",
+              "sha256": "\(validShaHex)",
+              "size": \(validZipBytes.count)
+            }
+            """
+            return (200, Data(manifest.utf8))
+        }
+        updTransport.downloadHandler = { url, dest in
+            if url.host == "objects.githubusercontent.com" {
+                throw AppUpdateError.networkFailed("CDN blocked")
+            }
+            try validZipBytes.write(to: dest)
+            return 200
+        }
+
+        await vm.checkForUpdates()
+        await vm.installAvailableUpdate()
+        #expect(env.launchedStagingDirs.count == 1)
+        #expect(env.terminateCalledCount == 1)
     }
 }

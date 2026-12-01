@@ -165,6 +165,7 @@ public final class MiFiViewModel: ObservableObject {
     @Published public var toastShowsOpenSettings: Bool = false
     @Published public var connectionFeedbackText: String?
     @Published public var connectionFeedbackIsError: Bool = false
+    @Published public private(set) var updateState: AppUpdateState = .idle
     @Published public var smsDraftRecipient: String {
         didSet { defaults.set(smsDraftRecipient, forKey: Keys.smsDraftRecipient) }
     }
@@ -194,6 +195,7 @@ public final class MiFiViewModel: ObservableObject {
     private let ledgerStore: TrafficLedgerStore
     private let routeMonitor: GatewayRouteMonitor
     private let loginItems: LoginItemControlling
+    private let appUpdater: AppUpdater
 
     private struct ActiveCellRadioCache {
         var identity: String
@@ -225,6 +227,7 @@ public final class MiFiViewModel: ObservableObject {
     private var pollLoopTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var graceTimerTask: Task<Void, Never>?
+    private var updateActionTask: Task<Void, Never>?
     private var graceDeadline: Date = .distantPast
     @Published private var isInGracePeriod: Bool = false
 
@@ -252,7 +255,8 @@ public final class MiFiViewModel: ObservableObject {
         routerClient: RouterClient,
         ledgerStore: TrafficLedgerStore,
         routeMonitor: GatewayRouteMonitor = GatewayRouteMonitor(),
-        loginItems: LoginItemControlling = InMemoryLoginItemController()
+        loginItems: LoginItemControlling = InMemoryLoginItemController(),
+        appUpdater: AppUpdater? = nil
     ) {
         self.defaults = defaults
         self.credentials = credentials
@@ -260,6 +264,7 @@ public final class MiFiViewModel: ObservableObject {
         self.ledgerStore = ledgerStore
         self.routeMonitor = routeMonitor
         self.loginItems = loginItems
+        self.appUpdater = appUpdater ?? AppUpdater()
 
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
         self.presetAccent = PresetAccent(rawValue: defaults.string(forKey: Keys.presetAccent) ?? "") ?? .indigo
@@ -1514,5 +1519,131 @@ public final class MiFiViewModel: ObservableObject {
             handleWriteError(error)
             return false
         }
+    }
+
+    // MARK: - In-App Self-Updater
+
+    public static let defaultReleasesURL = URL(string: "https://github.com/xxooioo/MiFiBar/releases/latest")!
+
+    public var currentAppVersion: String {
+        appUpdater.currentVersion
+    }
+
+    public var canPerformInPlaceUpdate: Bool {
+        appUpdater.canUpdateInPlace
+    }
+
+    public func checkForUpdates() async {
+        switch updateState {
+        case .checking, .downloading, .verifying, .installing:
+            return
+        case .idle, .upToDate, .available, .failed:
+            break
+        }
+
+        updateActionTask?.cancel()
+        updateState = .checking
+        let updater = appUpdater
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if let release = try await updater.checkForUpdates() {
+                    guard !Task.isCancelled else { return }
+                    self.updateState = .available(release)
+                } else {
+                    guard !Task.isCancelled else { return }
+                    self.updateState = .upToDate(checkedVersion: updater.currentVersion)
+                }
+            } catch is CancellationError {
+                if case .checking = self.updateState {
+                    self.updateState = .idle
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.updateState = .failed(message: msg, fallbackRelease: nil)
+            }
+        }
+        updateActionTask = task
+        await task.value
+    }
+
+    public func installAvailableUpdate() async {
+        let targetRelease: AvailableRelease
+        switch updateState {
+        case .available(let rel):
+            targetRelease = rel
+        case .failed(_, let .some(rel)):
+            targetRelease = rel
+        default:
+            return
+        }
+
+        guard !isWriteLocked else {
+            showToast(AppUpdateError.writeOperationInProgress.localizedDescription)
+            return
+        }
+
+        guard appUpdater.canUpdateInPlace else {
+            updateState = .failed(
+                message: AppUpdateError.bundleNotWritable.localizedDescription,
+                fallbackRelease: targetRelease
+            )
+            return
+        }
+
+        updateActionTask?.cancel()
+        updateState = .downloading(targetRelease, progress: 0.0)
+        let updater = appUpdater
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await updater.downloadVerifyAndInstall(release: targetRelease) { [weak self] stage in
+                    guard let self, !Task.isCancelled else { return }
+                    self.updateState = stage
+                }
+            } catch is CancellationError {
+                self.updateState = .available(targetRelease)
+            } catch {
+                guard !Task.isCancelled else { return }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.updateState = .failed(message: msg, fallbackRelease: targetRelease)
+            }
+        }
+        updateActionTask = task
+        await task.value
+    }
+
+    public func cancelUpdateDownload() {
+        updateActionTask?.cancel()
+        updateActionTask = nil
+        switch updateState {
+        case .downloading(let rel, _), .verifying(let rel):
+            updateState = .available(rel)
+        case .checking:
+            updateState = .idle
+        default:
+            break
+        }
+    }
+
+    public func openUpdateReleasePage(_ url: URL? = nil) {
+        let target: URL = {
+            if let url { return url }
+            switch updateState {
+            case .available(let rel),
+                 .downloading(let rel, _),
+                 .verifying(let rel),
+                 .installing(let rel):
+                return rel.htmlURL
+            case .failed(_, let .some(rel)):
+                return rel.htmlURL
+            default:
+                return Self.defaultReleasesURL
+            }
+        }()
+        NSWorkspace.shared.open(target)
     }
 }

@@ -32,8 +32,7 @@ struct SettingsView: View {
     ]
 
     private var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.1"
+        viewModel.currentAppVersion
     }
 
     var body: some View {
@@ -85,6 +84,7 @@ struct SettingsView: View {
                     localQuotaCard
                     connectionCard
                     systemPreferencesCard
+                    appUpdateCard
                     firmwareInfoCard
                 }
                 .padding(.horizontal, 16)
@@ -846,7 +846,275 @@ struct SettingsView: View {
         .magpieCard(cornerRadius: 12)
     }
 
-    // MARK: - 5. Device Model & Firmware Card
+    // MARK: - 5. In-App Software Update Card
+
+    @ViewBuilder
+    private var appUpdateCard: some View {
+        let state = viewModel.updateState
+        let canReplaceInPlace = viewModel.canPerformInPlaceUpdate
+
+        VStack(alignment: .leading, spacing: 9) {
+            switch state {
+            case .idle:
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("软件更新")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.text)
+                        Text("当前版本 v\(appVersion)")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundColor(theme.muted)
+                    }
+                    Spacer()
+                    MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
+                        Task { await viewModel.checkForUpdates() }
+                    } label: { _ in
+                        Text("检查更新")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.text)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                    }
+                }
+
+            case .checking:
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("软件更新")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.text)
+                        Text("正在检查新版本…")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.muted)
+                    }
+                    Spacer()
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+            case .upToDate(let checkedVer):
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("软件更新")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.text)
+                        Text("已是最新版本 (v\(checkedVer))")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundColor(theme.green)
+                    }
+                    Spacer()
+                    MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
+                        Task { await viewModel.checkForUpdates() }
+                    } label: { _ in
+                        Text("重新检查")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.text)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                    }
+                }
+
+            case .available(let release):
+                HStack {
+                    Text("发现新版本 v\(release.version)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(theme.accent)
+                    Spacer()
+                    MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
+                        viewModel.openUpdateReleasePage(release.htmlURL)
+                    } label: { isHovered in
+                        Text("发布页 ›")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(isHovered ? theme.text : theme.muted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                    }
+                }
+
+                if !release.releaseNotes.isEmpty {
+                    Text(release.releaseNotes)
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.text)
+                        .lineSpacing(2.5)
+                        .lineLimit(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.canvas)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.hairline, lineWidth: 1)
+                        )
+                }
+
+                if canReplaceInPlace {
+                    MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
+                        Task { await viewModel.installAvailableUpdate() }
+                    } label: { _ in
+                        Text("立即更新并重启")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .disabled(viewModel.isWriteLocked)
+                    .opacity(viewModel.isWriteLocked ? 0.5 : 1.0)
+                    .help(viewModel.isWriteLocked ? "正在执行随身 Wi-Fi 操作，请稍候" : "下载校验新版并自动替换重启")
+                } else {
+                    Text("当前未在「应用程序」可写目录运行，请前往下载页手动覆盖，或移入应用程序文件夹后再试。")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
+                        viewModel.openUpdateReleasePage(release.htmlURL)
+                    } label: { _ in
+                        Text("前往下载页")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                }
+
+            case .downloading(let release, let progress):
+                HStack {
+                    Text("正在下载 v\(release.version)…")
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(theme.accent)
+                }
+
+                GeometryReader { geo in
+                    let clamped = min(1.0, max(0.04, progress))
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(theme.track)
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(theme.accent)
+                            .frame(width: geo.size.width * clamped, height: 6)
+                    }
+                }
+                .frame(height: 6)
+
+                HStack {
+                    Spacer()
+                    MagpieHoverFillButton(kind: .card(cornerRadius: 6)) {
+                        viewModel.cancelUpdateDownload()
+                    } label: { _ in
+                        Text("取消下载")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.text)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                    }
+                }
+
+            case .verifying(let release):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在校验 v\(release.version) 完整性与签名…")
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                    Spacer()
+                }
+
+            case .installing(let release):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在替换 v\(release.version) 并重启…")
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                    Spacer()
+                }
+
+            case .failed(let message, let fallbackRelease):
+                HStack {
+                    Text("软件更新")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    if let rel = fallbackRelease {
+                        Text("目标 v\(rel.version)")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundColor(theme.muted)
+                    }
+                }
+
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.orange.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.orange.opacity(0.32), lineWidth: 1)
+                    )
+
+                HStack(spacing: 8) {
+                    if fallbackRelease != nil && canReplaceInPlace {
+                        MagpieHoverFillButton(kind: .primary(cornerRadius: 7)) {
+                            Task { await viewModel.installAvailableUpdate() }
+                        } label: { _ in
+                            Text("重试更新")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.onAccent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                        }
+                        .disabled(viewModel.isWriteLocked)
+                        .opacity(viewModel.isWriteLocked ? 0.5 : 1.0)
+                    } else if fallbackRelease == nil {
+                        MagpieHoverFillButton(kind: .card(cornerRadius: 7)) {
+                            Task { await viewModel.checkForUpdates() }
+                        } label: { _ in
+                            Text("重试检查")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.text)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                        }
+                    }
+
+                    MagpieHoverFillButton(kind: .card(cornerRadius: 7)) {
+                        viewModel.openUpdateReleasePage(fallbackRelease?.htmlURL)
+                    } label: { _ in
+                        Text("浏览器下载")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.text)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .magpieCard(cornerRadius: 12)
+    }
+
+    // MARK: - 6. Device Model & Firmware Card
 
     private var firmwareInfoCard: some View {
         let model = viewModel.snapshot?.modelName.isEmpty == false
