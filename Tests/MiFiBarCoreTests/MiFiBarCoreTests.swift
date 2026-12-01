@@ -549,6 +549,90 @@ struct MiFiBarCoreTests {
         #expect(reloadedAfterNaN.summary(for: .sim2, now: day1).quotaGB == 0)
     }
 
+    @Test("Traffic ledger partial NVRAM rollback re-anchors without doubling while confirmed zero-start reboot accumulates")
+    func trafficLedgerPartialRollbackVsZeroStartReset() throws {
+        let suiteName = "com.mifibar.tests.partialRollback.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let t0 = cal.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 12, minute: 0, second: 0))!
+        let giB: UInt64 = 1_073_741_824
+        let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+        let iccid = "89860300000000000099"
+
+        // 1. Seed 100 GiB used (`monthlyTimeSeconds = 20_000`)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 80 * giB, txBytes: 20 * giB, monthlyTimeSeconds: 20_000, now: t0
+        )
+        #expect(abs(store.summary(for: .sim2, now: t0).usedGB - 100.0) < 0.001)
+
+        // 2. Partial rollback to older NVRAM checkpoint (`95 GiB, 19_700s`) followed by `96 GiB, 19_703s` (+1 GiB observed):
+        //    Must become `101 GiB` (NOT `196 GiB`!).
+        let t1 = t0.addingTimeInterval(60)
+        let t2 = t0.addingTimeInterval(63)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 76 * giB, txBytes: 19 * giB, monthlyTimeSeconds: 19_700, now: t1
+        )
+        #expect(abs(store.summary(for: .sim2, now: t1).usedGB - 100.0) < 0.001)
+
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 77 * giB, txBytes: 19 * giB, monthlyTimeSeconds: 19_703, now: t2
+        )
+        #expect(abs(store.summary(for: .sim2, now: t2).usedGB - 101.0) < 0.001)
+
+        // 3. Subsequent normal growth (`96 -> 97 GiB`) adds +1 GiB -> `102 GiB`
+        let t3 = t0.addingTimeInterval(66)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 78 * giB, txBytes: 19 * giB, monthlyTimeSeconds: 19_706, now: t3
+        )
+        #expect(abs(store.summary(for: .sim2, now: t3).usedGB - 102.0) < 0.001)
+
+        // 4. Stepped double-drop (`97 GiB -> 94 GiB -> 90 GiB -> 91 GiB` without `monthlyTimeSeconds`) re-seeds at `90 GiB` and credits only `+1 GiB` -> `103 GiB`
+        let t4 = t0.addingTimeInterval(70)
+        let t5 = t0.addingTimeInterval(73)
+        let t6 = t0.addingTimeInterval(76)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 94 * giB, txBytes: 0, monthlyTimeSeconds: nil, now: t4
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 90 * giB, txBytes: 0, monthlyTimeSeconds: nil, now: t5
+        )
+        #expect(abs(store.summary(for: .sim2, now: t5).usedGB - 102.0) < 0.001)
+
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 91 * giB, txBytes: 0, monthlyTimeSeconds: nil, now: t6
+        )
+        #expect(abs(store.summary(for: .sim2, now: t6).usedGB - 103.0) < 0.001)
+
+        // 5. Genuine zero-start reboot after normal uptime (`91 GiB, 19_800s` -> unplug -> `0.5 GiB, 45s` -> `0.6 GiB, 48s` over 90s wall time)
+        //    credits full `0.6 GiB` -> `103.6 GiB`
+        let t7 = t0.addingTimeInterval(80)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 91 * giB, txBytes: 0, monthlyTimeSeconds: 19_800, now: t7
+        )
+        let t8 = t7.addingTimeInterval(90)
+        let t9 = t7.addingTimeInterval(93)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 45, now: t8
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.6 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 48, now: t9
+        )
+        #expect(abs(store.summary(for: .sim2, now: t9).usedGB - 103.6) < 0.001)
+    }
+
     // MARK: - 5. RouterClient Read-First, Lowercase MAC, AclMode="2", eSIM SMS Block, & Password Latch
 
     private final class MockTransport: RouterHTTPTransport, @unchecked Sendable {
@@ -1959,5 +2043,276 @@ struct MiFiBarCoreTests {
 
         vm.setAutoCheckUpdates(false)
         #expect(vm.autoCheckUpdates == false)
+    }
+
+    // MARK: - 9. Regression Tests for Ledger Edge Cases, Strict ACL, Single-Flight Poll & Write-Lock
+
+    @Test("Ledger cross-month quota edit on inactive card, missing-bytes reset reanchor, and pre-configured eSIM first connect")
+    @MainActor
+    func ledgerEdgeCasesRegression() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let giB: UInt64 = 1_073_741_824
+
+        // Case 1: Inactive card used 8 GiB last month; editing quota in new month must stay 0 GiB (never resurrect 8 GiB)
+        do {
+            let suite = "com.mifibar.tests.crossMonthQuota.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let nov15 = cal.date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 10))!
+            let dec2 = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10))!
+            let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+
+            store.ingestReading(
+                sim: .sim1, iccid: "89860100000000000111", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 8 * giB, txBytes: 0, monthlyTimeSeconds: 1000, now: nov15
+            )
+            #expect(abs(store.summary(for: .sim1, now: dec2).usedGB - 0.0) < 0.001)
+
+            store.saveQuota(for: .sim1, quotaGB: 100, resetDay: 1, now: dec2)
+            #expect(abs(store.summary(for: .sim1, now: dec2).usedGB - 0.0) < 0.001)
+            #expect(store.summary(for: .sim1, now: dec2).quotaGB == 100)
+        }
+
+        // Case 2: Pre-configuring quota on built-in eSIM before first-ever connection imports router's initial 8 GiB (matching physical SIM)
+        do {
+            let suite = "com.mifibar.tests.preconfigEsim.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            let dec2 = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10))!
+            let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+
+            store.saveQuota(for: .esimCT, quotaGB: 200, resetDay: 1, now: dec2)
+            store.ingestReading(
+                sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+                isSwitchingSim: false, rxBytes: 8 * giB, txBytes: 0, monthlyTimeSeconds: 500, now: dec2
+            )
+            #expect(abs(store.summary(for: .esimCT, now: dec2).usedGB - 8.0) < 0.001)
+            #expect(store.summary(for: .esimCT, now: dec2).quotaGB == 200)
+        }
+
+        // Case 3: Online active card temporarily missing `flux_monthly_rx_bytes` during `resetLocalUsage` reanchors on next valid poll
+        do {
+            let suite = "com.mifibar.tests.missingRxReset.\(UUID().uuidString)"
+            let defs = UserDefaults(suiteName: suite)!
+            defer { defs.removePersistentDomain(forName: suite) }
+
+            final class MutableJSONBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var json: String
+                init(_ json: String) { self.json = json }
+                func get() -> String { lock.withLock { json } }
+                func set(_ newVal: String) { lock.withLock { json = newVal } }
+            }
+
+            let box = MutableJSONBox("""
+            {"model_name":"MU3356","sim_slot":"1","mc_modem_main_state":"modem_init_complete","flux_monthly_rx_bytes":\(10 * giB),"flux_monthly_tx_bytes":0,"flux_monthly_time":2000}
+            """)
+            let transport = MockTransport()
+            transport.handler = { _ in (200, box.get()) }
+            let vm = MiFiViewModel(
+                defaults: defs,
+                credentials: InMemoryCredentialStore(),
+                routerClient: RouterClient(transport: transport, credentials: InMemoryCredentialStore()),
+                ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal),
+                routeMonitor: GatewayRouteMonitor(routerIPsOverride: { ["192.168.0.1"] }, reachableOverride: { _ in true })
+            )
+
+            await vm.refreshNow()
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 10.0) < 0.001)
+
+            // Transient poll omits `flux_monthly_rx_bytes` -> `hasValidDeviceRawBytes == false`
+            box.set(#"{"model_name":"MU3356","sim_slot":"1","mc_modem_main_state":"modem_init_complete","flux_monthly_tx_bytes":0,"flux_monthly_time":2003}"#)
+            await vm.refreshNow()
+            #expect(vm.snapshot?.hasValidDeviceRawBytes == false)
+
+            // User clicks Reset to 0 while rx is missing; next poll restores 10 GiB -> must stay 0.0 GiB!
+            vm.resetLocalUsage(for: .esimCT)
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 0.0) < 0.001)
+
+            box.set("""
+            {"model_name":"MU3356","sim_slot":"1","mc_modem_main_state":"modem_init_complete","flux_monthly_rx_bytes":\(10 * giB),"flux_monthly_tx_bytes":0,"flux_monthly_time":2006}
+            """)
+            await vm.refreshNow()
+            #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 0.0) < 0.001)
+        }
+    }
+
+    @Test("Incomplete ACL payload aborts block/unblock, unknown SMS tags resist bulk deletion, and sendSms preserves newly edited draft")
+    @MainActor
+    func strictAclSmsUnknownTagAndDraftPreservation() async throws {
+        // 1. Unknown or missing SMS tags decode to `.unknown` and are excluded from bulk deletion
+        let b64 = Data("系统通知".utf8).base64EncodedString()
+        let smsJSON = """
+        {"messages":[
+          {"id":"1","number":"10001","content":"\(b64)","date":"26,12,01,10,00,00,+0800","tag":"0"},
+          {"id":"2","number":"10001","content":"\(b64)","date":"26,12,01,10,01,00,+0800","tag":"9"},
+          {"id":"3","number":"10001","content":"\(b64)","date":"26,12,01,10,02,00,+0800"}
+        ]}
+        """.data(using: .utf8)!
+        let parsedSms = TelemetryParser.parseSmsList(data: smsJSON)
+        #expect(parsedSms.count == 3)
+        #expect(parsedSms.first(where: { $0.id == "2" })?.tag == .unknown)
+        #expect(parsedSms.first(where: { $0.id == "3" })?.tag == .unknown)
+        #expect(parsedSms.filter { $0.tag.isBatchDeletable }.map(\.id) == ["1"])
+
+        // 2. Incomplete `{}` HTTP 200 on `queryDeviceAccessControlList` aborts `blockDevice` & `unblockDevice` without POSTing `setDeviceAccessControlList`
+        let suite = "com.mifibar.tests.strictAcl.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suite)!
+        defer { defs.removePersistentDomain(forName: suite) }
+
+        let transport = MockTransport()
+        let creds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
+        transport.handler = { req in
+            let q = req.url?.query ?? ""
+            if req.httpMethod == "GET" {
+                if q.contains("queryDeviceAccessControlList") {
+                    return (200, "{}")
+                }
+                if q.contains("network_information") {
+                    return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","sim_slot":"12","mc_modem_main_state":"modem_init_complete"}"#)
+                }
+                if q.contains("model_name") {
+                    return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"ok","login_lock_time":"0","psw_fail_num_str":"5"}"#)
+                }
+                if q.contains("cmd=RD") { return (200, #"{"RD":"RD_1"}"#) }
+                if q.contains("sms_cmd_status_info") { return (200, #"{"sms_cmd_status_result":"3"}"#) }
+            } else if req.httpMethod == "POST" {
+                return (200, #"{"result":"success"}"#)
+            }
+            return (200, "{}")
+        }
+
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 10_000_000)
+        let targetDev = ConnectedDevice(
+            id: "02:00:5e:10:00:55", displayMac: "02:00:5E:10:00:55", wireMac: "02:00:5e:10:00:55",
+            name: "Guest", ip: "192.168.0.55", isSelf: false
+        )
+        await #expect(throws: RouterClientError.self) {
+            try await client.blockDevice(
+                ip: "192.168.0.1", device: targetDev, userIpAddr: "192.168.0.10",
+                localIdentity: LocalNetworkIdentity(ipv4Addresses: ["192.168.0.10"], macAddressesLower: ["02:00:5e:10:00:01"])
+            )
+        }
+        await #expect(throws: RouterClientError.self) {
+            try await client.unblockDevice(ip: "192.168.0.1", wireMac: "02:00:5e:10:00:55")
+        }
+        #expect(!transport.recordedRequests.contains(where: { $0.body.contains("setDeviceAccessControlList") }))
+
+        // 3. `sendSms` preserves any new draft typed while waiting for send confirmation
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { ["192.168.0.1"] }, reachableOverride: { _ in true })
+        )
+        await vm.refreshNow()
+        vm.smsDraftRecipient = "10001"
+        vm.smsDraftBody = "CXLL"
+
+        let sendTask = Task {
+            await vm.sendSms(to: "10001", body: "CXLL")
+        }
+        try await Task.sleep(nanoseconds: 2_000_000)
+        vm.smsDraftBody = "新编辑的第二条草稿"
+        let sentOk = await sendTask.value
+        #expect(sentOk == true)
+        #expect(vm.smsDraftRecipient == "")
+        #expect(vm.smsDraftBody == "新编辑的第二条草稿")
+    }
+
+    @Test("Concurrent refreshes coalesce cleanly, closing popover dispatches zero trailing detail GETs, and saveAndTestConnection holds write lock")
+    @MainActor
+    func singleFlightRefreshCloseZeroTrailingGetsAndCredentialWriteLock() async throws {
+        let suite = "com.mifibar.tests.singleFlightClose.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suite)!
+        defer { defs.removePersistentDomain(forName: suite) }
+
+        final class ControlledTransport: RouterHTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var overviewCount = 0
+            var detailGetCountAfterClose = 0
+            var isClosedFlag = false
+            var delayMs: UInt64 = 40
+
+            func markClosed() {
+                lock.withLock { isClosedFlag = true }
+            }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let waitNs = lock.withLock { delayMs * 1_000_000 }
+
+                if q.contains("network_information") {
+                    lock.withLock { overviewCount += 1 }
+                    try await Task.sleep(nanoseconds: waitNs)
+                    let giB: UInt64 = 1_073_741_824
+                    return (Data("""
+                    {"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","sim_slot":"12","sim_iccid":"89860300000000000088","mc_modem_main_state":"modem_init_complete","flux_monthly_rx_bytes":\(10 * giB),"flux_monthly_tx_bytes":0,"flux_monthly_time":1000,"sms_unread_num":"1"}
+                    """.utf8), resp)
+                }
+
+                if q.contains("hostNameList") || q.contains("queryDeviceAccessControlList") || q.contains("sms_data_total") || q.contains("sms_capacity_info") {
+                    lock.withLock {
+                        if isClosedFlag {
+                            detailGetCountAfterClose += 1
+                        }
+                    }
+                    return (Data("{}".utf8), resp)
+                }
+
+                if q.contains("model_name") {
+                    try await Task.sleep(nanoseconds: waitNs)
+                    return (Data(#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), resp)
+                }
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"LD_LOCK_TEST"}"#.utf8), resp)
+                }
+                if request.httpMethod == "POST" {
+                    return (Data(#"{"result":"0"}"#.utf8), resp)
+                }
+                return (Data("{}".utf8), resp)
+            }
+
+            func resetCookies() {}
+        }
+
+        let transport = ControlledTransport()
+        let creds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: creds,
+            routerClient: RouterClient(transport: transport, credentials: creds),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { ["192.168.0.1"] }, reachableOverride: { _ in true })
+        )
+
+        // 1. Open popover + trigger manual refresh concurrently, then close mid-flight -> 0 trailing detail GETs after close!
+        vm.popoverDidOpen()
+        let manualTask = Task { await vm.refreshNow() }
+        try await Task.sleep(nanoseconds: 10_000_000)
+        #expect(transport.overviewCount == 1)
+        transport.markClosed()
+        vm.popoverDidClose()
+        await manualTask.value
+        try await Task.sleep(nanoseconds: 60_000_000)
+        #expect(transport.detailGetCountAfterClose == 0)
+
+        // 2. While `saveAndTestConnection` is running, `isWriteLocked` is true so `clearSavedPassword` cannot race
+        let testConnTask = Task {
+            await vm.saveAndTestConnection(gatewayIP: "192.168.0.1", password: "new_password")
+        }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        #expect(vm.isWriteLocked == true)
+        vm.clearSavedPassword(for: "192.168.0.1")
+        // Clear was rejected while write-locked; once `saveAndTestConnection` finishes, `new_password` is cleanly saved
+        let saveOk = await testConnTask.value
+        #expect(saveOk == true)
+        #expect(vm.isWriteLocked == false)
+        #expect(creds.readPassword(for: "192.168.0.1") == "new_password")
     }
 }

@@ -160,6 +160,7 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
     public var modulationSummary: String
     public var pciText: String
     public var deviceRawUsedBytes: UInt64
+    public var hasValidDeviceRawBytes: Bool?
     public var unreadSmsCount: Int
     public var firmwareVersion: String
     public var crVersion: String
@@ -203,6 +204,7 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
         modulationSummary: String = "调制 —",
         pciText: String = "PCI —",
         deviceRawUsedBytes: UInt64 = 0,
+        hasValidDeviceRawBytes: Bool? = nil,
         unreadSmsCount: Int = 0,
         firmwareVersion: String = "",
         crVersion: String = "",
@@ -236,6 +238,7 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
         self.modulationSummary = modulationSummary
         self.pciText = pciText
         self.deviceRawUsedBytes = deviceRawUsedBytes
+        self.hasValidDeviceRawBytes = hasValidDeviceRawBytes
         self.unreadSmsCount = unreadSmsCount
         self.firmwareVersion = firmwareVersion
         self.crVersion = crVersion
@@ -286,11 +289,17 @@ public struct BlockedDevice: Identifiable, Equatable, Sendable {
 }
 
 public enum SmsTag: Int, Codable, Equatable, Sendable {
+    case unknown = -1
     case read = 0
     case unread = 1
     case sent = 2
     case failed = 3
     case draft = 4
+
+    /// Strictly limits bulk cleanup (`清空已读` / `删最早 20 条`) to explicitly recognized non-unread states.
+    public var isBatchDeletable: Bool {
+        self == .read || self == .sent || self == .failed
+    }
 }
 
 public struct SmsItem: Identifiable, Equatable, Sendable {

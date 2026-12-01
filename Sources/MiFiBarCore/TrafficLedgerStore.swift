@@ -9,10 +9,13 @@ public final class TrafficLedgerStore {
         public var usedBytes: UInt64
         public var lastRawBytes: UInt64
         public var lastRawTime: UInt64?
+        public var lastSampleAt: Date?
         public var quotaGB: Double
         public var resetDay: Int
         public var storedCycleStart: Date
         public var pendingDropCount: Int
+        public var pendingDropBytes: UInt64?
+        public var pendingDropTime: UInt64?
         public var needsReanchor: Bool
         public var hasPendingQuotaEdit: Bool?
         public var hasPendingUsageEdit: Bool?
@@ -23,10 +26,13 @@ public final class TrafficLedgerStore {
             usedBytes: UInt64 = 0,
             lastRawBytes: UInt64 = 0,
             lastRawTime: UInt64? = nil,
+            lastSampleAt: Date? = nil,
             quotaGB: Double = 0,
             resetDay: Int = 1,
             storedCycleStart: Date,
             pendingDropCount: Int = 0,
+            pendingDropBytes: UInt64? = nil,
+            pendingDropTime: UInt64? = nil,
             needsReanchor: Bool = false,
             hasPendingQuotaEdit: Bool? = nil,
             hasPendingUsageEdit: Bool? = nil
@@ -36,10 +42,13 @@ public final class TrafficLedgerStore {
             self.usedBytes = usedBytes
             self.lastRawBytes = lastRawBytes
             self.lastRawTime = lastRawTime
+            self.lastSampleAt = lastSampleAt
             self.quotaGB = TrafficLedgerStore.sanitizeGB(quotaGB)
             self.resetDay = min(28, max(1, resetDay))
             self.storedCycleStart = storedCycleStart
             self.pendingDropCount = pendingDropCount
+            self.pendingDropBytes = pendingDropBytes
+            self.pendingDropTime = pendingDropTime
             self.needsReanchor = needsReanchor
             self.hasPendingQuotaEdit = hasPendingQuotaEdit
             self.hasPendingUsageEdit = hasPendingUsageEdit
@@ -47,6 +56,71 @@ public final class TrafficLedgerStore {
     }
 
     public static let maxSupportedGB: Double = 1_048_576.0 // 1 PiB
+    private static let maxFreshResetUptimeSeconds: UInt64 = 600 // 10 minutes
+    private static let maxZeroStartBytesPerSecond: UInt64 = 134_217_728 // 128 MiB/s (~1.07 Gbps)
+    private static let zeroStartBurstAllowanceBytes: UInt64 = 67_108_864 // 64 MiB
+
+    private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? UInt64.max : sum
+    }
+
+    private static func saturatingMultiply(_ a: UInt64, _ b: UInt64) -> UInt64 {
+        let (prod, overflow) = a.multipliedReportingOverflow(by: b)
+        return overflow ? UInt64.max : prod
+    }
+
+    /// Returns `true` only when a confirmed counter drop provably restarted from `0` in a fresh boot/reset window,
+    /// preventing partial NVRAM checkpoint rollbacks (e.g. `100 GiB -> 95 GiB -> 96 GiB`) from doubling `usedBytes`.
+    private static func isConfirmedZeroStartReset(
+        previousRawBytes: UInt64,
+        previousRawTime: UInt64?,
+        previousSampleAt: Date?,
+        firstDropBytes: UInt64,
+        firstDropTime: UInt64?,
+        confirmedBytes: UInt64,
+        confirmedTime: UInt64?,
+        now: Date
+    ) -> Bool {
+        guard let prevTime = previousRawTime,
+              let dropTime = firstDropTime,
+              let curTime = confirmedTime,
+              curTime >= dropTime,
+              confirmedBytes >= firstDropBytes else {
+            return false
+        }
+
+        if let prevAt = previousSampleAt {
+            let wallElapsed = now.timeIntervalSince(prevAt)
+            if wallElapsed > 0 {
+                if Double(curTime) > wallElapsed + 15.0 {
+                    return false
+                }
+            } else if curTime >= prevTime {
+                return false
+            }
+        } else if curTime >= prevTime {
+            return false
+        }
+
+        guard dropTime <= maxFreshResetUptimeSeconds,
+              saturatingMultiply(dropTime, 2) <= prevTime else {
+            return false
+        }
+
+        let maxPlausibleFromZero = saturatingAdd(
+            saturatingMultiply(dropTime, maxZeroStartBytesPerSecond),
+            zeroStartBurstAllowanceBytes
+        )
+        guard firstDropBytes <= maxPlausibleFromZero else {
+            return false
+        }
+        if firstDropBytes >= 1_073_741_824 && saturatingMultiply(firstDropBytes, 2) > previousRawBytes {
+            return false
+        }
+
+        return true
+    }
 
     private static func sanitizeGB(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
@@ -208,8 +282,11 @@ public final class TrafficLedgerStore {
                 }
                 migrated.lastRawBytes = current
                 migrated.lastRawTime = monthlyTimeSeconds
+                migrated.lastSampleAt = now
                 migrated.needsReanchor = false
                 migrated.pendingDropCount = 0
+                migrated.pendingDropBytes = nil
+                migrated.pendingDropTime = nil
                 migrated.hasPendingQuotaEdit = nil
                 migrated.hasPendingUsageEdit = nil
                 state.records[cardKey] = migrated
@@ -232,6 +309,7 @@ public final class TrafficLedgerStore {
                 usedBytes: initialUsed,
                 lastRawBytes: current,
                 lastRawTime: monthlyTimeSeconds,
+                lastSampleAt: now,
                 quotaGB: 0,
                 resetDay: 1,
                 storedCycleStart: cycleStart,
@@ -253,19 +331,37 @@ public final class TrafficLedgerStore {
             record.storedCycleStart = expectedCycle
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
+            record.lastSampleAt = now
             record.pendingDropCount = 0
+            record.pendingDropBytes = nil
+            record.pendingDropTime = nil
             record.needsReanchor = false
+            record.hasPendingQuotaEdit = nil
+            record.hasPendingUsageEdit = nil
             state.records[cardKey] = record
             state.lastObservedCardKey = cardKey
             persist()
             return
         }
 
+        // Built-in eSIM pre-configured with quota (without usage calibration) before first-ever connection
+        // imports the initial device counter consistently with physical SIMs.
+        if isFirstEverCard,
+           record.hasPendingQuotaEdit == true,
+           record.hasPendingUsageEdit != true {
+            record.usedBytes = current
+        }
+        record.hasPendingQuotaEdit = nil
+        record.hasPendingUsageEdit = nil
+
         // Card switch (manual or `dual_sim_smart_switch`) or offline calibration re-anchor: anchor only (`delta = 0`)
         if previousCardKey != cardKey || record.needsReanchor {
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
+            record.lastSampleAt = now
             record.pendingDropCount = 0
+            record.pendingDropBytes = nil
+            record.pendingDropTime = nil
             record.needsReanchor = false
             state.records[cardKey] = record
             state.lastObservedCardKey = cardKey
@@ -291,22 +387,60 @@ public final class TrafficLedgerStore {
         }()
 
         if current < record.lastRawBytes || timeDropped {
-            record.pendingDropCount += 1
-            if record.pendingDropCount >= 2 {
-                // Confirmed reboot or router counter reset: accumulate post-reboot `current`
-                let (sum, overflow) = record.usedBytes.addingReportingOverflow(current)
-                record.usedBytes = overflow ? UInt64.max : sum
+            let droppedFurther: Bool = {
+                guard record.pendingDropCount >= 1 else { return false }
+                if let prevDropBytes = record.pendingDropBytes, current < prevDropBytes {
+                    return true
+                }
+                if let curT = monthlyTimeSeconds, let prevDropT = record.pendingDropTime, curT < prevDropT {
+                    return true
+                }
+                return false
+            }()
+
+            if record.pendingDropCount == 0 || droppedFurther {
+                record.pendingDropCount = 1
+                record.pendingDropBytes = current
+                record.pendingDropTime = monthlyTimeSeconds
+            } else {
+                // Confirmed discontinuity across 2 consecutive non-decreasing polls on the new segment:
+                // Only accumulate full `current` when provably a fresh zero-start counter reset;
+                // for partial NVRAM checkpoint rollbacks (e.g. 100 GiB -> 95 GiB -> 96 GiB),
+                // accumulate only the newly observed post-recovery delta (`96 - 95 = 1 GiB`) and re-anchor.
+                let firstDropBytes = record.pendingDropBytes ?? current
+                let firstDropTime = record.pendingDropTime ?? monthlyTimeSeconds
+                let creditBytes: UInt64
+                if Self.isConfirmedZeroStartReset(
+                    previousRawBytes: record.lastRawBytes,
+                    previousRawTime: record.lastRawTime,
+                    previousSampleAt: record.lastSampleAt,
+                    firstDropBytes: firstDropBytes,
+                    firstDropTime: firstDropTime,
+                    confirmedBytes: current,
+                    confirmedTime: monthlyTimeSeconds,
+                    now: now
+                ) {
+                    creditBytes = current
+                } else {
+                    creditBytes = current >= firstDropBytes ? (current - firstDropBytes) : 0
+                }
+                record.usedBytes = Self.saturatingAdd(record.usedBytes, creditBytes)
                 record.lastRawBytes = current
                 record.lastRawTime = monthlyTimeSeconds
+                record.lastSampleAt = now
                 record.pendingDropCount = 0
+                record.pendingDropBytes = nil
+                record.pendingDropTime = nil
             }
         } else {
             let delta = current - record.lastRawBytes
-            let (sum, overflow) = record.usedBytes.addingReportingOverflow(delta)
-            record.usedBytes = overflow ? UInt64.max : sum
+            record.usedBytes = Self.saturatingAdd(record.usedBytes, delta)
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
+            record.lastSampleAt = now
             record.pendingDropCount = 0
+            record.pendingDropBytes = nil
+            record.pendingDropTime = nil
         }
 
         state.records[cardKey] = record
@@ -364,11 +498,20 @@ public final class TrafficLedgerStore {
         let newCycle = billingCycleStart(for: now, resetDay: clampedDay)
 
         if var rec = state.records[key] {
+            // Settle any elapsed billing cycle rollover under the previous `resetDay` BEFORE updating `storedCycleStart`,
+            // so editing quota on an inactive card in a new month never resurrects last month's `usedBytes`.
+            if billingCycleStart(for: now, resetDay: rec.resetDay) > rec.storedCycleStart {
+                rec.usedBytes = 0
+                rec.pendingDropCount = 0
+                rec.pendingDropBytes = nil
+                rec.pendingDropTime = nil
+                rec.needsReanchor = true
+            }
             rec.quotaGB = cleanQuota
             rec.resetDay = clampedDay
             // Preserve `usedBytes` on mid-month resetDay edit
             rec.storedCycleStart = newCycle
-            if key == "slot:\(card.rawValue)" && !card.isBuiltInESIM {
+            if (key == "slot:\(card.rawValue)" && !card.isBuiltInESIM) || (state.lastObservedCardKey == nil && rec.lastSampleAt == nil) {
                 rec.hasPendingQuotaEdit = true
             }
             state.records[key] = rec
@@ -384,7 +527,7 @@ public final class TrafficLedgerStore {
                 storedCycleStart: newCycle,
                 pendingDropCount: 0,
                 needsReanchor: true,
-                hasPendingQuotaEdit: (!card.isBuiltInESIM && key == "slot:\(card.rawValue)") ? true : nil
+                hasPendingQuotaEdit: true
             )
         }
         persist()
@@ -400,6 +543,7 @@ public final class TrafficLedgerStore {
         let clampedUsed = Self.sanitizeGB(usedGB)
         let targetBytes = UInt64(clampedUsed * SimTrafficSummary.bytesPerGiB)
         let key = storageKeyForOption(card)
+        let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
 
         if var rec = state.records[key] {
             let expectedCycle = billingCycleStart(for: now, resetDay: rec.resetDay)
@@ -409,14 +553,22 @@ public final class TrafficLedgerStore {
             rec.usedBytes = targetBytes
             rec.lastRawTime = nil
             rec.pendingDropCount = 0
-            if isCurrentlyActiveCard, let raw = currentOnlineRawBytes {
+            rec.pendingDropBytes = nil
+            rec.pendingDropTime = nil
+            if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
                 rec.lastRawBytes = raw
+                rec.lastSampleAt = now
                 rec.needsReanchor = false
+                rec.hasPendingQuotaEdit = nil
+                rec.hasPendingUsageEdit = nil
             } else {
+                rec.lastSampleAt = nil
                 rec.needsReanchor = true
-            }
-            if !card.isBuiltInESIM && key == "slot:\(card.rawValue)" {
-                rec.hasPendingUsageEdit = true
+                if !card.isBuiltInESIM && key == "slot:\(card.rawValue)" {
+                    rec.hasPendingUsageEdit = true
+                } else if state.lastObservedCardKey == nil {
+                    rec.hasPendingUsageEdit = true
+                }
             }
             state.records[key] = rec
         } else {
@@ -428,12 +580,13 @@ public final class TrafficLedgerStore {
                 usedBytes: targetBytes,
                 lastRawBytes: raw,
                 lastRawTime: nil,
+                lastSampleAt: hasLiveAnchor ? now : nil,
                 quotaGB: 0,
                 resetDay: 1,
                 storedCycleStart: cycleStart,
                 pendingDropCount: 0,
-                needsReanchor: !(isCurrentlyActiveCard && currentOnlineRawBytes != nil),
-                hasPendingUsageEdit: (!card.isBuiltInESIM && key == "slot:\(card.rawValue)") ? true : nil
+                needsReanchor: !hasLiveAnchor,
+                hasPendingUsageEdit: !hasLiveAnchor ? true : nil
             )
         }
         persist()

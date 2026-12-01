@@ -161,10 +161,13 @@ public enum TelemetryParser {
 
         let rxMonthly = wire.scalar("flux_monthly_rx_bytes")?.uint64Value
         let txMonthly = wire.scalar("flux_monthly_tx_bytes")?.uint64Value
+        let hasValidRawBytes: Bool
         let rawTotalBytes: UInt64
         if let rx = rxMonthly, let tx = txMonthly {
+            hasValidRawBytes = true
             rawTotalBytes = rx &+ tx
         } else {
+            hasValidRawBytes = false
             rawTotalBytes = 0
         }
 
@@ -222,6 +225,7 @@ public enum TelemetryParser {
             modulationSummary: radio.modulationSummary,
             pciText: radio.pciText,
             deviceRawUsedBytes: rawTotalBytes,
+            hasValidDeviceRawBytes: hasValidRawBytes,
             unreadSmsCount: unreadSms,
             firmwareVersion: firmwareVersion,
             crVersion: crVersion,
@@ -816,6 +820,7 @@ public enum TelemetryParser {
         public var whiteNameList: String
         public var blackMacList: String
         public var blackNameList: String
+        public var hasCompleteFields: Bool
 
         enum CodingKeys: String, CodingKey {
             case AclMode, WhiteMacList, WhiteNameList, BlackMacList, BlackNameList
@@ -826,22 +831,32 @@ public enum TelemetryParser {
             whiteMacList: String = "",
             whiteNameList: String = "",
             blackMacList: String = "",
-            blackNameList: String = ""
+            blackNameList: String = "",
+            hasCompleteFields: Bool = true
         ) {
             self.aclMode = aclMode
             self.whiteMacList = whiteMacList
             self.whiteNameList = whiteNameList
             self.blackMacList = blackMacList
             self.blackNameList = blackNameList
+            self.hasCompleteFields = hasCompleteFields
         }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            self.aclMode = (try? c.decode(FlexibleScalar.self, forKey: .AclMode))?.trimmed ?? ""
-            self.whiteMacList = (try? c.decode(FlexibleScalar.self, forKey: .WhiteMacList))?.stringValue ?? ""
-            self.whiteNameList = (try? c.decode(FlexibleScalar.self, forKey: .WhiteNameList))?.stringValue ?? ""
-            self.blackMacList = (try? c.decode(FlexibleScalar.self, forKey: .BlackMacList))?.stringValue ?? ""
-            self.blackNameList = (try? c.decode(FlexibleScalar.self, forKey: .BlackNameList))?.stringValue ?? ""
+            let modeScalar = try? c.decode(FlexibleScalar.self, forKey: .AclMode)
+            let whiteMacScalar = try? c.decode(FlexibleScalar.self, forKey: .WhiteMacList)
+            let whiteNameScalar = try? c.decode(FlexibleScalar.self, forKey: .WhiteNameList)
+            let blackMacScalar = try? c.decode(FlexibleScalar.self, forKey: .BlackMacList)
+            let blackNameScalar = try? c.decode(FlexibleScalar.self, forKey: .BlackNameList)
+
+            self.aclMode = modeScalar?.trimmed ?? ""
+            self.whiteMacList = whiteMacScalar?.stringValue ?? ""
+            self.whiteNameList = whiteNameScalar?.stringValue ?? ""
+            self.blackMacList = blackMacScalar?.stringValue ?? ""
+            self.blackNameList = blackNameScalar?.stringValue ?? ""
+            self.hasCompleteFields = [modeScalar, whiteMacScalar, whiteNameScalar, blackMacScalar, blackNameScalar]
+                .allSatisfy { $0 != nil && $0?.isNull == false }
         }
     }
 
@@ -992,12 +1007,16 @@ public enum TelemetryParser {
             let id = m.id?.trimmed ?? ""
             guard !id.isEmpty, !seenIds.contains(id) else { continue }
 
-            let tagInt = m.tag?.intValue ?? 0
-            // Filter out router Web UI drafts (`tag == 4`) so they aren't confused with incoming/sent SMS
-            if tagInt == SmsTag.draft.rawValue {
-                continue
+            let tag: SmsTag
+            if let tagInt = m.tag?.intValue {
+                // Filter out router Web UI drafts (`tag == 4`) so they aren't confused with incoming/sent SMS
+                if tagInt == SmsTag.draft.rawValue {
+                    continue
+                }
+                tag = SmsTag(rawValue: tagInt) ?? .unknown
+            } else {
+                tag = .unknown
             }
-            let tag = SmsTag(rawValue: tagInt) ?? .read
             seenIds.insert(id)
 
             let b64 = m.content?.stringValue ?? ""

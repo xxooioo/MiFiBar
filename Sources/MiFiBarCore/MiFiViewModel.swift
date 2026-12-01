@@ -228,9 +228,16 @@ public final class MiFiViewModel: ObservableObject {
     private var lastActiveCellRadio: ActiveCellRadioCache?
     private var lastObservedRouterIPs: [String] = []
     private var sessionEpoch: UInt64 = 0
+    private var popoverCloseGeneration: UInt64 = 0
+    private var credentialMutationEpoch: UInt64 = 0
+    private var overviewRequestSeq: UInt64 = 0
+    private var lastAppliedOverviewSeq: UInt64 = 0
     private var lastSyncedSmsEpoch: UInt64?
 
     private var pollLoopTask: Task<Void, Never>?
+    private var inFlightPollTask: Task<Void, Never>?
+    private var inFlightPollIncludesDetails: Bool = false
+    private var activeTabDetailTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var graceTimerTask: Task<Void, Never>?
     private var updateActionTask: Task<Void, Never>?
@@ -502,9 +509,15 @@ public final class MiFiViewModel: ObservableObject {
         isPopoverOpen = false
         isConnecting = false
         isInitialBootstrapPending = false
-        // Immediately stop ALL read polling (closed panel = strictly 0 read requests!)
+        popoverCloseGeneration &+= 1
+        // Immediately stop ALL read loops and in-flight manual/tab read tasks (closed panel = strictly 0 new read requests!)
         pollLoopTask?.cancel()
         pollLoopTask = nil
+        inFlightPollTask?.cancel()
+        inFlightPollTask = nil
+        inFlightPollIncludesDetails = false
+        activeTabDetailTask?.cancel()
+        activeTabDetailTask = nil
     }
 
     private func startOpenPopoverPolling() {
@@ -514,7 +527,7 @@ public final class MiFiViewModel: ObservableObject {
             var tickIndex = 0
             while !Task.isCancelled && self.isPopoverOpen {
                 let fetchAllDetails = (tickIndex % 2 == 0)
-                await self.performPollCycle(includeTabDetails: fetchAllDetails)
+                await self.performPollCycle(includeTabDetails: fetchAllDetails, supersedeInFlight: false)
                 tickIndex &+= 1
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
             }
@@ -523,10 +536,71 @@ public final class MiFiViewModel: ObservableObject {
 
     public func refreshNow() async {
         lastSyncedSmsEpoch = nil
-        await performPollCycle(includeTabDetails: true)
+        await performPollCycle(includeTabDetails: true, supersedeInFlight: false)
     }
 
-    private func performPollCycle(includeTabDetails: Bool) async {
+    private func refreshAfterWrite(includeTabDetails: Bool) async {
+        lastSyncedSmsEpoch = nil
+        await performPollCycle(includeTabDetails: includeTabDetails, supersedeInFlight: true)
+    }
+
+    private func performPollCycle(includeTabDetails: Bool, supersedeInFlight: Bool) async {
+        if supersedeInFlight {
+            inFlightPollTask?.cancel()
+            inFlightPollTask = nil
+            inFlightPollIncludesDetails = false
+            overviewRequestSeq &+= 1
+            lastAppliedOverviewSeq = overviewRequestSeq
+        } else if let existing = inFlightPollTask {
+            let existingHadDetails = inFlightPollIncludesDetails
+            let epochAtWait = sessionEpoch
+            let closeGenAtWait = popoverCloseGeneration
+            await existing.value
+            if includeTabDetails,
+               !existingHadDetails,
+               isOnline,
+               epochAtWait == sessionEpoch,
+               closeGenAtWait == popoverCloseGeneration,
+               !Task.isCancelled {
+                await syncPollDetails(
+                    ip: gatewayIP,
+                    rawStations: lastRawStations,
+                    userIpAddr: lastUserIpAddr,
+                    unreadSmsCount: snapshot?.unreadSmsCount ?? 0,
+                    includeTabDetails: true,
+                    epoch: epochAtWait,
+                    closeGen: closeGenAtWait
+                )
+            }
+            return
+        }
+
+        overviewRequestSeq &+= 1
+        let reqSeq = overviewRequestSeq
+        let closeGen = popoverCloseGeneration
+        inFlightPollIncludesDetails = includeTabDetails
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeSinglePollCycle(
+                includeTabDetails: includeTabDetails,
+                reqSeq: reqSeq,
+                closeGen: closeGen
+            )
+        }
+        inFlightPollTask = task
+        await task.value
+        if inFlightPollTask == task {
+            inFlightPollTask = nil
+            inFlightPollIncludesDetails = false
+        }
+    }
+
+    private func executeSinglePollCycle(
+        includeTabDetails: Bool,
+        reqSeq: UInt64,
+        closeGen: UInt64
+    ) async {
         let epoch = sessionEpoch
         var ip = gatewayIP
         if !isOnline {
@@ -536,10 +610,18 @@ public final class MiFiViewModel: ObservableObject {
         do {
             let parsed = try await fetchOverviewWithAutoDiscoveryIfNeeded(initialIP: ip, epoch: epoch)
             ip = parsed.resolvedIP
-            guard epoch == sessionEpoch, ip == gatewayIP else {
-                if !isPopoverOpen { isConnecting = false }
+            guard epoch == sessionEpoch,
+                  ip == gatewayIP,
+                  closeGen == popoverCloseGeneration,
+                  !Task.isCancelled,
+                  reqSeq > lastAppliedOverviewSeq else {
+                if !isPopoverOpen {
+                    isConnecting = false
+                    isInitialBootstrapPending = false
+                }
                 return
             }
+            lastAppliedOverviewSeq = reqSeq
 
             let mergedSnap = mergeSameCellIdleRadio(
                 snapshot: parsed.result.snapshot,
@@ -573,47 +655,23 @@ public final class MiFiViewModel: ObservableObject {
                 monthlyTimeSeconds: parsed.result.monthlyTimeSeconds
             )
 
-            // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
-            let localId = LocalNetworkInspector.activeIdentity()
-            if selectedTab == .devices || (includeTabDetails && onlineDevices.isEmpty) {
-                if let devResult = try? await routerClient.fetchDevicesAndAcl(
-                    ip: ip,
-                    rawStations: parsed.result.rawStations,
-                    userIpAddr: parsed.result.userIpAddr,
-                    localIdentity: localId
-                ), epoch == sessionEpoch {
-                    onlineDevices = devResult.online
-                    blockedDevices = devResult.blocked
-                    aclMode = devResult.acl.aclMode.isEmpty ? "2" : devResult.acl.aclMode
-                }
-            } else {
-                // Keep online device count fresh from overview's `station_list` without extra requests
-                onlineDevices = TelemetryParser.parseConnectedDevices(
-                    stations: parsed.result.rawStations,
-                    hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
-                    userIpAddr: parsed.result.userIpAddr,
-                    localIPv4s: localId.ipv4Addresses,
-                    localMacsLower: localId.macAddressesLower
-                )
-            }
-
-            let localUnreadCount = smsItems.filter { $0.tag == .unread }.count
-            let smsNeedsSync = (smsItems.isEmpty && mergedSnap.unreadSmsCount > 0)
-                || (!smsItems.isEmpty && localUnreadCount != mergedSnap.unreadSmsCount)
-                || (lastSyncedSmsEpoch != epoch)
-            if selectedTab == .sms || (includeTabDetails && smsNeedsSync) {
-                if let smsResult = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
-                    lastSyncedSmsEpoch = epoch
-                    smsItems = smsResult.items
-                    smsUsedCount = smsResult.used
-                    smsTotalCapacity = smsResult.total
-                }
-            }
+            await syncPollDetails(
+                ip: ip,
+                rawStations: parsed.result.rawStations,
+                userIpAddr: parsed.result.userIpAddr,
+                unreadSmsCount: mergedSnap.unreadSmsCount,
+                includeTabDetails: includeTabDetails,
+                epoch: epoch,
+                closeGen: closeGen
+            )
         } catch {
             let isCancelled = Task.isCancelled
                 || (error is CancellationError)
                 || ((error as? URLError)?.code == .cancelled)
-            guard epoch == sessionEpoch, !isCancelled else {
+            guard epoch == sessionEpoch,
+                  closeGen == popoverCloseGeneration,
+                  reqSeq > lastAppliedOverviewSeq,
+                  !isCancelled else {
                 if !isPopoverOpen {
                     isConnecting = false
                     isInitialBootstrapPending = false
@@ -627,6 +685,60 @@ public final class MiFiViewModel: ObservableObject {
                 hasPollFailedInCurrentEpoch = true
                 isOnline = false
                 lastActiveCellRadio = nil
+            }
+        }
+    }
+
+    private func syncPollDetails(
+        ip: String,
+        rawStations: [RawStationEntry],
+        userIpAddr: String,
+        unreadSmsCount: Int,
+        includeTabDetails: Bool,
+        epoch: UInt64,
+        closeGen: UInt64
+    ) async {
+        guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
+
+        // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
+        let localId = LocalNetworkInspector.activeIdentity()
+        if selectedTab == .devices || (includeTabDetails && onlineDevices.isEmpty) {
+            if let devResult = try? await routerClient.fetchDevicesAndAcl(
+                ip: ip,
+                rawStations: rawStations,
+                userIpAddr: userIpAddr,
+                localIdentity: localId
+            ), epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled {
+                onlineDevices = devResult.online
+                blockedDevices = devResult.blocked
+                aclMode = devResult.acl.aclMode.isEmpty ? "2" : devResult.acl.aclMode
+            }
+        } else {
+            // Keep online device count fresh from overview's `station_list` without extra requests
+            onlineDevices = TelemetryParser.parseConnectedDevices(
+                stations: rawStations,
+                hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
+                userIpAddr: userIpAddr,
+                localIPv4s: localId.ipv4Addresses,
+                localMacsLower: localId.macAddressesLower
+            )
+        }
+
+        guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
+
+        let localUnreadCount = smsItems.filter { $0.tag == .unread }.count
+        let smsNeedsSync = (smsItems.isEmpty && unreadSmsCount > 0)
+            || (!smsItems.isEmpty && localUnreadCount != unreadSmsCount)
+            || (lastSyncedSmsEpoch != epoch)
+        if selectedTab == .sms || (includeTabDetails && smsNeedsSync) {
+            if let smsResult = try? await routerClient.fetchSmsAndCapacity(ip: ip),
+               epoch == sessionEpoch,
+               closeGen == popoverCloseGeneration,
+               !Task.isCancelled {
+                lastSyncedSmsEpoch = epoch
+                smsItems = smsResult.items
+                smsUsedCount = smsResult.used
+                smsTotalCapacity = smsResult.total
             }
         }
     }
@@ -877,30 +989,51 @@ public final class MiFiViewModel: ObservableObject {
 
     private func refreshActiveTabDetails() async {
         guard isOnline else { return }
+        activeTabDetailTask?.cancel()
         let ip = gatewayIP
         let epoch = sessionEpoch
-        switch selectedTab {
-        case .devices:
-            let localId = LocalNetworkInspector.activeIdentity()
-            if let res = try? await routerClient.fetchDevicesAndAcl(
-                ip: ip,
-                rawStations: lastRawStations,
-                userIpAddr: lastUserIpAddr,
-                localIdentity: localId
-            ), epoch == sessionEpoch {
-                onlineDevices = res.online
-                blockedDevices = res.blocked
-                aclMode = res.acl.aclMode.isEmpty ? "2" : res.acl.aclMode
+        let closeGen = popoverCloseGeneration
+        let tab = selectedTab
+        let stations = lastRawStations
+        let userIp = lastUserIpAddr
+
+        let task = Task { @MainActor [weak self] in
+            guard let self,
+                  self.isOnline,
+                  epoch == self.sessionEpoch,
+                  closeGen == self.popoverCloseGeneration,
+                  !Task.isCancelled else { return }
+            switch tab {
+            case .devices:
+                let localId = LocalNetworkInspector.activeIdentity()
+                if let res = try? await self.routerClient.fetchDevicesAndAcl(
+                    ip: ip,
+                    rawStations: stations,
+                    userIpAddr: userIp,
+                    localIdentity: localId
+                ), epoch == self.sessionEpoch, closeGen == self.popoverCloseGeneration, !Task.isCancelled {
+                    self.onlineDevices = res.online
+                    self.blockedDevices = res.blocked
+                    self.aclMode = res.acl.aclMode.isEmpty ? "2" : res.acl.aclMode
+                }
+            case .sms:
+                if let res = try? await self.routerClient.fetchSmsAndCapacity(ip: ip),
+                   epoch == self.sessionEpoch,
+                   closeGen == self.popoverCloseGeneration,
+                   !Task.isCancelled {
+                    self.lastSyncedSmsEpoch = epoch
+                    self.smsItems = res.items
+                    self.smsUsedCount = res.used
+                    self.smsTotalCapacity = res.total
+                }
+            case .overview, .sim:
+                break
             }
-        case .sms:
-            if let res = try? await routerClient.fetchSmsAndCapacity(ip: ip), epoch == sessionEpoch {
-                lastSyncedSmsEpoch = epoch
-                smsItems = res.items
-                smsUsedCount = res.used
-                smsTotalCapacity = res.total
-            }
-        case .overview, .sim:
-            break
+        }
+        activeTabDetailTask = task
+        await task.value
+        if activeTabDetailTask == task {
+            activeTabDetailTask = nil
         }
     }
 
@@ -1086,10 +1219,19 @@ public final class MiFiViewModel: ObservableObject {
         return cards.contains(.sim2) ? .sim2 : (cards.first ?? .sim2)
     }
 
+    private func validOnlineRawBytes(for card: SimCardOption) -> UInt64? {
+        guard isOnline,
+              let snap = snapshot,
+              snap.activeSim == card,
+              snap.hasValidDeviceRawBytes != false else {
+            return nil
+        }
+        return snap.deviceRawUsedBytes
+    }
+
     public func trafficSummary(for card: SimCardOption?) -> SimTrafficSummary {
         let target = card ?? preferredQuotaSim
-        let isLiveActive = (isOnline && snapshot?.activeSim == target)
-        let liveRaw = isLiveActive ? snapshot?.deviceRawUsedBytes : nil
+        let liveRaw = validOnlineRawBytes(for: target)
         return ledgerStore.summary(for: target, liveDeviceRawBytes: liveRaw)
     }
 
@@ -1119,7 +1261,7 @@ public final class MiFiViewModel: ObservableObject {
         ledgerStore.calibrateUsage(
             for: card,
             usedGB: cleanUsed,
-            currentOnlineRawBytes: isActive ? snapshot?.deviceRawUsedBytes : nil,
+            currentOnlineRawBytes: validOnlineRawBytes(for: card),
             isCurrentlyActiveCard: isActive
         )
         objectWillChange.send()
@@ -1130,7 +1272,7 @@ public final class MiFiViewModel: ObservableObject {
         let isActive = isOnline && (snapshot?.activeSim == card)
         ledgerStore.resetUsage(
             for: card,
-            currentOnlineRawBytes: isActive ? snapshot?.deviceRawUsedBytes : nil,
+            currentOnlineRawBytes: validOnlineRawBytes(for: card),
             isCurrentlyActiveCard: isActive
         )
         objectWillChange.send()
@@ -1159,15 +1301,29 @@ public final class MiFiViewModel: ObservableObject {
             return false
         }
 
+        isWriteBusy = true
+        extendGracePeriod(seconds: 30.0)
+        defer {
+            isWriteBusy = false
+            extendGracePeriod(seconds: 15.0)
+        }
+        let credEpochAtStart = credentialMutationEpoch
+
         let ipChanged = (trimmedIP != self.gatewayIP)
         // Preserve leading/trailing spaces in passwords; only strip stray newline characters.
         let cleanedPwd = password?.trimmingCharacters(in: .newlines)
         let hasNewPwd = (cleanedPwd?.isEmpty == false)
+        let client = routerClient
 
         if ipChanged {
             sessionEpoch &+= 1
+            inFlightPollTask?.cancel()
+            inFlightPollTask = nil
+            inFlightPollIncludesDetails = false
+            activeTabDetailTask?.cancel()
+            activeTabDetailTask = nil
             resetGatewayRuntimeState()
-            await routerClient.resetSession()
+            await client.resetSession()
             self.gatewayIP = trimmedIP
             self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: trimmedIP)
             if autoHideWhenDisconnected && !self.isOnTargetNetwork {
@@ -1178,20 +1334,29 @@ public final class MiFiViewModel: ObservableObject {
         defaults.set(trimmedIP, forKey: Keys.gatewayIP)
 
         do {
-            // Verify target is genuinely MU3356 BEFORE saving or sending password
-            let parsed = try await routerClient.verifyGatewayAndOptionalAuth(
-                ip: trimmedIP,
-                explicitPassword: hasNewPwd ? cleanedPwd : nil
-            )
+            // Verify target is genuinely MU3356 BEFORE saving or sending password (inside unstructured Task to survive popover close)
+            let explicitPwd: String? = hasNewPwd ? cleanedPwd : nil
+            let verifyTask = Task {
+                try await client.verifyGatewayAndOptionalAuth(
+                    ip: trimmedIP,
+                    explicitPassword: explicitPwd
+                )
+            }
+            let parsed = try await verifyTask.value
             if hasNewPwd, let pwd = cleanedPwd {
+                guard credEpochAtStart == credentialMutationEpoch else {
+                    connectionFeedbackIsError = true
+                    connectionFeedbackText = "密码保存已取消"
+                    return false
+                }
                 try credentials.savePassword(pwd, for: trimmedIP)
-                await routerClient.clearRejectedLatch(for: trimmedIP)
+                await client.clearRejectedLatch(for: trimmedIP)
             }
             snapshot = parsed.snapshot
             defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
             isOnline = true
             isConnecting = false
-            await refreshNow()
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
 
             let successMsg = hasNewPwd ? "密码验证通过并已保存" : "网关连接验证通过 (MU3356)"
             connectionFeedbackIsError = false
@@ -1213,6 +1378,7 @@ public final class MiFiViewModel: ObservableObject {
         }
         let ip = (targetIP ?? gatewayIP).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else { return }
+        credentialMutationEpoch &+= 1
         credentials.deletePassword(for: ip)
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
@@ -1307,8 +1473,10 @@ public final class MiFiViewModel: ObservableObject {
             try await runProtectedWrite {
                 try await client.blockDevice(ip: ip, device: device, userIpAddr: userIp, localIdentity: localId)
             }
-            await refreshNow()
-            await refreshActiveTabDetails()
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
+            if isPopoverOpen {
+                await refreshActiveTabDetails()
+            }
             showToast("已将「\(device.name)」加入黑名单")
             return true
         } catch {
@@ -1324,8 +1492,10 @@ public final class MiFiViewModel: ObservableObject {
             try await runProtectedWrite {
                 try await client.unblockDevice(ip: ip, wireMac: device.wireMac)
             }
-            await refreshNow()
-            await refreshActiveTabDetails()
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
+            if isPopoverOpen {
+                await refreshActiveTabDetails()
+            }
             showToast("已将「\(device.name)」移出黑名单")
             return true
         } catch {
@@ -1388,7 +1558,7 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public var nonUnreadSmsItems: [SmsItem] {
-        smsItems.filter { $0.tag != .unread }
+        smsItems.filter { $0.tag.isBatchDeletable }
     }
 
     public func markAllSmsRead() async -> Bool {
@@ -1447,7 +1617,7 @@ public final class MiFiViewModel: ObservableObject {
 
     public func deleteSmsBatch(_ items: [SmsItem]) async -> Bool {
         let validItems = items.filter {
-            $0.tag != .unread && !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.tag.isBatchDeletable && !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         guard !validItems.isEmpty else { return true }
         let ids = validItems.map(\.id)
@@ -1477,6 +1647,8 @@ public final class MiFiViewModel: ObservableObject {
         let total = smsTotalCapacity
         let ip = gatewayIP
         let client = routerClient
+        let submittedRecipientDraft = smsDraftRecipient
+        let submittedBodyDraft = smsDraftBody
 
         do {
             try await runProtectedWrite {
@@ -1489,11 +1661,17 @@ public final class MiFiViewModel: ObservableObject {
                     smsTotal: total
                 )
             }
-            // Clear draft ONLY after confirmed send (`sms_cmd_status_result == "3"`)
-            smsDraftRecipient = ""
-            smsDraftBody = ""
-            await refreshNow()
-            await refreshActiveTabDetails()
+            // Clear draft ONLY after confirmed send (`sms_cmd_status_result == "3"`), preserving any new text typed meanwhile
+            if smsDraftRecipient == submittedRecipientDraft {
+                smsDraftRecipient = ""
+            }
+            if smsDraftBody == submittedBodyDraft {
+                smsDraftBody = ""
+            }
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
+            if isPopoverOpen {
+                await refreshActiveTabDetails()
+            }
             showToast("短信已发送至 \(recipient.trimmingCharacters(in: .whitespacesAndNewlines))")
             return true
         } catch {
@@ -1533,12 +1711,12 @@ public final class MiFiViewModel: ObservableObject {
             }
             try await task.value
             switchingTargetSim = nil
-            await refreshNow()
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
             showToast("已切换至 \(target.shortTitle)")
             return true
         } catch {
             switchingTargetSim = nil
-            await refreshNow()
+            await refreshAfterWrite(includeTabDetails: isPopoverOpen)
             handleWriteError(error)
             return false
         }

@@ -101,12 +101,7 @@ struct PopoverRootView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 2) {
-                MagpieRefreshButton(
-                    isConnecting: viewModel.isConnecting,
-                    isPopoverOpen: viewModel.isPopoverOpen
-                ) {
-                    await viewModel.refreshNow()
-                }
+                MagpieRefreshButton(viewModel: viewModel)
 
                 HeaderIconButton(
                     systemName: "arrow.up.right.square",
@@ -516,18 +511,19 @@ private struct MagpieRefreshIconShape: Shape {
     }
 }
 
-/// Smooth `0.68s` linear refresh button that always completes its current full `360°` turn cleanly.
+/// Smooth `0.68s` linear refresh button that always completes its current full `360°` turn cleanly
+/// and reads live `@ObservedObject` state (never freezing stale struct `Bool` snapshots inside `Task`).
 private struct MagpieRefreshButton: View {
+    @ObservedObject var viewModel: MiFiViewModel
     @Environment(\.magpieTheme) private var theme
-    let isConnecting: Bool
-    let isPopoverOpen: Bool
-    let refreshAction: () async -> Void
 
     private let turnDuration: Double = 0.68
 
     @State private var isHovered: Bool = false
     @State private var spinTurns: Int = 0
     @State private var isSpinLoopActive: Bool = false
+    @State private var activeManualRefreshes: Int = 0
+    @State private var spinTask: Task<Void, Never>?
 
     var body: some View {
         Button {
@@ -551,42 +547,60 @@ private struct MagpieRefreshButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .onChange(of: isConnecting) { connecting in
-            if connecting {
+        .onAppear {
+            if viewModel.isConnecting && viewModel.isPopoverOpen {
                 triggerSpinAndRefresh(runAction: false)
             }
         }
-        .onChange(of: isPopoverOpen) { isOpen in
+        .onChange(of: viewModel.isConnecting) { connecting in
+            if connecting && viewModel.isPopoverOpen {
+                triggerSpinAndRefresh(runAction: false)
+            }
+        }
+        .onChange(of: viewModel.isPopoverOpen) { isOpen in
             if !isOpen {
                 isHovered = false
+                spinTask?.cancel()
+                spinTask = nil
+                isSpinLoopActive = false
+                activeManualRefreshes = 0
+            } else if viewModel.isConnecting {
+                triggerSpinAndRefresh(runAction: false)
             }
+        }
+        .onDisappear {
+            spinTask?.cancel()
+            spinTask = nil
+            isSpinLoopActive = false
+            activeManualRefreshes = 0
         }
         .help("立即刷新")
         .accessibilityLabel("立即刷新")
     }
 
     private func triggerSpinAndRefresh(runAction: Bool) {
+        let vm = viewModel
+        if runAction {
+            activeManualRefreshes += 1
+            Task { @MainActor in
+                defer { activeManualRefreshes = max(0, activeManualRefreshes - 1) }
+                await vm.refreshNow()
+            }
+        }
         guard !isSpinLoopActive else { return }
         isSpinLoopActive = true
 
-        Task { @MainActor in
-            var actionFinished = !runAction
-            if runAction {
-                Task { @MainActor in
-                    await refreshAction()
-                    actionFinished = true
-                }
-            }
-
+        spinTask = Task { @MainActor in
             let stepNs = UInt64(turnDuration * 1_000_000_000)
             repeat {
                 withAnimation(.linear(duration: turnDuration)) {
                     spinTurns += 1
                 }
                 try? await Task.sleep(nanoseconds: stepNs)
-            } while (!actionFinished || isConnecting) && isPopoverOpen
+            } while !Task.isCancelled && (activeManualRefreshes > 0 || vm.isConnecting) && vm.isPopoverOpen
 
             isSpinLoopActive = false
+            spinTask = nil
         }
     }
 }

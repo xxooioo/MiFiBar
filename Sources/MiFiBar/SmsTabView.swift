@@ -446,7 +446,9 @@ struct SmsTabView: View {
                                 let ok = await viewModel.sendSms(to: cleanRecipient, body: bodyToSend)
                                 if ok {
                                     isConfirmingSend = false
-                                    isComposeOpen = false
+                                    if viewModel.smsDraftRecipient.isEmpty && viewModel.smsDraftBody.isEmpty {
+                                        isComposeOpen = false
+                                    }
                                 }
                             }
                         } label: { _ in

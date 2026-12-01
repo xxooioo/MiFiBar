@@ -19,7 +19,7 @@
 
 ## 下载与安装
 
-1. 下载最新版本的 `MiFiBar-macOS-universal.dmg` 安装包（国内推荐走 [CNB 发行版](https://cnb.cool/xxooioo/MiFiBar/-/releases/latest) 免代理高速下载，也可前往 [GitHub Releases](https://github.com/xxooioo/MiFiBar/releases/latest) 下载；页面同时提供 `.zip` 压缩包供应用内一键更新或手动解压使用）。
+1. 下载最新版本的 `MiFiBar-macOS-universal.dmg` 安装包（国内推荐走 [CNB 发行版](https://cnb.cool/xxooioo/MiFiBar/-/releases/latest) 高速下载，也可前往 [GitHub Releases](https://github.com/xxooioo/MiFiBar/releases/latest) 下载；页面同时提供 `.zip` 压缩包供应用内一键更新或手动解压使用）。
 2. 双击打开 `.dmg` 镜像，在弹出的引导窗口中将左侧 `MiFiBar.app` 拖入右侧 `Applications`（应用程序）文件夹即可完成安装，随后推出磁盘镜像。
 3. 由于免费开源版本未使用付费 Apple 开发者证书公证，首次打开会被系统拦截，任选以下一种方式放行即可：
    - **系统设置放行**：首次双击打开提示未打开或无法验证开发者时，先点击 **完成**；随后打开 **系统设置 > 隐私与安全性**，滑到底部点击 `MiFiBar` 旁的 **仍要打开**，验证密码或触控 ID 后即可正常启动。

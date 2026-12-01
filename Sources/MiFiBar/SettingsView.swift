@@ -1191,7 +1191,7 @@ struct SettingsView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                 }
-                .help("打开腾讯云 CNB 国内镜像仓库（免代理高速访问）")
+                .help("打开腾讯云 CNB 国内镜像仓库")
 
                 MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
                     viewModel.openExternalURL(MiFiViewModel.githubRepositoryURL)

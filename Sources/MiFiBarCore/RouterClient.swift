@@ -502,10 +502,12 @@ public actor RouterClient {
             throw RouterClientError.selfBlockForbidden
         }
 
-        // Pre-fetch fresh ACL right before write inside serial actor
+        // Pre-fetch fresh ACL right before write inside serial actor; abort if response omitted fields or mode is unrecognized
         let aclData = try await sendGet(ip: ip, query: "isTest=false&cmd=queryDeviceAccessControlList", isWriteContext: true)
-        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData) else {
-            throw RouterClientError.networkFailure("无法读取当前访问控制列表")
+        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData),
+              acl.hasCompleteFields,
+              ["0", "1", "2"].contains(acl.aclMode) else {
+            throw RouterClientError.networkFailure("无法读取完整的访问控制列表，已中止修改")
         }
         if acl.aclMode == "1" {
             throw RouterClientError.whitelistModeActive
@@ -547,8 +549,10 @@ public actor RouterClient {
             throw RouterClientError.writeRejected("无效的设备 MAC 地址")
         }
         let aclData = try await sendGet(ip: ip, query: "isTest=false&cmd=queryDeviceAccessControlList", isWriteContext: true)
-        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData) else {
-            throw RouterClientError.networkFailure("无法读取当前访问控制列表")
+        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData),
+              acl.hasCompleteFields,
+              ["0", "1", "2"].contains(acl.aclMode) else {
+            throw RouterClientError.networkFailure("无法读取完整的访问控制列表，已中止修改")
         }
         if acl.aclMode == "1" {
             throw RouterClientError.whitelistModeActive
