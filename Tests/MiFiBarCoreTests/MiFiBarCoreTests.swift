@@ -6,6 +6,21 @@ import Testing
 @Suite("MiFiBarCore Protocol & Ledger Suite")
 struct MiFiBarCoreTests {
 
+    @MainActor
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 3_000_000_000,
+        pollNanoseconds: UInt64 = 2_000_000,
+        _ predicate: @MainActor () -> Bool
+    ) async throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while !predicate() {
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                break
+            }
+            try await Task.sleep(nanoseconds: pollNanoseconds)
+        }
+    }
+
     // MARK: - 1. FlexibleScalar & Telemetry Parsing (Live B28 Payload + 4G/LTE-NSA/5G)
 
     @Test("Live F50ProV1.0.0B28 mixed number/string telemetry & SINR == 0 dB grading")
@@ -1308,7 +1323,7 @@ struct MiFiBarCoreTests {
 
         routerBox.set(["192.168.31.1"])
         monitor.onNetworkChange?()
-        try await Task.sleep(nanoseconds: 20_000_000)
+        try await waitUntil { vm.isOnTargetNetwork == false }
         #expect(vm.isOnTargetNetwork == false)
         #expect(vm.shouldShowStatusItem == true) // protected by 10s disconnect grace window
 
@@ -1320,7 +1335,7 @@ struct MiFiBarCoreTests {
         // `isInitialBootstrapPending` clears after 1st failed poll and never re-arms on subsequent retries!
         routerBox.set(["192.168.0.1"])
         monitor.onNetworkChange?()
-        try await Task.sleep(nanoseconds: 20_000_000)
+        try await waitUntil { vm.isOnTargetNetwork == true }
         #expect(vm.isOnTargetNetwork == true)
         #expect(vm.shouldShowStatusItem == true)
         #expect(vm.hasPollFailedInCurrentEpoch == false)
@@ -1328,7 +1343,7 @@ struct MiFiBarCoreTests {
         failOverview = true
         vm.popoverDidOpen()
         #expect(vm.isInitialBootstrapPending == true)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await waitUntil { vm.isInitialBootstrapPending == false && vm.hasPollFailedInCurrentEpoch == true }
         #expect(vm.isInitialBootstrapPending == false)
         #expect(vm.hasPollFailedInCurrentEpoch == true)
 
@@ -1423,6 +1438,15 @@ struct MiFiBarCoreTests {
         final class SlowOnSecondOverviewTransport: RouterHTTPTransport, @unchecked Sendable {
             private let lock = NSLock()
             private var overviewCalls = 0
+            private var secondOverviewCancelled = false
+
+            func readOverviewCalls() -> Int {
+                lock.withLock { overviewCalls }
+            }
+
+            func didCancelSecondOverview() -> Bool {
+                lock.withLock { secondOverviewCancelled }
+            }
 
             func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
                 let q = request.url?.query ?? ""
@@ -1437,6 +1461,7 @@ struct MiFiBarCoreTests {
                         do {
                             try await Task.sleep(nanoseconds: 5_000_000_000)
                         } catch {
+                            lock.withLock { secondOverviewCancelled = true }
                             throw URLError(.cancelled)
                         }
                     }
@@ -1465,9 +1490,10 @@ struct MiFiBarCoreTests {
 
         // Opening popover starts background poll #2 (which hangs in flight); closing popover cancels it via URLError(.cancelled)
         vm.popoverDidOpen()
-        try await Task.sleep(nanoseconds: 60_000_000)
+        try await waitUntil { transport.readOverviewCalls() >= 2 }
         vm.popoverDidClose()
-        try await Task.sleep(nanoseconds: 60_000_000)
+        try await waitUntil { transport.didCancelSecondOverview() }
+        await Task.yield()
 
         // Menu bar icon must remain online (never poisoned to offline gray by panel-close cancellation!)
         #expect(vm.isOnline == true)
@@ -2004,7 +2030,8 @@ struct MiFiBarCoreTests {
         vm.setAutoCheckUpdates(true)
         #expect(vm.autoCheckUpdates == true)
         #expect(defs.bool(forKey: "com.mifibar.pref.autoCheckUpdates") == true)
-        try await Task.sleep(nanoseconds: 25_000_000)
+        try await waitUntil { feedTransport.requestCount == 1 }
+        await Task.yield()
         #expect(feedTransport.requestCount == 1)
         #expect(vm.updateState == .idle)
         #expect(vm.toastText == nil)
@@ -2013,7 +2040,8 @@ struct MiFiBarCoreTests {
         clock.advance(65)
         feedTransport.mode = .upToDate
         vm.popoverDidOpen()
-        try await Task.sleep(nanoseconds: 25_000_000)
+        try await waitUntil { feedTransport.requestCount == 2 }
+        await Task.yield()
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 2)
         #expect(vm.updateState == .idle)
@@ -2031,7 +2059,7 @@ struct MiFiBarCoreTests {
         // 5. Once >= 12h has elapsed: silent check discovers v1.0.4, lights gear badge, and promotes update card to top
         clock.advance(120)
         vm.popoverDidOpen()
-        try await Task.sleep(nanoseconds: 25_000_000)
+        try await waitUntil { feedTransport.requestCount == 3 && vm.hasAvailableUpdateBadge && vm.hasProminentUpdateCard }
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 3)
         #expect(vm.hasAvailableUpdateBadge == true)
@@ -2163,6 +2191,8 @@ struct MiFiBarCoreTests {
         let defs = UserDefaults(suiteName: suite)!
         defer { defs.removePersistentDomain(forName: suite) }
 
+        let statusPollLock = NSLock()
+        var smsStatusPollCount = 0
         let transport = MockTransport()
         let creds = InMemoryCredentialStore(initial: ["192.168.0.1": "admin123"])
         transport.handler = { req in
@@ -2178,14 +2208,22 @@ struct MiFiBarCoreTests {
                     return (200, #"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"ok","login_lock_time":"0","psw_fail_num_str":"5"}"#)
                 }
                 if q.contains("cmd=RD") { return (200, #"{"RD":"RD_1"}"#) }
-                if q.contains("sms_cmd_status_info") { return (200, #"{"sms_cmd_status_result":"3"}"#) }
+                if q.contains("sms_cmd_status_info") {
+                    let count = statusPollLock.withLock { () -> Int in
+                        smsStatusPollCount += 1
+                        return smsStatusPollCount
+                    }
+                    // Hold in-progress (`"1"`) until at least 2 status polls so test can deterministically edit draft mid-send
+                    let code = count < 2 ? "1" : "3"
+                    return (200, #"{"sms_cmd_status_result":"\#(code)"}"#)
+                }
             } else if req.httpMethod == "POST" {
                 return (200, #"{"result":"success"}"#)
             }
             return (200, "{}")
         }
 
-        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 10_000_000)
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 20_000_000)
         let targetDev = ConnectedDevice(
             id: "02:00:5e:10:00:55", displayMac: "02:00:5E:10:00:55", wireMac: "02:00:5e:10:00:55",
             name: "Guest", ip: "192.168.0.55", isSelf: false
@@ -2216,7 +2254,7 @@ struct MiFiBarCoreTests {
         let sendTask = Task {
             await vm.sendSms(to: "10001", body: "CXLL")
         }
-        try await Task.sleep(nanoseconds: 2_000_000)
+        try await waitUntil { vm.isWriteLocked }
         vm.smsDraftBody = "新编辑的第二条草稿"
         let sentOk = await sendTask.value
         #expect(sentOk == true)
@@ -2233,23 +2271,45 @@ struct MiFiBarCoreTests {
 
         final class ControlledTransport: RouterHTTPTransport, @unchecked Sendable {
             private let lock = NSLock()
-            var overviewCount = 0
-            var detailGetCountAfterClose = 0
-            var isClosedFlag = false
-            var delayMs: UInt64 = 40
+            private var overviewCount = 0
+            private var detailGetCountAfterClose = 0
+            private var isClosedFlag = false
+            private var allowOverviewFinish = false
+            private var enteredSaveGet = false
+            private var allowSaveFinish = false
+
+            func readOverviewCount() -> Int {
+                lock.withLock { overviewCount }
+            }
+
+            func readDetailGetCountAfterClose() -> Int {
+                lock.withLock { detailGetCountAfterClose }
+            }
+
+            func hasEnteredSaveGet() -> Bool {
+                lock.withLock { enteredSaveGet }
+            }
 
             func markClosed() {
-                lock.withLock { isClosedFlag = true }
+                lock.withLock {
+                    isClosedFlag = true
+                    allowOverviewFinish = true
+                }
+            }
+
+            func releaseSaveGate() {
+                lock.withLock { allowSaveFinish = true }
             }
 
             func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
                 let q = request.url?.query ?? ""
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                let waitNs = lock.withLock { delayMs * 1_000_000 }
 
                 if q.contains("network_information") {
                     lock.withLock { overviewCount += 1 }
-                    try await Task.sleep(nanoseconds: waitNs)
+                    while !lock.withLock({ allowOverviewFinish }) {
+                        try await Task.sleep(nanoseconds: 2_000_000)
+                    }
                     let giB: UInt64 = 1_073_741_824
                     return (Data("""
                     {"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","sim_slot":"12","sim_iccid":"89860300000000000088","mc_modem_main_state":"modem_init_complete","flux_monthly_rx_bytes":\(10 * giB),"flux_monthly_tx_bytes":0,"flux_monthly_time":1000,"sms_unread_num":"1"}
@@ -2266,7 +2326,10 @@ struct MiFiBarCoreTests {
                 }
 
                 if q.contains("model_name") {
-                    try await Task.sleep(nanoseconds: waitNs)
+                    lock.withLock { enteredSaveGet = true }
+                    while !lock.withLock({ allowSaveFinish }) {
+                        try await Task.sleep(nanoseconds: 2_000_000)
+                    }
                     return (Data(#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), resp)
                 }
                 if q.contains("cmd=LD") {
@@ -2294,21 +2357,24 @@ struct MiFiBarCoreTests {
         // 1. Open popover + trigger manual refresh concurrently, then close mid-flight -> 0 trailing detail GETs after close!
         vm.popoverDidOpen()
         let manualTask = Task { await vm.refreshNow() }
+        try await waitUntil { transport.readOverviewCount() >= 1 }
+        // Give `manualTask` a scheduler turn to enter `performPollCycle` and coalesce onto the active poll
         try await Task.sleep(nanoseconds: 10_000_000)
-        #expect(transport.overviewCount == 1)
+        #expect(transport.readOverviewCount() == 1)
         transport.markClosed()
         vm.popoverDidClose()
         await manualTask.value
-        try await Task.sleep(nanoseconds: 60_000_000)
-        #expect(transport.detailGetCountAfterClose == 0)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(transport.readDetailGetCountAfterClose() == 0)
 
         // 2. While `saveAndTestConnection` is running, `isWriteLocked` is true so `clearSavedPassword` cannot race
         let testConnTask = Task {
             await vm.saveAndTestConnection(gatewayIP: "192.168.0.1", password: "new_password")
         }
-        try await Task.sleep(nanoseconds: 5_000_000)
+        try await waitUntil { vm.isWriteLocked && transport.hasEnteredSaveGet() }
         #expect(vm.isWriteLocked == true)
         vm.clearSavedPassword(for: "192.168.0.1")
+        transport.releaseSaveGate()
         // Clear was rejected while write-locked; once `saveAndTestConnection` finishes, `new_password` is cleanly saved
         let saveOk = await testConnTask.value
         #expect(saveOk == true)
