@@ -1737,18 +1737,14 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     /// True when a new release has been discovered or is actively downloading/verifying/installing,
-    /// floating `appUpdateCard` to the top of Settings and lighting the header gear badge dot.
-    public var hasProminentUpdateCard: Bool {
+    /// lighting the header gear badge dot while keeping `appUpdateCard` in its fixed Settings slot.
+    public var hasAvailableUpdateBadge: Bool {
         switch updateState {
         case .available, .downloading, .verifying, .installing, .failed(_, .some):
             return true
         case .idle, .checking, .upToDate, .failed(_, .none):
             return false
         }
-    }
-
-    public var hasAvailableUpdateBadge: Bool {
-        hasProminentUpdateCard
     }
 
     public func setAutoCheckUpdates(_ enabled: Bool) {

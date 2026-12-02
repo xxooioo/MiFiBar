@@ -1917,7 +1917,7 @@ struct MiFiBarCoreTests {
         #expect(env.terminateCalledCount == 1)
     }
 
-    @Test("Auto-check updates defaults to OFF, throttles silent checks to 12 hours, ignores offline errors, and promotes badge/card")
+    @Test("Auto-check updates defaults to OFF, throttles silent checks to 12 hours, ignores offline errors, and lights gear badge")
     @MainActor
     func autoCheckUpdates12HourThrottleSilentFailureAndBadgePromotion() async throws {
         final class CountingFeedTransport: UpdaterHTTPTransport, @unchecked Sendable {
@@ -2018,7 +2018,6 @@ struct MiFiBarCoreTests {
 
         // 1. Default OFF: opening popover triggers 0 update checks
         #expect(vm.autoCheckUpdates == false)
-        #expect(vm.hasProminentUpdateCard == false)
         #expect(vm.hasAvailableUpdateBadge == false)
         vm.popoverDidOpen()
         try await Task.sleep(nanoseconds: 25_000_000)
@@ -2045,7 +2044,7 @@ struct MiFiBarCoreTests {
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 2)
         #expect(vm.updateState == .idle)
-        #expect(vm.hasProminentUpdateCard == false)
+        #expect(vm.hasAvailableUpdateBadge == false)
 
         // 4. Within 12h window (11h 59m later): opening popover makes 0 network requests
         clock.advance(12 * 3600 - 60)
@@ -2056,21 +2055,47 @@ struct MiFiBarCoreTests {
         #expect(feedTransport.requestCount == 2)
         #expect(vm.hasAvailableUpdateBadge == false)
 
-        // 5. Once >= 12h has elapsed: silent check discovers v1.0.4, lights gear badge, and promotes update card to top
+        // 5. Once >= 12h has elapsed: silent check discovers v1.0.4 and lights gear badge while card stays in fixed slot
         clock.advance(120)
         vm.popoverDidOpen()
-        try await waitUntil { feedTransport.requestCount == 3 && vm.hasAvailableUpdateBadge && vm.hasProminentUpdateCard }
+        try await waitUntil { feedTransport.requestCount == 3 && vm.hasAvailableUpdateBadge }
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 3)
         #expect(vm.hasAvailableUpdateBadge == true)
-        #expect(vm.hasProminentUpdateCard == true)
 
-        // 6. Failed install on a discovered update keeps `hasProminentUpdateCard == true` so card doesn't jump away
+        // 6. Failed install on a discovered update keeps `hasAvailableUpdateBadge == true`
         await vm.installAvailableUpdate()
-        #expect(vm.hasProminentUpdateCard == true)
+        #expect(vm.hasAvailableUpdateBadge == true)
 
         vm.setAutoCheckUpdates(false)
         #expect(vm.autoCheckUpdates == false)
+
+        // 7. GitHubReleaseSource prefers `macOS` `.zip` asset in multi-platform releases
+        struct MultiPlatformGitHubTransport: UpdaterHTTPTransport {
+            func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+                let json = """
+                {
+                  "tag_name": "v1.1.0",
+                  "body": "Dual platform release",
+                  "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    {"name": "MiFiBar-Windows-x64.zip", "size": 3000000, "digest": "sha256:\(String(repeating: "1", count: 64))", "browser_download_url": "https://example.com/win.zip"},
+                    {"name": "MiFiBar-macOS-universal.zip", "size": 2000000, "digest": "sha256:\(String(repeating: "2", count: 64))", "browser_download_url": "https://example.com/mac.zip"}
+                  ]
+                }
+                """
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(json.utf8), resp)
+            }
+            func downloadFile(from url: URL, to destinationURL: URL, onProgress: @escaping @Sendable (Double) -> Void) async throws -> HTTPURLResponse {
+                throw AppUpdateError.networkFailed("unused")
+            }
+        }
+        let multiRel = try await GitHubReleaseSource().fetchLatestRelease(using: MultiPlatformGitHubTransport())
+        #expect(multiRel.zipDownloadURLs == [URL(string: "https://example.com/mac.zip")!])
+        #expect(multiRel.inlineSHA256Hex == String(repeating: "2", count: 64))
     }
 
     // MARK: - 9. Regression Tests for Ledger Edge Cases, Strict ACL, Single-Flight Poll & Write-Lock

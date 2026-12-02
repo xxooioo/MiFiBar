@@ -205,9 +205,12 @@ public struct GitHubReleaseSource: UpdateFeedSource {
             throw AppUpdateError.invalidReleasePayload
         }
 
-        guard let zipAsset = wire.assets.first(where: {
-            $0.name.hasSuffix(".zip") && !$0.name.hasSuffix(".sha256")
-        }), let zipURL = URL(string: zipAsset.browser_download_url) else {
+        let zipCandidates = wire.assets.filter {
+            $0.name.lowercased().hasSuffix(".zip") && !$0.name.lowercased().hasSuffix(".sha256")
+        }
+        guard let zipAsset = zipCandidates.first(where: { $0.name.localizedCaseInsensitiveContains("macos") })
+            ?? zipCandidates.first,
+              let zipURL = URL(string: zipAsset.browser_download_url) else {
             throw AppUpdateError.missingDownloadAsset
         }
 
@@ -313,7 +316,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.0.5") {
+    public init(appVersion: String = "1.0.6") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -571,7 +574,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.0.5") {
+    public init(fallbackVersion: String = "1.0.6") {
         self.fallbackVersion = fallbackVersion
     }
 

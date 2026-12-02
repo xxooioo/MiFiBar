@@ -80,16 +80,11 @@ struct SettingsView: View {
             // Overlay thin ScrollView (0 layout width shift)
             MagpieScrollView {
                 VStack(spacing: 11) {
-                    if viewModel.hasProminentUpdateCard {
-                        appUpdateCard
-                    }
                     appearanceAndAccentCard
                     localQuotaCard
                     connectionCard
                     systemPreferencesCard
-                    if !viewModel.hasProminentUpdateCard {
-                        appUpdateCard
-                    }
+                    appUpdateCard
                     firmwareInfoCard
                 }
                 .padding(.horizontal, 16)
