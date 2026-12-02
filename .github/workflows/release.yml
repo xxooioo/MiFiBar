@@ -34,25 +34,36 @@ jobs:
           fetch-depth: 0
 
       - name: Run unit tests
-        run: swift test
+        run: |
+          MACOS_DIR="."
+          [[ -d macos ]] && MACOS_DIR="macos"
+          (cd "$MACOS_DIR" && swift test)
 
       - name: Package universal MiFiBar.app
         run: |
+          MACOS_DIR="."
+          [[ -d macos ]] && MACOS_DIR="macos"
           RAW_TAG="${RELEASE_TAG}"
           CLEAN_VERSION="${RAW_TAG#v}"
-          VERSION="$CLEAN_VERSION" bash scripts/package_app.sh
-          ARCHS="$(/usr/bin/lipo -archs dist/MiFiBar.app/Contents/MacOS/MiFiBar)"
-          echo "Built architectures: $ARCHS"
-          [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
-          MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar
+          (
+            cd "$MACOS_DIR"
+            VERSION="$CLEAN_VERSION" bash scripts/package_app.sh
+            ARCHS="$(/usr/bin/lipo -archs dist/MiFiBar.app/Contents/MacOS/MiFiBar)"
+            echo "Built architectures: $ARCHS"
+            [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
+            MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar
+          )
 
       - name: Create DMG installer, ZIP archive, and SHA-256 checksum
         run: |
           # Fixed versionless filenames keep `/releases/latest/download/<file>` permanent across releases
+          MACOS_DIR="."
+          [[ -d macos ]] && MACOS_DIR="macos"
+          REPO_ROOT="$(pwd)"
           DMG_FILE="MiFiBar-macOS-universal.dmg"
           ZIP_FILE="MiFiBar-macOS-universal.zip"
-          bash scripts/create_dmg.sh "$DMG_FILE"
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/MiFiBar.app "$ZIP_FILE"
+          (cd "$MACOS_DIR" && bash scripts/create_dmg.sh "${REPO_ROOT}/${DMG_FILE}")
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${MACOS_DIR}/dist/MiFiBar.app" "$ZIP_FILE"
           /usr/bin/shasum -a 256 "$ZIP_FILE" > "${ZIP_FILE}.sha256"
 
       - name: Publish GitHub Release

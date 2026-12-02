@@ -3,14 +3,23 @@ name: CI
 on:
   push:
     branches: [main]
+    paths:
+      - "macos/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "macos/**"
+      - ".github/workflows/ci.yml"
 
 permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build-and-test-macos:
     runs-on: macos-15-intel
+    defaults:
+      run:
+        working-directory: macos
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

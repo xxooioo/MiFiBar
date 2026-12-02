@@ -8,6 +8,13 @@ dist/
 *.app/
 *.zip
 *.dmg
+*.exe
+*.msi
+*.pdb
 .venv/
 .vscode/
 .idea/
+macos/scripts/clean.sh
+windows/target/
+windows/src-tauri/target/
+windows/node_modules/

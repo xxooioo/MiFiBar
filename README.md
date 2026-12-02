@@ -31,19 +31,19 @@
 
 4. 日常只读查看信号、速率、流量、设备列表与短信内容无需填写密码。需要使用发删短信、切卡或设备改名拉黑功能时，点击右上角齿轮进入设置页填写一次后台管理密码即可。密码仅保存在你本机的 macOS 登录钥匙串中；后续覆盖升级新版本后，首次执行写操作若弹出系统钥匙串访问确认框，选择 **始终允许** 即可。
 
-## 从源码构建
+## 从源码构建（macOS）
 
-本项目基于 Swift Package Manager 构建，无需安装体积庞大的完整 `Xcode.app`，只需安装 macOS Command Line Tools（需 Swift 6.0 / Command Line Tools 16 及以上版本）：
+macOS 端工程位于 `macos/` 目录，基于 Swift Package Manager 构建，无需安装体积庞大的完整 `Xcode.app`，只需安装 macOS Command Line Tools（需 Swift 6.0 / Command Line Tools 16 及以上版本）：
 
 ```bash
 # 运行核心协议与流量账本单元测试
-swift test
+cd macos && swift test
 
-# 编译并签名打包双架构通用应用（产物位于 dist/MiFiBar.app）
-bash scripts/package_app.sh
+# 编译并签名打包双架构通用应用（产物位于 macos/dist/MiFiBar.app）
+cd macos && bash scripts/package_app.sh
 
-# 生成定制高清背景的拖拽安装镜像（产物位于 dist/MiFiBar.dmg）
-bash scripts/create_dmg.sh
+# 生成定制高清背景的拖拽安装镜像（产物位于 macos/dist/MiFiBar.dmg）
+cd macos && bash scripts/create_dmg.sh
 ```
 
 ## 免责声明与开源协议
