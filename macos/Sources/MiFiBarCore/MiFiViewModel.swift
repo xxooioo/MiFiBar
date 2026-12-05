@@ -277,6 +277,7 @@ public final class MiFiViewModel: ObservableObject {
     private var pollLoopTask: Task<Void, Never>?
     private var inFlightPollTask: Task<Void, Never>?
     private var inFlightPollIncludesDetails: Bool = false
+    private var inFlightPollIsPostWrite: Bool = false
     private var activeTabDetailTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var graceTimerTask: Task<Void, Never>?
@@ -597,7 +598,6 @@ public final class MiFiViewModel: ObservableObject {
         guard backgroundSampling.isEnabled, calendarOrZoneTokenBag.tokens.isEmpty else { return }
         let nc = NotificationCenter.default
         let names: [Notification.Name] = [
-            .NSCalendarDayChanged,
             .NSSystemTimeZoneDidChange,
             .NSSystemClockDidChange
         ]
@@ -682,13 +682,13 @@ public final class MiFiViewModel: ObservableObject {
         guard canScheduleBackgroundSampling else { return }
 
         let targetDate = Self.nextMidnightBoundarySampleDate(after: referenceDate)
-        let secondsFromWallNow = targetDate.timeIntervalSinceNow
+        let secondsFromWallNow = targetDate.timeIntervalSince(nowProvider())
         var ts = timespec(tv_sec: 0, tv_nsec: 0)
         clock_gettime(CLOCK_REALTIME, &ts)
         let wallDeadline = DispatchWallTime(timespec: ts) + max(0.05, secondsFromWallNow)
 
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(wallDeadline: wallDeadline, leeway: .seconds(1))
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(wallDeadline: wallDeadline, leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -698,9 +698,18 @@ public final class MiFiViewModel: ObservableObject {
                     self.armMidnightBoundaryTimer(after: nowBefore)
                     return
                 }
-                await self.performBackgroundTrafficSample()
-                let nextRef = max(self.nowProvider(), targetDate.addingTimeInterval(0.5))
-                self.armMidnightBoundaryTimer(after: nextRef)
+                await self.performBackgroundTrafficSample(waitForInFlight: true)
+                let intendedNext = Self.nextMidnightBoundarySampleDate(after: targetDate.addingTimeInterval(0.5))
+                let nowAfter = self.nowProvider()
+                if nowAfter >= intendedNext && nowAfter.timeIntervalSince(intendedNext) < 25.0 {
+                    // Pre-midnight `23:59:55` sample took >7s and finished just past `00:00:02`; capture rollover anchor immediately
+                    await self.performBackgroundTrafficSample(waitForInFlight: true)
+                    let afterRollover = max(self.nowProvider(), intendedNext.addingTimeInterval(0.5))
+                    self.armMidnightBoundaryTimer(after: afterRollover)
+                } else {
+                    let nextRef = max(nowAfter, targetDate.addingTimeInterval(0.5))
+                    self.armMidnightBoundaryTimer(after: nextRef)
+                }
             }
         }
         timer.resume()
@@ -722,7 +731,10 @@ public final class MiFiViewModel: ObservableObject {
 
     /// Performs a single-IP unauthenticated `fetchOverview` sample in the background (`0` detail GETs, `0` `LOGIN`),
     /// keeping the local traffic ledger and 4-bar signal icon accurate across midnight, billing rollovers, reboots, and smart-switches.
-    public func performBackgroundTrafficSample() async {
+    public func performBackgroundTrafficSample(waitForInFlight: Bool = false) async {
+        if waitForInFlight, let existing = backgroundSampleInFlightTask {
+            await existing.value
+        }
         guard !isSystemSleeping,
               !isPopoverOpen,
               !isWriteBusy,
@@ -866,11 +878,17 @@ public final class MiFiViewModel: ObservableObject {
         popoverCloseGeneration &+= 1
         pollLoopTask?.cancel()
         pollLoopTask = nil
-        inFlightPollTask?.cancel()
-        inFlightPollTask = nil
-        inFlightPollIncludesDetails = false
+        if !inFlightPollIsPostWrite {
+            inFlightPollTask?.cancel()
+            inFlightPollTask = nil
+            inFlightPollIncludesDetails = false
+        }
         activeTabDetailTask?.cancel()
         activeTabDetailTask = nil
+
+        if !isOnTargetNetwork && switchingTargetSim == nil && !isWriteBusy {
+            isOnline = false
+        }
 
         if var snap = snapshot, (snap.downloadMbps != nil || snap.uploadMbps != nil) {
             snap.downloadMbps = nil
@@ -912,6 +930,7 @@ public final class MiFiViewModel: ObservableObject {
             inFlightPollTask?.cancel()
             inFlightPollTask = nil
             inFlightPollIncludesDetails = false
+            inFlightPollIsPostWrite = false
             overviewRequestSeq &+= 1
             lastAppliedOverviewSeq = overviewRequestSeq
         } else if let existing = inFlightPollTask {
@@ -942,11 +961,13 @@ public final class MiFiViewModel: ObservableObject {
         let reqSeq = overviewRequestSeq
         let closeGen = popoverCloseGeneration
         inFlightPollIncludesDetails = includeTabDetails
+        inFlightPollIsPostWrite = supersedeInFlight
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.executeSinglePollCycle(
                 includeTabDetails: includeTabDetails,
+                isPostWrite: supersedeInFlight,
                 reqSeq: reqSeq,
                 closeGen: closeGen
             )
@@ -956,11 +977,13 @@ public final class MiFiViewModel: ObservableObject {
         if inFlightPollTask == task {
             inFlightPollTask = nil
             inFlightPollIncludesDetails = false
+            inFlightPollIsPostWrite = false
         }
     }
 
     private func executeSinglePollCycle(
         includeTabDetails: Bool,
+        isPostWrite: Bool,
         reqSeq: UInt64,
         closeGen: UInt64
     ) async {
@@ -975,7 +998,7 @@ public final class MiFiViewModel: ObservableObject {
             ip = parsed.resolvedIP
             guard epoch == sessionEpoch,
                   ip == gatewayIP,
-                  closeGen == popoverCloseGeneration,
+                  (isPostWrite || closeGen == popoverCloseGeneration),
                   !Task.isCancelled,
                   reqSeq > lastAppliedOverviewSeq else {
                 if !isPopoverOpen {
@@ -986,10 +1009,14 @@ public final class MiFiViewModel: ObservableObject {
             }
             lastAppliedOverviewSeq = reqSeq
 
-            let mergedSnap = mergeSameCellIdleRadio(
+            var mergedSnap = mergeSameCellIdleRadio(
                 snapshot: parsed.result.snapshot,
                 cellIdentity: parsed.result.radioCellIdentity
             )
+            if !isPopoverOpen {
+                mergedSnap.downloadMbps = nil
+                mergedSnap.uploadMbps = nil
+            }
 
             // Update local anti-reset traffic ledger before publishing `snapshot`
             let now = nowProvider()
@@ -1025,21 +1052,23 @@ public final class MiFiViewModel: ObservableObject {
                 reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
             }
 
-            await syncPollDetails(
-                ip: ip,
-                rawStations: parsed.result.rawStations,
-                userIpAddr: parsed.result.userIpAddr,
-                unreadSmsCount: mergedSnap.unreadSmsCount,
-                includeTabDetails: includeTabDetails,
-                epoch: epoch,
-                closeGen: closeGen
-            )
+            if closeGen == popoverCloseGeneration {
+                await syncPollDetails(
+                    ip: ip,
+                    rawStations: parsed.result.rawStations,
+                    userIpAddr: parsed.result.userIpAddr,
+                    unreadSmsCount: mergedSnap.unreadSmsCount,
+                    includeTabDetails: includeTabDetails,
+                    epoch: epoch,
+                    closeGen: closeGen
+                )
+            }
         } catch {
             let isCancelled = Task.isCancelled
                 || (error is CancellationError)
                 || ((error as? URLError)?.code == .cancelled)
             guard epoch == sessionEpoch,
-                  closeGen == popoverCloseGeneration,
+                  (isPostWrite || closeGen == popoverCloseGeneration),
                   reqSeq > lastAppliedOverviewSeq,
                   !isCancelled else {
                 if !isPopoverOpen {
@@ -1055,6 +1084,16 @@ public final class MiFiViewModel: ObservableObject {
                 hasPollFailedInCurrentEpoch = true
                 isOnline = false
                 lastActiveCellRadio = nil
+                switch error {
+                case RouterClientError.notF50Pro,
+                     RouterClientError.redirectBlocked,
+                     RouterClientError.httpStatus,
+                     RouterClientError.invalidGatewayIP:
+                    isForeignGatewayInCurrentEpoch = true
+                    disarmBackgroundSampling(cancelInFlight: false)
+                default:
+                    break
+                }
             }
         }
     }
@@ -1121,7 +1160,7 @@ public final class MiFiViewModel: ObservableObject {
         epoch: UInt64
     ) async throws -> (resolvedIP: String, result: ParsedOverviewResult) {
         let isPinned = defaults.bool(forKey: Keys.gatewayManuallyPinned)
-        if isPinned || switchingTargetSim != nil {
+        if isPinned || switchingTargetSim != nil || isWriteBusy {
             let res = try await routerClient.fetchOverview(ip: initialIP)
             return (initialIP, res)
         }
@@ -1225,7 +1264,7 @@ public final class MiFiViewModel: ObservableObject {
             return incoming
         }
 
-        let now = Date()
+        let now = nowProvider()
         let (inBand, inBw) = Self.splitBandSummary(incoming.bandSummary)
         var merged = incoming
 
@@ -1641,8 +1680,9 @@ public final class MiFiViewModel: ObservableObject {
             isCurrentlyActiveCard: isActive,
             now: nowProvider()
         )
+        let updatedSummary = ledgerStore.summary(for: card, liveDeviceRawBytes: nil, now: nowProvider())
         objectWillChange.send()
-        showToast(String(format: "已将 %@ 本月已用校准为 %.2f GB", card.shortTitle, cleanUsed))
+        showToast(String(format: "已将 %@ %@校准为 %.2f GB", card.shortTitle, updatedSummary.cycleUsedLabel, cleanUsed))
     }
 
     public func resetLocalUsage(for card: SimCardOption) {
@@ -1699,6 +1739,7 @@ public final class MiFiViewModel: ObservableObject {
             inFlightPollTask?.cancel()
             inFlightPollTask = nil
             inFlightPollIncludesDetails = false
+            inFlightPollIsPostWrite = false
             activeTabDetailTask?.cancel()
             activeTabDetailTask = nil
             resetGatewayRuntimeState()
@@ -1742,6 +1783,19 @@ public final class MiFiViewModel: ObservableObject {
             connectionFeedbackText = successMsg
             return true
         } catch {
+            if !isPopoverOpen, trimmedIP == self.gatewayIP {
+                switch error {
+                case RouterClientError.notF50Pro,
+                     RouterClientError.redirectBlocked,
+                     RouterClientError.httpStatus,
+                     RouterClientError.invalidGatewayIP:
+                    isForeignGatewayInCurrentEpoch = true
+                    hasPollFailedInCurrentEpoch = true
+                    disarmBackgroundSampling(cancelInFlight: false)
+                default:
+                    break
+                }
+            }
             // Keep Settings connection test errors inside Settings; never pollute main dashboard toast.
             let errMsg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             connectionFeedbackIsError = true

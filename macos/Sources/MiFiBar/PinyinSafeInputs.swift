@@ -261,6 +261,13 @@ final class RomanTextField: NSTextField, AsciiCapableTextField {
         AsciiInputSourceGuard.shared.leaveAsciiField()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            releaseEditorInputRestrictions()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         if window == nil {
             releaseEditorInputRestrictions()
@@ -364,6 +371,13 @@ final class RomanSecureTextField: NSSecureTextField, AsciiCapableTextField {
         releaseEditorInputRestrictions()
         super.textDidEndEditing(notification)
         AsciiInputSourceGuard.shared.leaveAsciiField()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            releaseEditorInputRestrictions()
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func viewDidMoveToWindow() {
@@ -524,6 +538,14 @@ final class AsciiFieldContainerView: NSView {
             nc.removeObserver(obs)
         }
         keyWindowObservers.removeAll()
+    }
+
+    deinit {
+        responderObservation?.invalidate()
+        let nc = NotificationCenter.default
+        for obs in keyWindowObservers {
+            nc.removeObserver(obs)
+        }
     }
 
     func refreshFocusState() {
@@ -880,6 +902,19 @@ final class PlaceholderTextView: NSTextView {
         didSet { needsDisplay = true }
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            if hasMarkedText() {
+                inputContext?.discardMarkedText()
+                unmarkText()
+            }
+            if window?.firstResponder === self {
+                _ = window?.makeFirstResponder(nil)
+            }
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         responderObservation?.invalidate()
@@ -918,6 +953,14 @@ final class PlaceholderTextView: NSTextView {
         if nowFocused != lastReportedFocused {
             lastReportedFocused = nowFocused
             onFocusChange?(nowFocused)
+        }
+    }
+
+    deinit {
+        responderObservation?.invalidate()
+        let nc = NotificationCenter.default
+        for obs in keyWindowObservers {
+            nc.removeObserver(obs)
         }
     }
 

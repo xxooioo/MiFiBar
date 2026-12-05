@@ -346,6 +346,12 @@ public struct SimTrafficSummary: Equatable, Sendable {
 
     public static let bytesPerGiB: Double = 1_073_741_824.0 // 1024^3 bytes
 
+    /// Returns `"本月已用"` when billing cycle aligns with the 1st of the month (`resetDay == 1`),
+    /// or `"本账期已用"` for custom billing cycles (`resetDay` `2...28`).
+    public var cycleUsedLabel: String {
+        resetDay == 1 ? "本月已用" : "本账期已用"
+    }
+
     public init(
         cardLabel: String,
         usedBytes: UInt64,

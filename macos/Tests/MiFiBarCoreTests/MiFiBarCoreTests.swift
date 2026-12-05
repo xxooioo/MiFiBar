@@ -1050,14 +1050,19 @@ struct MiFiBarCoreTests {
                         // Transient stale slot/empty state on first tick right after mux must be tolerated
                         return (200, #"{"mc_modem_main_state":"modem_sim_undetected","sim_slot":"12"}"#)
                     }
-                    return (200, #"{"mc_modem_main_state":"modem_init_complete","sim_slot":"1"}"#)
+                    return (200, #"{"mc_modem_main_state":"modem_init_complete","sim_slot":"\#(activeSlot)"}"#)
                 }
             } else if req.httpMethod == "POST" {
                 let body = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 if body.contains("goformId=LOGIN") { return (200, #"{"result":"0"}"#) }
                 if body.contains("goformId=SET_SIM_SLOT") {
-                    activeSlot = "1"
-                    activeIccid = "89861100000000000002"
+                    if body.contains("sim_slot=2") {
+                        activeSlot = "2"
+                        activeIccid = "89860100000000000003"
+                    } else {
+                        activeSlot = "1"
+                        activeIccid = "89861100000000000002"
+                    }
                     return (200, #"{"result":"success"}"#)
                 }
             }
@@ -1091,6 +1096,17 @@ struct MiFiBarCoreTests {
         await vm.refreshNow()
         #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 1.0) < 0.001)
         #expect(abs(vm.trafficSummary(for: .sim2).usedGB - 2.0) < 0.001)
+
+        // Closing popover mid-`switchSim` (or during `refreshAfterWrite`) must NOT abort post-write overview & new-SIM ledger anchor!
+        vm.popoverDidOpen()
+        let openSwitchTask = Task { await vm.switchSim(to: .esimCU) }
+        try await waitUntil { vm.switchingTargetSim == .esimCU }
+        vm.popoverDidClose()
+        let switchedWhileClosing = await openSwitchTask.value
+        #expect(switchedWhileClosing == true)
+        #expect(vm.snapshot?.activeSim == .esimCU)
+        #expect(ledger.lastActiveSim == .esimCU)
+        #expect(abs(vm.trafficSummary(for: .esimCU).usedGB - 0.0) < 0.001)
     }
 
     private final class RouterListBox: @unchecked Sendable {
@@ -1317,6 +1333,23 @@ struct MiFiBarCoreTests {
         #expect(vm.isOnline == true)
         #expect(vm.isOnTargetNetwork == true)
 
+        // Disconnecting (`routerBox = []`) while popover is open (between 2.5s poll ticks) + closing popover drops `isOnline` to false
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 15_000_000)
+        #expect(vm.isOnline == true)
+        routerBox.set([])
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.isOnTargetNetwork == false }
+        #expect(vm.isOnline == true)
+        vm.popoverDidClose()
+        #expect(vm.isOnline == false)
+
+        routerBox.set(["192.168.0.1"])
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.isOnTargetNetwork == true }
+        await vm.refreshNow()
+        #expect(vm.isOnline == true)
+
         // Enable Auto-Hide: visible while on target network; enters 10s grace period on disconnect; turning Auto-Hide OFF cancels grace
         vm.setAutoHide(true)
         #expect(vm.shouldShowStatusItem == true)
@@ -1413,7 +1446,16 @@ struct MiFiBarCoreTests {
 
         // Once user calibrates or records usage on a supported eSIM, offline hint reflects that exact card
         vm.calibrateLocalUsage(for: .esimCU, usedGB: 3.25)
+        #expect(vm.trafficSummary(for: .esimCU).cycleUsedLabel == "本月已用")
+        #expect(vm.toastText == "已将 联通 eSIM 本月已用校准为 3.25 GB")
         #expect(vm.lastOfflineTrafficHint == "上次本地记录：本月已用 3.25 GB（联通 eSIM）")
+
+        // When `resetDay != 1`, cycle wording automatically switches to `本账期已用` to avoid confusion with natural-month totals
+        vm.saveLocalQuota(for: .esimCU, quotaGB: 100, resetDay: 15)
+        vm.calibrateLocalUsage(for: .esimCU, usedGB: 5.50)
+        #expect(vm.trafficSummary(for: .esimCU).cycleUsedLabel == "本账期已用")
+        #expect(vm.toastText == "已将 联通 eSIM 本账期已用校准为 5.50 GB")
+        #expect(vm.lastOfflineTrafficHint == "上次本地记录：本账期已用 5.50 GB（联通 eSIM）")
 
         let dev = ConnectedDevice(
             id: "02:00:5e:10:00:08",
@@ -2616,7 +2658,10 @@ struct MiFiBarCoreTests {
             }
         }
 
-        let startAt = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 10, minute: 0, second: 0))!
+        // Use a past calendar year (`2024 < Date()`) to ensure `armMidnightBoundaryTimer` computes deadline relative to `nowProvider()`
+        // rather than real system wall clock (which would otherwise clamp `secondsFromWallNow` to a 50ms spin/race loop).
+        let startAt = cal.date(from: DateComponents(year: 2024, month: 12, day: 5, hour: 10, minute: 0, second: 0))!
+        #expect(startAt < Date())
         let state = BgStateBox(now: startAt, rxBytes: 10 * giB, monthlyTime: 20_000)
 
         let transport = MockTransport()
@@ -2657,7 +2702,7 @@ struct MiFiBarCoreTests {
                 isEnabled: true,
                 periodicInterval: 60.0,
                 periodicLeewaySeconds: 1,
-                settleDelayNanoseconds: 15_000_000,
+                settleDelayNanoseconds: 35_000_000,
                 dropConfirmDelayNanoseconds: 15_000_000
             ),
             nowProvider: { state.withState { $0.now } }
@@ -2674,12 +2719,19 @@ struct MiFiBarCoreTests {
         let detailsAfterInit = state.withState { $0.detailHits }
 
         // Simulate `23:59:55` (+1.5 GiB) -> `00:00:02` (+0.25 GiB) background midnight pair while popover stays closed!
-        let preMidnight = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 23, minute: 59, second: 55))!
+        // First verify that advancing `nowProvider()` to past `targetDate` (`2024-12-05 23:59:55 < Date()`) and posting
+        // `.NSCalendarDayChanged` does NOT trigger any 50ms race sample before the ~14h deadline elapses.
+        let preMidnight = cal.date(from: DateComponents(year: 2024, month: 12, day: 5, hour: 23, minute: 59, second: 55))!
+        #expect(preMidnight < Date())
         state.withState {
             $0.now = preMidnight
             $0.rxBytes = 11 * giB + (giB / 2)
             $0.monthlyTime = 30_000
         }
+        NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        #expect(state.withState { $0.overviewHits } == hitsAfterInit)
+
         await vm.performBackgroundTrafficSample()
         #expect(vm.snapshot?.downloadMbps == nil)
         #expect(vm.snapshot?.uploadMbps == nil)
@@ -2687,7 +2739,7 @@ struct MiFiBarCoreTests {
         #expect(abs(vm.totalTodayTrafficUsedGB - 1.50) < 0.001)
         #expect(abs(vm.totalTrafficUsedGB - 11.50) < 0.001)
 
-        let postMidnight = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 0, minute: 0, second: 2))!
+        let postMidnight = cal.date(from: DateComponents(year: 2024, month: 12, day: 6, hour: 0, minute: 0, second: 2))!
         state.withState {
             $0.now = postMidnight
             $0.rxBytes = 11 * giB + 3 * (giB / 4)
@@ -2698,7 +2750,7 @@ struct MiFiBarCoreTests {
         #expect(abs(vm.totalTrafficUsedGB - 11.75) < 0.001)
 
         // 4. Router power-loss reboot while closed (`0.50 GiB`, `120s`) automatically triggers 2nd confirmation sample!
-        let morningReboot = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 9, minute: 0, second: 0))!
+        let morningReboot = cal.date(from: DateComponents(year: 2024, month: 12, day: 6, hour: 9, minute: 0, second: 0))!
         state.withState {
             $0.now = morningReboot
             $0.rxBytes = giB / 2
@@ -2732,5 +2784,25 @@ struct MiFiBarCoreTests {
         // Subsequent background sample calls are silenced while on the same foreign gateway epoch
         await vm.performBackgroundTrafficSample()
         #expect(state.withState { $0.overviewHits } == hitsAfterLatch)
+
+        // 6. Opening and closing popover within settle window on a foreign gateway also sets `isForeignGatewayInCurrentEpoch`
+        //    so closing the popover dispatches 0 extra background probes!
+        state.withState { $0.reachable = false }
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.isOnTargetNetwork == false }
+
+        state.withState {
+            $0.modelName = "TP-LINK"
+            $0.reachable = true
+        }
+        let hitsBeforeFgForeign = state.withState { $0.overviewHits }
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.isOnTargetNetwork == true }
+        vm.popoverDidOpen()
+        try await waitUntil { vm.hasPollFailedInCurrentEpoch == true }
+        vm.popoverDidClose()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await vm.performBackgroundTrafficSample()
+        #expect(state.withState { $0.overviewHits } == hitsBeforeFgForeign + 1)
     }
 }

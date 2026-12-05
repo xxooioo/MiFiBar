@@ -38,7 +38,7 @@ struct SimSwitchTabView: View {
 
                         HStack(spacing: 8) {
                             ForEach(esimCards) { card in
-                                simCardButton(card: card, activeSim: activeSim, snap: snap)
+                                simCardButton(card: card, activeSim: activeSim, snap: snap, isCompact: esimCards.count >= 3)
                             }
                         }
                     }
@@ -89,7 +89,8 @@ struct SimSwitchTabView: View {
     private func simCardButton(
         card: SimCardOption,
         activeSim: SimCardOption?,
-        snap: OverviewSnapshot?
+        snap: OverviewSnapshot?,
+        isCompact: Bool = false
     ) -> some View {
         let isCurrent = (card == activeSim)
         let isPending = (card == pendingCard) && !isCurrent
@@ -118,12 +119,12 @@ struct SimSwitchTabView: View {
             handleSelect(card: card, activeSim: activeSim)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
+                HStack(spacing: isCompact ? 2 : 4) {
                     Text(card.shortTitle)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(isCurrent ? theme.accent : theme.text)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(isCompact ? 0.8 : 0.85)
                     Spacer(minLength: 2)
                     if isCurrent {
                         Text("当前")
@@ -131,7 +132,7 @@ struct SimSwitchTabView: View {
                             .foregroundColor(theme.onAccent)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, isCompact ? 4.5 : 6)
                             .padding(.vertical, 1.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -145,17 +146,18 @@ struct SimSwitchTabView: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(theme.muted)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(isCompact ? 0.8 : 0.85)
 
-                Text(formatCardTraffic(traffic))
+                Text(formatCardTraffic(traffic, isCompact: isCompact))
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundColor(usageColor)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(isCompact ? 0.72 : 0.85)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
+            .padding(.horizontal, isCompact ? 8 : 10)
+            .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(isCurrent ? theme.accentSoft : theme.card)
@@ -169,7 +171,7 @@ struct SimSwitchTabView: View {
         .buttonStyle(MagpieButtonStyle(pressScale: 0.985))
     }
 
-    private func formatCardTraffic(_ traffic: SimTrafficSummary) -> String {
+    private func formatCardTraffic(_ traffic: SimTrafficSummary, isCompact: Bool = false) -> String {
         let usedText = traffic.usedGB >= 1000
             ? String(format: "%.1f", traffic.usedGB)
             : String(format: "%.2f", traffic.usedGB)
@@ -177,9 +179,9 @@ struct SimSwitchTabView: View {
             let quotaText = abs(traffic.quotaGB.rounded() - traffic.quotaGB) < 0.001
                 ? String(format: "%.0f", traffic.quotaGB)
                 : String(format: "%.1f", traffic.quotaGB)
-            return "已用 \(usedText) / \(quotaText) GB"
+            return isCompact ? "已用 \(usedText)/\(quotaText) GB" : "已用 \(usedText) / \(quotaText) GB"
         }
-        return "本月已用 \(usedText) GB"
+        return "\(traffic.cycleUsedLabel) \(usedText) GB"
     }
 
     private func switchingProgressBox(target: SimCardOption) -> some View {

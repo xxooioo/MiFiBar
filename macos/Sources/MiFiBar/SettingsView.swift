@@ -498,7 +498,7 @@ struct SettingsView: View {
                         MagpieInputBox(cornerRadius: 6) {
                             AsciiInputField(
                                 text: $calibrateGBDraft,
-                                placeholder: "校准本月已用 (GB)",
+                                placeholder: "校准\(summary.cycleUsedLabel) (GB)",
                                 isSecure: false,
                                 isMonospaced: true,
                                 horizontalInset: 8,

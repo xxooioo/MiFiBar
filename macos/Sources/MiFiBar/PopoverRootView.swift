@@ -33,6 +33,12 @@ struct PopoverRootView: View {
         )
         .foregroundColor(theme.text)
         .environment(\.magpieTheme, theme)
+        .onChange(of: viewModel.isSettingsOpen) { _ in
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+        .onChange(of: viewModel.selectedTab) { _ in
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
     }
 
     // MARK: - Main Shell

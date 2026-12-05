@@ -961,7 +961,7 @@ public final class TrafficLedgerStore {
         }()
         guard let target = resolvedCard else { return "" }
         let sum = summary(for: target, liveDeviceRawBytes: nil, now: now)
-        return String(format: "上次本地记录：本月已用 %.2f GB（%@）", sum.usedGB, target.shortTitle)
+        return String(format: "上次本地记录：%@ %.2f GB（%@）", sum.cycleUsedLabel, sum.usedGB, target.shortTitle)
     }
 
     /// Sums per-card billing-cycle `usedBytes` across deduplicated supported SIM records.
