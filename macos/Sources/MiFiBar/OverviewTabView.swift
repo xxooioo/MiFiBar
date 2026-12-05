@@ -288,10 +288,14 @@ struct OverviewTabView: View {
     @ViewBuilder
     private func trafficCard(traffic: SimTrafficSummary) -> some View {
         let hasQuota = traffic.quotaGB > 0
-        let totalGB = viewModel.totalTrafficUsedGB
-        let totalText = totalGB >= 1000
-            ? String(format: "%.1f GB", totalGB)
-            : String(format: "%.2f GB", totalGB)
+        let todayTotalGB = viewModel.totalTodayTrafficUsedGB
+        let todayTotalText = todayTotalGB >= 1000
+            ? String(format: "%.1f GB", todayTotalGB)
+            : String(format: "%.2f GB", todayTotalGB)
+        let monthTotalGB = viewModel.totalTrafficUsedGB
+        let monthTotalText = monthTotalGB >= 1000
+            ? String(format: "%.1f GB", monthTotalGB)
+            : String(format: "%.2f GB", monthTotalGB)
 
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
@@ -304,22 +308,35 @@ struct OverviewTabView: View {
                         HStack(spacing: 2) {
                             Text(String(format: "%.2f GB", traffic.usedGB))
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(theme.text)
+                                .foregroundColor(traffic.isOverQuota ? theme.red : theme.text)
                             Text("/ \(formatQuotaNumber(traffic.quotaGB)) GB")
                                 .font(.system(size: 12))
                                 .foregroundColor(theme.muted)
                         }
                         .monospacedDigit()
                     } else {
-                        HStack(spacing: 3) {
-                            Text("本月已用")
-                                .font(.system(size: 12))
-                                .foregroundColor(theme.muted)
-                            Text(String(format: "%.2f GB", traffic.usedGB))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(theme.text)
+                        HStack(spacing: 6) {
+                            HStack(spacing: 3) {
+                                Text("已用")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(theme.muted)
+                                Text(String(format: "%.2f GB", traffic.usedGB))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(theme.text)
+                            }
+                            .monospacedDigit()
+
+                            Button {
+                                viewModel.isSettingsOpen = true
+                            } label: {
+                                Text("设置套餐 ›")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                                    .padding(.vertical, 1)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .monospacedDigit()
                     }
                 }
 
@@ -341,61 +358,40 @@ struct OverviewTabView: View {
                     }
                     .frame(height: 6)
                 }
-
-                HStack {
-                    if hasQuota {
-                        if traffic.isOverQuota {
-                            let over = max(0, traffic.usedGB - traffic.quotaGB)
-                            Text(String(format: "已超出 %.2f GB", over))
-                                .foregroundColor(theme.red)
-                                .lineLimit(1)
-                        } else {
-                            Text(String(format: "剩余 %.2f GB", traffic.remainingGB))
-                                .foregroundColor(theme.muted)
-                                .lineLimit(1)
-                        }
-                    } else {
-                        Button {
-                            viewModel.isSettingsOpen = true
-                        } label: {
-                            Text("设置月套餐 ›")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(theme.accent)
-                                .padding(.vertical, 1)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    Text("每月 \(traffic.resetDay) 日清零")
-                        .foregroundColor(theme.muted)
-                        .lineLimit(1)
-                }
-                .font(.system(size: 11.5))
-                .monospacedDigit()
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, 11)
 
             Rectangle()
                 .fill(theme.hairline)
                 .frame(height: 1)
 
-            HStack {
-                Text("多卡本月合计")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(theme.muted)
-                Spacer(minLength: 6)
-                Text(totalText)
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundColor(theme.text)
+            VStack(spacing: 6) {
+                HStack {
+                    Text("今日合计")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.muted)
+                    Spacer(minLength: 6)
+                    Text(todayTotalText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                }
+
+                HStack {
+                    Text("本月合计")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.muted)
+                    Spacer(minLength: 6)
+                    Text(monthTotalText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(theme.text)
+                }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.vertical, 9.5)
         }
         .magpieCard(cornerRadius: 12)
     }

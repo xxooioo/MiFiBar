@@ -2,14 +2,27 @@ import Foundation
 
 /// Local anti-reset per-SIM traffic ledger (`1 GB = 1024^3` bytes).
 /// Persists strictly in local storage and never writes to the router's Web UI traffic settings.
+///
+/// Tracks three orthogonal counters per deduplicated SIM record using civil-calendar integer keys
+/// (immune to timezone travel and NTP clock-skew deadlocks):
+/// 1. `usedBytes` (`storedCycleKey` `YYYYMMDD`): per-SIM billing cycle (`resetDay` `1...28`) for `本卡流量`.
+/// 2. `monthlyUsedBytes` (`storedMonthKey` `YYYYMM`): natural calendar month (`1st 00:00`) for `本月合计`.
+/// 3. `dailyUsedBytes` (`storedDayKey` `YYYYMMDD`): natural calendar day (`00:00`) for `今日合计`.
 public final class TrafficLedgerStore {
     public struct CardRecord: Codable, Equatable, Sendable {
         public var cardKey: String
         public var simOptionRaw: String
         public var usedBytes: UInt64
+        public var storedCycleKey: Int?
+        public var monthlyUsedBytes: UInt64?
+        public var storedMonthKey: Int?
+        public var dailyUsedBytes: UInt64?
+        public var storedDayKey: Int?
+        public var storedDayStart: Date?
         public var lastRawBytes: UInt64
         public var lastRawTime: UInt64?
         public var lastSampleAt: Date?
+        public var firstDropSampleAt: Date?
         public var quotaGB: Double
         public var resetDay: Int
         public var storedCycleStart: Date
@@ -24,9 +37,16 @@ public final class TrafficLedgerStore {
             cardKey: String,
             simOptionRaw: String,
             usedBytes: UInt64 = 0,
+            storedCycleKey: Int? = nil,
+            monthlyUsedBytes: UInt64? = nil,
+            storedMonthKey: Int? = nil,
+            dailyUsedBytes: UInt64? = nil,
+            storedDayKey: Int? = nil,
+            storedDayStart: Date? = nil,
             lastRawBytes: UInt64 = 0,
             lastRawTime: UInt64? = nil,
             lastSampleAt: Date? = nil,
+            firstDropSampleAt: Date? = nil,
             quotaGB: Double = 0,
             resetDay: Int = 1,
             storedCycleStart: Date,
@@ -40,9 +60,16 @@ public final class TrafficLedgerStore {
             self.cardKey = cardKey
             self.simOptionRaw = simOptionRaw
             self.usedBytes = usedBytes
+            self.storedCycleKey = storedCycleKey
+            self.monthlyUsedBytes = monthlyUsedBytes
+            self.storedMonthKey = storedMonthKey
+            self.dailyUsedBytes = dailyUsedBytes
+            self.storedDayKey = storedDayKey
+            self.storedDayStart = storedDayStart
             self.lastRawBytes = lastRawBytes
             self.lastRawTime = lastRawTime
             self.lastSampleAt = lastSampleAt
+            self.firstDropSampleAt = firstDropSampleAt
             self.quotaGB = TrafficLedgerStore.sanitizeGB(quotaGB)
             self.resetDay = min(28, max(1, resetDay))
             self.storedCycleStart = storedCycleStart
@@ -59,6 +86,8 @@ public final class TrafficLedgerStore {
     private static let maxFreshResetUptimeSeconds: UInt64 = 600 // 10 minutes
     private static let maxZeroStartBytesPerSecond: UInt64 = 134_217_728 // 128 MiB/s (~1.07 Gbps)
     private static let zeroStartBurstAllowanceBytes: UInt64 = 67_108_864 // 64 MiB
+    /// Maximum gap before a `00:00` boundary (`23:59:55 -> 00:00:02` or active 2.5s polling) treated as continuous live rollover.
+    private static let liveBoundaryToleranceSeconds: TimeInterval = 30.0
 
     private static func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
         let (sum, overflow) = a.addingReportingOverflow(b)
@@ -142,7 +171,7 @@ public final class TrafficLedgerStore {
     public init(
         defaults: UserDefaults = .standard,
         storageKey: String = "com.mifibar.trafficLedger.v1",
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) {
         self.defaults = defaults
         self.storageKey = storageKey
@@ -166,7 +195,7 @@ public final class TrafficLedgerStore {
         }
     }
 
-    // MARK: - Card Key Resolution
+    // MARK: - Card Key & Civil Period Helpers
 
     /// Resolves canonical ledger key:
     /// - Built-in eSIM (`0` / `1` / `2`): stable slot key (`slot:0` / `slot:1` / `slot:2`) so profile refresh never orphans quota.
@@ -196,6 +225,22 @@ public final class TrafficLedgerStore {
         return "slot:\(option.rawValue)"
     }
 
+    public func dayStart(for date: Date) -> Date {
+        calendar.startOfDay(for: date)
+    }
+
+    public func monthStart(for date: Date) -> Date {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        var target = DateComponents()
+        target.year = comps.year
+        target.month = comps.month
+        target.day = 1
+        target.hour = 0
+        target.minute = 0
+        target.second = 0
+        return calendar.date(from: target) ?? dayStart(for: date)
+    }
+
     public func billingCycleStart(for date: Date, resetDay: Int) -> Date {
         let clampedDay = min(28, max(1, resetDay))
         let comps = calendar.dateComponents([.year, .month, .day], from: date)
@@ -221,6 +266,139 @@ public final class TrafficLedgerStore {
         }
     }
 
+    public func dayKey(for date: Date) -> Int {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return y * 10_000 + m * 100 + d
+    }
+
+    public func monthKey(for date: Date) -> Int {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        return y * 100 + m
+    }
+
+    public func cycleKey(for date: Date, resetDay: Int) -> Int {
+        dayKey(for: billingCycleStart(for: date, resetDay: resetDay))
+    }
+
+    private struct ResolvedCounters {
+        var cycleBytes: UInt64
+        var monthBytes: UInt64
+        var dayBytes: UInt64
+        var cycleRolledOver: Bool
+        var monthRolledOver: Bool
+        var dayRolledOver: Bool
+    }
+
+    /// Evaluates a `CardRecord` at `now` without mutating storage, seamlessly migrating legacy `v1.0.6` records
+    /// that lacked `storedCycleKey`, `monthlyUsedBytes`/`storedMonthKey`, or `storedDayKey`.
+    private func resolveCounters(for rec: CardRecord, now: Date) -> ResolvedCounters {
+        let curCycleKey = cycleKey(for: now, resetDay: rec.resetDay)
+        let prevCycleKey = rec.storedCycleKey ?? dayKey(for: rec.storedCycleStart)
+        let cycleRolled = curCycleKey > prevCycleKey
+        let effectiveCycle: UInt64 = cycleRolled ? 0 : rec.usedBytes
+
+        let curMonthKey = monthKey(for: now)
+        let monthRolled: Bool
+        let effectiveMonth: UInt64
+        if let prevMonthKey = rec.storedMonthKey {
+            monthRolled = curMonthKey > prevMonthKey
+            effectiveMonth = monthRolled ? 0 : (rec.monthlyUsedBytes ?? 0)
+        } else {
+            // Legacy migration (`v1.0.6` / pre-month-key records): inherit `usedBytes` if the active cycle started in this calendar month
+            // or the last sample occurred in this calendar month while the cycle has not rolled over.
+            let sampleInCurMonth = rec.lastSampleAt.map { monthKey(for: $0) == curMonthKey } ?? false
+            if !cycleRolled && ((prevCycleKey / 100) == curMonthKey || sampleInCurMonth) {
+                monthRolled = false
+                effectiveMonth = rec.usedBytes
+            } else {
+                monthRolled = true
+                effectiveMonth = 0
+            }
+        }
+
+        let curDayKey = dayKey(for: now)
+        let prevDayKey: Int? = rec.storedDayKey ?? rec.storedDayStart.map { dayKey(for: $0) }
+        let dayRolled: Bool
+        let rawDay: UInt64
+        if let pd = prevDayKey {
+            dayRolled = curDayKey > pd
+            rawDay = dayRolled ? 0 : (rec.dailyUsedBytes ?? 0)
+        } else {
+            dayRolled = true
+            rawDay = 0
+        }
+        let effectiveDay = min(rawDay, effectiveMonth)
+
+        return ResolvedCounters(
+            cycleBytes: effectiveCycle,
+            monthBytes: effectiveMonth,
+            dayBytes: effectiveDay,
+            cycleRolledOver: cycleRolled,
+            monthRolledOver: monthRolled,
+            dayRolledOver: dayRolled
+        )
+    }
+
+    /// Settles elapsed cycle, month, and day rollovers in-place on `rec` (and self-heals future keys if system clock stepped backward).
+    @discardableResult
+    private func settlePeriodRollovers(_ rec: inout CardRecord, now: Date) -> ResolvedCounters {
+        let resolved = resolveCounters(for: rec, now: now)
+        rec.usedBytes = resolved.cycleBytes
+        rec.monthlyUsedBytes = resolved.monthBytes
+        rec.dailyUsedBytes = resolved.dayBytes
+
+        rec.storedCycleStart = billingCycleStart(for: now, resetDay: rec.resetDay)
+        rec.storedCycleKey = cycleKey(for: now, resetDay: rec.resetDay)
+        rec.storedMonthKey = monthKey(for: now)
+        rec.storedDayKey = dayKey(for: now)
+        rec.storedDayStart = dayStart(for: now)
+        return resolved
+    }
+
+    private static func periodCreditForMonotonicDelta(
+        delta: UInt64,
+        periodStart: Date,
+        prevSampleAt: Date?,
+        now: Date
+    ) -> UInt64 {
+        guard let prevAt = prevSampleAt else { return 0 }
+        if prevAt >= periodStart {
+            return delta
+        }
+        if now >= periodStart && periodStart.timeIntervalSince(prevAt) <= liveBoundaryToleranceSeconds {
+            return delta
+        }
+        return 0
+    }
+
+    private static func periodCreditForConfirmedDrop(
+        current: UInt64,
+        postDropDelta: UInt64,
+        isZeroStart: Bool,
+        periodStart: Date,
+        prevSampleAt: Date?,
+        firstDropSampleAt: Date?,
+        now: Date
+    ) -> UInt64 {
+        let anchoredInPeriod = (prevSampleAt != nil && prevSampleAt! >= periodStart)
+        if isZeroStart && anchoredInPeriod {
+            // Causal proof: pre-drop sample was inside `periodStart...now`, so the reset to `0` and all `current` bytes occurred inside this period.
+            return current
+        }
+        let liveBoundaryCross = (prevSampleAt != nil && prevSampleAt! < periodStart && now >= periodStart && periodStart.timeIntervalSince(prevSampleAt!) <= liveBoundaryToleranceSeconds)
+        let firstDropInPeriod = (firstDropSampleAt != nil && firstDropSampleAt! >= periodStart)
+        let firstDropBoundaryCross = (firstDropSampleAt != nil && firstDropSampleAt! < periodStart && now >= periodStart && periodStart.timeIntervalSince(firstDropSampleAt!) <= liveBoundaryToleranceSeconds)
+        if anchoredInPeriod || liveBoundaryCross || firstDropInPeriod || firstDropBoundaryCross {
+            return postDropDelta
+        }
+        return 0
+    }
+
     // MARK: - Live Telemetry Ingestion
 
     public func ingestReading(
@@ -244,6 +422,8 @@ public final class TrafficLedgerStore {
         }
 
         let current = rx &+ tx
+        let todayStart = dayStart(for: now)
+        let curMonthStart = monthStart(for: now)
         let isFirstEverCard = (state.lastObservedCardKey == nil)
         let previousCardKey = state.lastObservedCardKey
         let fallbackSlotKey = "slot:\(sim.rawValue)"
@@ -251,19 +431,21 @@ public final class TrafficLedgerStore {
         // Migrate or merge any offline pre-configured quota/calibration on `slot:11` / `slot:12` once real ICCID arrives
         if fallbackSlotKey != cardKey, let preconfig = state.records.removeValue(forKey: fallbackSlotKey) {
             if var existing = state.records[cardKey] {
-                if billingCycleStart(for: now, resetDay: existing.resetDay) > existing.storedCycleStart {
-                    existing.usedBytes = 0
-                }
+                settlePeriodRollovers(&existing, now: now)
                 if preconfig.hasPendingQuotaEdit == true {
                     existing.quotaGB = preconfig.quotaGB
                     existing.resetDay = preconfig.resetDay
+                    existing.storedCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
+                    existing.storedCycleKey = cycleKey(for: now, resetDay: existing.resetDay)
                 }
-                existing.storedCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
                 if preconfig.hasPendingUsageEdit == true {
-                    if billingCycleStart(for: now, resetDay: preconfig.resetDay) <= preconfig.storedCycleStart {
-                        existing.usedBytes = preconfig.usedBytes
-                    } else {
+                    let preResolved = resolveCounters(for: preconfig, now: now)
+                    if preResolved.cycleBytes == 0 && preResolved.monthBytes == 0 {
                         existing.usedBytes = 0
+                        existing.monthlyUsedBytes = 0
+                        existing.dailyUsedBytes = 0
+                    } else {
+                        applyCalibratedTargetBytes(preResolved.cycleBytes, to: &existing, now: now)
                     }
                     existing.needsReanchor = true
                 }
@@ -273,16 +455,16 @@ public final class TrafficLedgerStore {
             } else {
                 var migrated = preconfig
                 migrated.cardKey = cardKey
-                let expectedCycle = billingCycleStart(for: now, resetDay: migrated.resetDay)
-                if expectedCycle > migrated.storedCycleStart {
-                    migrated.usedBytes = 0
-                    migrated.storedCycleStart = expectedCycle
-                } else if isFirstEverCard && preconfig.hasPendingUsageEdit != true {
+                let preResolved = settlePeriodRollovers(&migrated, now: now)
+                if !preResolved.cycleRolledOver && isFirstEverCard && preconfig.hasPendingUsageEdit != true {
                     migrated.usedBytes = current
+                    migrated.monthlyUsedBytes = current
+                    migrated.dailyUsedBytes = 0
                 }
                 migrated.lastRawBytes = current
                 migrated.lastRawTime = monthlyTimeSeconds
                 migrated.lastSampleAt = now
+                migrated.firstDropSampleAt = nil
                 migrated.needsReanchor = false
                 migrated.pendingDropCount = 0
                 migrated.pendingDropBytes = nil
@@ -307,9 +489,16 @@ public final class TrafficLedgerStore {
                 cardKey: cardKey,
                 simOptionRaw: sim.rawValue,
                 usedBytes: initialUsed,
+                storedCycleKey: cycleKey(for: now, resetDay: 1),
+                monthlyUsedBytes: initialUsed,
+                storedMonthKey: monthKey(for: now),
+                dailyUsedBytes: 0,
+                storedDayKey: dayKey(for: now),
+                storedDayStart: todayStart,
                 lastRawBytes: current,
                 lastRawTime: monthlyTimeSeconds,
                 lastSampleAt: now,
+                firstDropSampleAt: nil,
                 quotaGB: 0,
                 resetDay: 1,
                 storedCycleStart: cycleStart,
@@ -323,33 +512,23 @@ public final class TrafficLedgerStore {
         }
 
         record.simOptionRaw = sim.rawValue
-
-        // Check forward billing cycle rollover
-        let expectedCycle = billingCycleStart(for: now, resetDay: record.resetDay)
-        if expectedCycle > record.storedCycleStart {
-            record.usedBytes = 0
-            record.storedCycleStart = expectedCycle
-            record.lastRawBytes = current
-            record.lastRawTime = monthlyTimeSeconds
-            record.lastSampleAt = now
-            record.pendingDropCount = 0
-            record.pendingDropBytes = nil
-            record.pendingDropTime = nil
-            record.needsReanchor = false
-            record.hasPendingQuotaEdit = nil
-            record.hasPendingUsageEdit = nil
-            state.records[cardKey] = record
-            state.lastObservedCardKey = cardKey
-            persist()
-            return
-        }
+        let prevSampleAt = record.lastSampleAt
+        let curCycleStart = billingCycleStart(for: now, resetDay: record.resetDay)
 
         // Built-in eSIM pre-configured with quota (without usage calibration) before first-ever connection
         // imports the initial device counter consistently with physical SIMs.
-        if isFirstEverCard,
-           record.hasPendingQuotaEdit == true,
-           record.hasPendingUsageEdit != true {
+        let hadFirstConnectQuotaOnly = isFirstEverCard
+            && record.hasPendingQuotaEdit == true
+            && record.hasPendingUsageEdit != true
+
+        // Settle cycle, month, and day rollovers orthogonally WITHOUT returning early, so live midnight deltas
+        // and enclosing calendar-month bytes on custom `resetDay` (`2...28`) are never dropped.
+        settlePeriodRollovers(&record, now: now)
+
+        if hadFirstConnectQuotaOnly {
             record.usedBytes = current
+            record.monthlyUsedBytes = current
+            record.dailyUsedBytes = 0
         }
         record.hasPendingQuotaEdit = nil
         record.hasPendingUsageEdit = nil
@@ -359,6 +538,7 @@ public final class TrafficLedgerStore {
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
             record.lastSampleAt = now
+            record.firstDropSampleAt = nil
             record.pendingDropCount = 0
             record.pendingDropBytes = nil
             record.pendingDropTime = nil
@@ -402,42 +582,99 @@ public final class TrafficLedgerStore {
                 record.pendingDropCount = 1
                 record.pendingDropBytes = current
                 record.pendingDropTime = monthlyTimeSeconds
+                record.firstDropSampleAt = now
             } else {
                 // Confirmed discontinuity across 2 consecutive non-decreasing polls on the new segment:
-                // Only accumulate full `current` when provably a fresh zero-start counter reset;
+                // Only accumulate full `current` when provably a fresh zero-start counter reset inside the period;
                 // for partial NVRAM checkpoint rollbacks (e.g. 100 GiB -> 95 GiB -> 96 GiB),
                 // accumulate only the newly observed post-recovery delta (`96 - 95 = 1 GiB`) and re-anchor.
                 let firstDropBytes = record.pendingDropBytes ?? current
                 let firstDropTime = record.pendingDropTime ?? monthlyTimeSeconds
-                let creditBytes: UInt64
-                if Self.isConfirmedZeroStartReset(
+                let firstDropAt = record.firstDropSampleAt
+                let isZeroStart = Self.isConfirmedZeroStartReset(
                     previousRawBytes: record.lastRawBytes,
                     previousRawTime: record.lastRawTime,
-                    previousSampleAt: record.lastSampleAt,
+                    previousSampleAt: prevSampleAt,
                     firstDropBytes: firstDropBytes,
                     firstDropTime: firstDropTime,
                     confirmedBytes: current,
                     confirmedTime: monthlyTimeSeconds,
                     now: now
-                ) {
-                    creditBytes = current
-                } else {
-                    creditBytes = current >= firstDropBytes ? (current - firstDropBytes) : 0
-                }
-                record.usedBytes = Self.saturatingAdd(record.usedBytes, creditBytes)
+                )
+                let postDropDelta: UInt64 = current >= firstDropBytes ? (current - firstDropBytes) : 0
+
+                let cycleCredit = Self.periodCreditForConfirmedDrop(
+                    current: current,
+                    postDropDelta: postDropDelta,
+                    isZeroStart: isZeroStart,
+                    periodStart: curCycleStart,
+                    prevSampleAt: prevSampleAt,
+                    firstDropSampleAt: firstDropAt,
+                    now: now
+                )
+                let monthCredit = Self.periodCreditForConfirmedDrop(
+                    current: current,
+                    postDropDelta: postDropDelta,
+                    isZeroStart: isZeroStart,
+                    periodStart: curMonthStart,
+                    prevSampleAt: prevSampleAt,
+                    firstDropSampleAt: firstDropAt,
+                    now: now
+                )
+                let dayCredit = Self.periodCreditForConfirmedDrop(
+                    current: current,
+                    postDropDelta: postDropDelta,
+                    isZeroStart: isZeroStart,
+                    periodStart: todayStart,
+                    prevSampleAt: prevSampleAt,
+                    firstDropSampleAt: firstDropAt,
+                    now: now
+                )
+
+                record.usedBytes = Self.saturatingAdd(record.usedBytes, cycleCredit)
+                record.monthlyUsedBytes = Self.saturatingAdd(record.monthlyUsedBytes ?? 0, monthCredit)
+                record.dailyUsedBytes = min(
+                    Self.saturatingAdd(record.dailyUsedBytes ?? 0, dayCredit),
+                    record.monthlyUsedBytes ?? 0
+                )
                 record.lastRawBytes = current
                 record.lastRawTime = monthlyTimeSeconds
                 record.lastSampleAt = now
+                record.firstDropSampleAt = nil
                 record.pendingDropCount = 0
                 record.pendingDropBytes = nil
                 record.pendingDropTime = nil
             }
         } else {
             let delta = current - record.lastRawBytes
-            record.usedBytes = Self.saturatingAdd(record.usedBytes, delta)
+            let cycleDelta = Self.periodCreditForMonotonicDelta(
+                delta: delta,
+                periodStart: curCycleStart,
+                prevSampleAt: prevSampleAt,
+                now: now
+            )
+            let monthDelta = Self.periodCreditForMonotonicDelta(
+                delta: delta,
+                periodStart: curMonthStart,
+                prevSampleAt: prevSampleAt,
+                now: now
+            )
+            let dayDelta = Self.periodCreditForMonotonicDelta(
+                delta: delta,
+                periodStart: todayStart,
+                prevSampleAt: prevSampleAt,
+                now: now
+            )
+            record.usedBytes = Self.saturatingAdd(record.usedBytes, cycleDelta)
+            record.monthlyUsedBytes = Self.saturatingAdd(record.monthlyUsedBytes ?? 0, monthDelta)
+            record.dailyUsedBytes = min(
+                Self.saturatingAdd(record.dailyUsedBytes ?? 0, dayDelta),
+                record.monthlyUsedBytes ?? 0
+            )
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
             record.lastSampleAt = now
+            record.firstDropSampleAt = nil
             record.pendingDropCount = 0
             record.pendingDropBytes = nil
             record.pendingDropTime = nil
@@ -463,6 +700,13 @@ public final class TrafficLedgerStore {
         state.records[storageKeyForOption(card)] != nil
     }
 
+    /// Returns `true` when the target card is awaiting a 2nd consecutive poll to confirm a router reboot / counter drop.
+    public func hasPendingDropConfirmation(for card: SimCardOption?) -> Bool {
+        let target = card ?? lastActiveSim
+        guard let rec = state.records[storageKeyForOption(target)] else { return false }
+        return rec.pendingDropCount >= 1
+    }
+
     public func summary(
         for card: SimCardOption?,
         liveDeviceRawBytes: UInt64? = nil,
@@ -471,12 +715,12 @@ public final class TrafficLedgerStore {
         let target = card ?? lastActiveSim
         let key = storageKeyForOption(target)
         if let rec = state.records[key] {
-            let expectedCycle = billingCycleStart(for: now, resetDay: rec.resetDay)
-            let effectiveUsed: UInt64 = (expectedCycle > rec.storedCycleStart) ? 0 : rec.usedBytes
+            let resolved = resolveCounters(for: rec, now: now)
             let devBytes = liveDeviceRawBytes ?? rec.lastRawBytes
             return SimTrafficSummary(
                 cardLabel: target.shortTitle,
-                usedBytes: effectiveUsed,
+                usedBytes: resolved.cycleBytes,
+                dailyUsedBytes: resolved.dayBytes,
                 deviceCounterBytes: devBytes,
                 quotaGB: rec.quotaGB,
                 resetDay: rec.resetDay
@@ -485,6 +729,7 @@ public final class TrafficLedgerStore {
         return SimTrafficSummary(
             cardLabel: target.shortTitle,
             usedBytes: 0,
+            dailyUsedBytes: 0,
             deviceCounterBytes: liveDeviceRawBytes ?? 0,
             quotaGB: 0,
             resetDay: 1
@@ -496,12 +741,15 @@ public final class TrafficLedgerStore {
         let cleanQuota = Self.sanitizeGB(quotaGB)
         let key = storageKeyForOption(card)
         let newCycle = billingCycleStart(for: now, resetDay: clampedDay)
+        let newCycleKey = cycleKey(for: now, resetDay: clampedDay)
+        let todayStart = dayStart(for: now)
 
         if var rec = state.records[key] {
-            // Settle any elapsed billing cycle rollover under the previous `resetDay` BEFORE updating `storedCycleStart`,
+            // Settle any elapsed rollovers under the previous `resetDay` BEFORE updating `storedCycleStart`/`storedCycleKey`,
             // so editing quota on an inactive card in a new month never resurrects last month's `usedBytes`.
-            if billingCycleStart(for: now, resetDay: rec.resetDay) > rec.storedCycleStart {
-                rec.usedBytes = 0
+            let settled = settlePeriodRollovers(&rec, now: now)
+            if settled.cycleRolledOver {
+                rec.firstDropSampleAt = nil
                 rec.pendingDropCount = 0
                 rec.pendingDropBytes = nil
                 rec.pendingDropTime = nil
@@ -509,8 +757,9 @@ public final class TrafficLedgerStore {
             }
             rec.quotaGB = cleanQuota
             rec.resetDay = clampedDay
-            // Preserve `usedBytes` on mid-month resetDay edit
+            // Preserve `usedBytes`, `monthlyUsedBytes`, and `dailyUsedBytes` on mid-month `resetDay` edit
             rec.storedCycleStart = newCycle
+            rec.storedCycleKey = newCycleKey
             if (key == "slot:\(card.rawValue)" && !card.isBuiltInESIM) || (state.lastObservedCardKey == nil && rec.lastSampleAt == nil) {
                 rec.hasPendingQuotaEdit = true
             }
@@ -520,6 +769,12 @@ public final class TrafficLedgerStore {
                 cardKey: key,
                 simOptionRaw: card.rawValue,
                 usedBytes: 0,
+                storedCycleKey: newCycleKey,
+                monthlyUsedBytes: 0,
+                storedMonthKey: monthKey(for: now),
+                dailyUsedBytes: 0,
+                storedDayKey: dayKey(for: now),
+                storedDayStart: todayStart,
                 lastRawBytes: 0,
                 lastRawTime: nil,
                 quotaGB: cleanQuota,
@@ -533,6 +788,32 @@ public final class TrafficLedgerStore {
         persist()
     }
 
+    /// Updates `rec.usedBytes` (`cycle`) and `rec.monthlyUsedBytes` (`calendar month`) via interval conservation,
+    /// preserving `dailyUsedBytes` unless clamped down to satisfy `daily <= monthly`.
+    private func applyCalibratedTargetBytes(_ targetBytes: UInt64, to rec: inout CardRecord, now: Date) {
+        let oldCycle = rec.usedBytes
+        let oldMonthly = rec.monthlyUsedBytes ?? oldCycle
+        let curMonthStartKey = monthKey(for: now) * 100 + 1
+        let curCycleStartKey = cycleKey(for: now, resetDay: rec.resetDay)
+
+        let newMonthly: UInt64
+        if curCycleStartKey == curMonthStartKey {
+            newMonthly = targetBytes
+        } else if curMonthStartKey < curCycleStartKey {
+            // e.g. Dec 15..31 (`resetDay = 15`): preserve Dec 1..14 prefix bytes (`oldMonthly - oldCycle`)
+            let preCycleMonth: UInt64 = oldMonthly >= oldCycle ? (oldMonthly - oldCycle) : 0
+            newMonthly = Self.saturatingAdd(preCycleMonth, targetBytes)
+        } else {
+            // e.g. Dec 1..14 (`resetDay = 15`, cycle started Nov 15): subtract Nov 15..30 prefix (`oldCycle - oldMonthly`)
+            let preMonthCycle: UInt64 = oldCycle >= oldMonthly ? (oldCycle - oldMonthly) : 0
+            newMonthly = targetBytes >= preMonthCycle ? (targetBytes - preMonthCycle) : 0
+        }
+
+        rec.usedBytes = targetBytes
+        rec.monthlyUsedBytes = newMonthly
+        rec.dailyUsedBytes = min(rec.dailyUsedBytes ?? 0, newMonthly)
+    }
+
     public func calibrateUsage(
         for card: SimCardOption,
         usedGB: Double,
@@ -544,14 +825,13 @@ public final class TrafficLedgerStore {
         let targetBytes = UInt64(clampedUsed * SimTrafficSummary.bytesPerGiB)
         let key = storageKeyForOption(card)
         let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
+        let todayStart = dayStart(for: now)
 
         if var rec = state.records[key] {
-            let expectedCycle = billingCycleStart(for: now, resetDay: rec.resetDay)
-            if expectedCycle > rec.storedCycleStart {
-                rec.storedCycleStart = expectedCycle
-            }
-            rec.usedBytes = targetBytes
+            settlePeriodRollovers(&rec, now: now)
+            applyCalibratedTargetBytes(targetBytes, to: &rec, now: now)
             rec.lastRawTime = nil
+            rec.firstDropSampleAt = nil
             rec.pendingDropCount = 0
             rec.pendingDropBytes = nil
             rec.pendingDropTime = nil
@@ -578,9 +858,16 @@ public final class TrafficLedgerStore {
                 cardKey: key,
                 simOptionRaw: card.rawValue,
                 usedBytes: targetBytes,
+                storedCycleKey: cycleKey(for: now, resetDay: 1),
+                monthlyUsedBytes: targetBytes,
+                storedMonthKey: monthKey(for: now),
+                dailyUsedBytes: 0,
+                storedDayKey: dayKey(for: now),
+                storedDayStart: todayStart,
                 lastRawBytes: raw,
                 lastRawTime: nil,
                 lastSampleAt: hasLiveAnchor ? now : nil,
+                firstDropSampleAt: nil,
                 quotaGB: 0,
                 resetDay: 1,
                 storedCycleStart: cycleStart,
@@ -592,19 +879,69 @@ public final class TrafficLedgerStore {
         persist()
     }
 
+    /// Explicitly zeroes billing-cycle, natural-month, and natural-day counters for `card`.
     public func resetUsage(
         for card: SimCardOption,
         currentOnlineRawBytes: UInt64? = nil,
         isCurrentlyActiveCard: Bool = false,
         now: Date = Date()
     ) {
-        calibrateUsage(
-            for: card,
-            usedGB: 0,
-            currentOnlineRawBytes: currentOnlineRawBytes,
-            isCurrentlyActiveCard: isCurrentlyActiveCard,
-            now: now
-        )
+        let key = storageKeyForOption(card)
+        let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
+        let todayStart = dayStart(for: now)
+
+        if var rec = state.records[key] {
+            settlePeriodRollovers(&rec, now: now)
+            rec.usedBytes = 0
+            rec.monthlyUsedBytes = 0
+            rec.dailyUsedBytes = 0
+            rec.lastRawTime = nil
+            rec.firstDropSampleAt = nil
+            rec.pendingDropCount = 0
+            rec.pendingDropBytes = nil
+            rec.pendingDropTime = nil
+            if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
+                rec.lastRawBytes = raw
+                rec.lastSampleAt = now
+                rec.needsReanchor = false
+                rec.hasPendingQuotaEdit = nil
+                rec.hasPendingUsageEdit = nil
+            } else {
+                rec.lastSampleAt = nil
+                rec.needsReanchor = true
+                if !card.isBuiltInESIM && key == "slot:\(card.rawValue)" {
+                    rec.hasPendingUsageEdit = true
+                } else if state.lastObservedCardKey == nil {
+                    rec.hasPendingUsageEdit = true
+                }
+            }
+            state.records[key] = rec
+        } else {
+            let cycleStart = billingCycleStart(for: now, resetDay: 1)
+            let raw = isCurrentlyActiveCard ? (currentOnlineRawBytes ?? 0) : 0
+            state.records[key] = CardRecord(
+                cardKey: key,
+                simOptionRaw: card.rawValue,
+                usedBytes: 0,
+                storedCycleKey: cycleKey(for: now, resetDay: 1),
+                monthlyUsedBytes: 0,
+                storedMonthKey: monthKey(for: now),
+                dailyUsedBytes: 0,
+                storedDayKey: dayKey(for: now),
+                storedDayStart: todayStart,
+                lastRawBytes: raw,
+                lastRawTime: nil,
+                lastSampleAt: hasLiveAnchor ? now : nil,
+                firstDropSampleAt: nil,
+                quotaGB: 0,
+                resetDay: 1,
+                storedCycleStart: cycleStart,
+                pendingDropCount: 0,
+                needsReanchor: !hasLiveAnchor,
+                hasPendingUsageEdit: !hasLiveAnchor ? true : nil
+            )
+        }
+        persist()
     }
 
     public func lastOfflineHint(
@@ -627,8 +964,7 @@ public final class TrafficLedgerStore {
         return String(format: "上次本地记录：本月已用 %.2f GB（%@）", sum.usedGB, target.shortTitle)
     }
 
-    /// Sums `usedBytes` across the supported SIM slots' deduplicated ledger records (`1 GB = 1024^3` bytes),
-    /// ensuring `多卡本月合计` always matches the sum of the visible cards and resets to `0` if all are zeroed.
+    /// Sums per-card billing-cycle `usedBytes` across deduplicated supported SIM records.
     public func totalCurrentCycleUsedBytes(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
         now: Date = Date()
@@ -638,10 +974,8 @@ public final class TrafficLedgerStore {
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
-            let expectedCycle = billingCycleStart(for: now, resetDay: rec.resetDay)
-            guard expectedCycle <= rec.storedCycleStart else { continue }
-            let (sum, overflow) = total.addingReportingOverflow(rec.usedBytes)
-            total = overflow ? UInt64.max : sum
+            let resolved = resolveCounters(for: rec, now: now)
+            total = Self.saturatingAdd(total, resolved.cycleBytes)
         }
         return total
     }
@@ -651,5 +985,51 @@ public final class TrafficLedgerStore {
         now: Date = Date()
     ) -> Double {
         Double(totalCurrentCycleUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
+    }
+
+    /// Sums natural calendar-month (`1st 00:00`) `monthlyUsedBytes` across deduplicated supported SIM records (`本月合计`).
+    public func totalCurrentMonthUsedBytes(
+        supportedCards: [SimCardOption] = SimCardOption.allCases,
+        now: Date = Date()
+    ) -> UInt64 {
+        let slots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
+        let activeKeys = Set(slots.map { storageKeyForOption($0) })
+        var total: UInt64 = 0
+        for key in activeKeys {
+            guard let rec = state.records[key] else { continue }
+            let resolved = resolveCounters(for: rec, now: now)
+            total = Self.saturatingAdd(total, resolved.monthBytes)
+        }
+        return total
+    }
+
+    public func totalCurrentMonthUsedGB(
+        supportedCards: [SimCardOption] = SimCardOption.allCases,
+        now: Date = Date()
+    ) -> Double {
+        Double(totalCurrentMonthUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
+    }
+
+    /// Sums natural calendar-day (`00:00`) `dailyUsedBytes` across deduplicated supported SIM records (`今日合计`).
+    public func totalTodayUsedBytes(
+        supportedCards: [SimCardOption] = SimCardOption.allCases,
+        now: Date = Date()
+    ) -> UInt64 {
+        let slots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
+        let activeKeys = Set(slots.map { storageKeyForOption($0) })
+        var total: UInt64 = 0
+        for key in activeKeys {
+            guard let rec = state.records[key] else { continue }
+            let resolved = resolveCounters(for: rec, now: now)
+            total = Self.saturatingAdd(total, resolved.dayBytes)
+        }
+        return total
+    }
+
+    public func totalTodayUsedGB(
+        supportedCards: [SimCardOption] = SimCardOption.allCases,
+        now: Date = Date()
+    ) -> Double {
+        Double(totalTodayUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
     }
 }

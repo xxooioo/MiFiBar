@@ -364,7 +364,7 @@ struct SettingsView: View {
         let trimmedQuota = quotaGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftQuota: Double? = trimmedQuota.isEmpty ? 0 : Double(trimmedQuota)
         let trimmedDay = resetDayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draftDay = Int(trimmedDay)
+        let draftDay: Int? = trimmedDay.isEmpty ? 1 : Int(trimmedDay)
         guard let q = draftQuota, q.isFinite, q >= 0, q <= 999_999,
               let d = draftDay, (1...28).contains(d) else {
             return true
@@ -445,7 +445,7 @@ struct SettingsView: View {
                     MagpieInputBox(cornerRadius: 8) {
                         AsciiInputField(
                             text: $resetDayDraft,
-                            placeholder: "1~28",
+                            placeholder: "默认 1 (1~28)",
                             isSecure: false,
                             isMonospaced: true,
                             horizontalInset: 9,
@@ -1255,7 +1255,12 @@ struct SettingsView: View {
         }
 
         let trimmedDay = resetDayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let d = Int(trimmedDay), (1...28).contains(d) else {
+        let parsedDay: Int
+        if trimmedDay.isEmpty {
+            parsedDay = 1
+        } else if let d = Int(trimmedDay), (1...28).contains(d) {
+            parsedDay = d
+        } else {
             viewModel.showToast("清零日需为 1 至 28 之间的整数")
             return
         }
@@ -1266,8 +1271,8 @@ struct SettingsView: View {
         } else {
             quotaGBDraft = String(format: "%.1f", roundedQuota)
         }
-        resetDayDraft = "\(d)"
-        viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: roundedQuota, resetDay: d)
+        resetDayDraft = "\(parsedDay)"
+        viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: roundedQuota, resetDay: parsedDay)
     }
 
     private func submitCalibrateUsage() {

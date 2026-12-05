@@ -112,6 +112,45 @@ public final class InMemoryLoginItemController: LoginItemControlling, @unchecked
     public func openSystemSettingsLoginItems() {}
 }
 
+public struct BackgroundSamplingConfig: Equatable, Sendable {
+    public var isEnabled: Bool
+    public var periodicInterval: TimeInterval
+    public var periodicLeewaySeconds: Int
+    public var settleDelayNanoseconds: UInt64
+    public var dropConfirmDelayNanoseconds: UInt64
+
+    public init(
+        isEnabled: Bool,
+        periodicInterval: TimeInterval = 300.0,
+        periodicLeewaySeconds: Int = 30,
+        settleDelayNanoseconds: UInt64 = 3_000_000_000,
+        dropConfirmDelayNanoseconds: UInt64 = 3_000_000_000
+    ) {
+        self.isEnabled = isEnabled
+        self.periodicInterval = max(1.0, periodicInterval)
+        self.periodicLeewaySeconds = max(0, periodicLeewaySeconds)
+        self.settleDelayNanoseconds = settleDelayNanoseconds
+        self.dropConfirmDelayNanoseconds = dropConfirmDelayNanoseconds
+    }
+
+    public static var production: BackgroundSamplingConfig {
+        BackgroundSamplingConfig(
+            isEnabled: ProcessInfo.processInfo.environment["MIFIBAR_SMOKE_EXIT_AFTER"] == nil
+        )
+    }
+
+    public static let disabled = BackgroundSamplingConfig(isEnabled: false)
+}
+
+private final class NotificationTokenBag {
+    var tokens: [NSObjectProtocol] = []
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 public final class MiFiViewModel: ObservableObject {
     /// Factory default LAN management IP on ZTE F50 Pro (`MU3356`).
@@ -201,6 +240,7 @@ public final class MiFiViewModel: ObservableObject {
     private let routeMonitor: GatewayRouteMonitor
     private let loginItems: LoginItemControlling
     private let appUpdater: AppUpdater
+    private let backgroundSampling: BackgroundSamplingConfig
     private let nowProvider: @Sendable () -> Date
 
     private struct ActiveCellRadioCache {
@@ -247,6 +287,17 @@ public final class MiFiViewModel: ObservableObject {
     private var graceDeadline: Date = .distantPast
     @Published private var isInGracePeriod: Bool = false
 
+    // Background unauthenticated overview sampling state (strictly single-IP, 0 detail GETs, 0 LOGIN)
+    private var isSystemSleeping: Bool = false
+    private var isForeignGatewayInCurrentEpoch: Bool = false
+    private var consecutiveBackgroundFailures: Int = 0
+    private var backgroundPeriodicTimer: DispatchSourceTimer?
+    private var backgroundMidnightTimer: DispatchSourceTimer?
+    private var backgroundSettleTask: Task<Void, Never>?
+    private var backgroundDropConfirmTask: Task<Void, Never>?
+    private var backgroundSampleInFlightTask: Task<Void, Never>?
+    private let calendarOrZoneTokenBag = NotificationTokenBag()
+
     // MARK: - Initializers
 
     public convenience init() {
@@ -261,7 +312,8 @@ public final class MiFiViewModel: ObservableObject {
             routerClient: client,
             ledgerStore: ledger,
             routeMonitor: monitor,
-            loginItems: SystemLoginItemController()
+            loginItems: SystemLoginItemController(),
+            backgroundSampling: .production
         )
     }
 
@@ -273,6 +325,7 @@ public final class MiFiViewModel: ObservableObject {
         routeMonitor: GatewayRouteMonitor = GatewayRouteMonitor(),
         loginItems: LoginItemControlling = InMemoryLoginItemController(),
         appUpdater: AppUpdater? = nil,
+        backgroundSampling: BackgroundSamplingConfig = .disabled,
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.defaults = defaults
@@ -282,6 +335,7 @@ public final class MiFiViewModel: ObservableObject {
         self.routeMonitor = routeMonitor
         self.loginItems = loginItems
         self.appUpdater = appUpdater ?? AppUpdater()
+        self.backgroundSampling = backgroundSampling
         self.nowProvider = nowProvider
 
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
@@ -355,7 +409,8 @@ public final class MiFiViewModel: ObservableObject {
     public var lastOfflineTrafficHint: String {
         ledgerStore.lastOfflineHint(
             supportedCards: supportedCards,
-            preferredSim: snapshot?.activeSim
+            preferredSim: snapshot?.activeSim,
+            now: nowProvider()
         )
     }
 
@@ -387,15 +442,22 @@ public final class MiFiViewModel: ObservableObject {
         routeMonitor.onWillSleep = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                self.isSystemSleeping = true
                 self.sessionEpoch &+= 1
+                self.isForeignGatewayInCurrentEpoch = false
+                self.consecutiveBackgroundFailures = 0
                 self.lastActiveCellRadio = nil
+                self.disarmBackgroundSampling(cancelInFlight: true)
                 await self.routerClient.resetSession()
             }
         }
         routeMonitor.onSleepOrWake = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                self.isSystemSleeping = false
                 self.sessionEpoch &+= 1
+                self.isForeignGatewayInCurrentEpoch = false
+                self.consecutiveBackgroundFailures = 0
                 self.lastActiveCellRadio = nil
                 self.hasPollFailedInCurrentEpoch = false
                 self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
@@ -403,16 +465,20 @@ public final class MiFiViewModel: ObservableObject {
                 await self.routerClient.resetSession()
                 if self.isPopoverOpen {
                     await self.refreshNow()
+                } else {
+                    self.reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
                 }
                 self.triggerAutoUpdateCheckIfDue()
             }
         }
         routeMonitor.start()
+        installCalendarAndTimeZoneObserversIfNeeded()
 
         if ProcessInfo.processInfo.environment["MIFIBAR_SMOKE_EXIT_AFTER"] == nil {
             startPeriodicAutoUpdateScheduleIfNeeded()
             triggerAutoUpdateCheckIfDue()
         }
+        reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
     }
 
     private func handleNetworkEnvironmentChange() {
@@ -423,6 +489,8 @@ public final class MiFiViewModel: ObservableObject {
 
         lastObservedRouterIPs = currentRouters
         hasPollFailedInCurrentEpoch = false
+        isForeignGatewayInCurrentEpoch = false
+        consecutiveBackgroundFailures = 0
         if !isWriteBusy {
             sessionEpoch &+= 1
             lastActiveCellRadio = nil
@@ -434,8 +502,11 @@ public final class MiFiViewModel: ObservableObject {
             isOnTargetNetwork = true
             if isPopoverOpen {
                 Task { await refreshNow() }
+            } else {
+                reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
             }
         } else {
+            disarmBackgroundSampling(cancelInFlight: true)
             if isOnTargetNetwork {
                 // 10s debounce grace window on disconnect to prevent menu-bar flicker
                 extendGracePeriod(seconds: 10.0)
@@ -476,25 +547,308 @@ public final class MiFiViewModel: ObservableObject {
             if !self.isOnTargetNetwork, self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP) {
                 self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
                 self.hasPollFailedInCurrentEpoch = false
+                self.isForeignGatewayInCurrentEpoch = false
+                self.consecutiveBackgroundFailures = 0
                 self.isOnTargetNetwork = true
+                self.reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
             }
+        }
+    }
+
+    // MARK: - Background Traffic & Signal Sampling (Single-IP, Zero-Auth, Midnight-Exact)
+
+    private var hasPriorRouterHistory: Bool {
+        snapshot != nil
+            || defaults.string(forKey: Keys.cachedSnapshotIP) != nil
+            || ledgerStore.recordedLastActiveSim != nil
+            || defaults.bool(forKey: Keys.gatewayManuallyPinned)
+    }
+
+    private var canScheduleBackgroundSampling: Bool {
+        backgroundSampling.isEnabled
+            && !isSystemSleeping
+            && !isPopoverOpen
+            && isOnTargetNetwork
+            && !isForeignGatewayInCurrentEpoch
+            && hasPriorRouterHistory
+    }
+
+    /// Computes the next upcoming `23:59:55` (pre-midnight tail checkpoint) or `00:00:02` (post-midnight rollover anchor)
+    /// in `calendar`'s local civil time.
+    public static func nextMidnightBoundarySampleDate(
+        after referenceDate: Date,
+        calendar: Calendar = .autoupdatingCurrent
+    ) -> Date {
+        let todayStart = calendar.startOfDay(for: referenceDate)
+        let postMidnightToday = todayStart.addingTimeInterval(2.0)
+        if referenceDate < postMidnightToday {
+            return postMidnightToday
+        }
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart)
+            ?? todayStart.addingTimeInterval(86_400.0)
+        let preMidnightTonight = tomorrowStart.addingTimeInterval(-5.0)
+        if referenceDate < preMidnightTonight {
+            return preMidnightTonight
+        }
+        return tomorrowStart.addingTimeInterval(2.0)
+    }
+
+    private func installCalendarAndTimeZoneObserversIfNeeded() {
+        guard backgroundSampling.isEnabled, calendarOrZoneTokenBag.tokens.isEmpty else { return }
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            .NSCalendarDayChanged,
+            .NSSystemTimeZoneDidChange,
+            .NSSystemClockDidChange
+        ]
+        for name in names {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.canScheduleBackgroundSampling else { return }
+                    self.armMidnightBoundaryTimer(after: self.nowProvider())
+                }
+            }
+            calendarOrZoneTokenBag.tokens.append(token)
+        }
+    }
+
+    private func cancelActiveBackgroundSampleRequests() {
+        backgroundSettleTask?.cancel()
+        backgroundSettleTask = nil
+        backgroundDropConfirmTask?.cancel()
+        backgroundDropConfirmTask = nil
+        backgroundSampleInFlightTask?.cancel()
+        backgroundSampleInFlightTask = nil
+    }
+
+    private func disarmBackgroundSampling(cancelInFlight: Bool) {
+        backgroundPeriodicTimer?.cancel()
+        backgroundPeriodicTimer = nil
+        backgroundMidnightTimer?.cancel()
+        backgroundMidnightTimer = nil
+        backgroundSettleTask?.cancel()
+        backgroundSettleTask = nil
+        backgroundDropConfirmTask?.cancel()
+        backgroundDropConfirmTask = nil
+        if cancelInFlight {
+            backgroundSampleInFlightTask?.cancel()
+            backgroundSampleInFlightTask = nil
+        }
+    }
+
+    private func reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: Bool) {
+        guard canScheduleBackgroundSampling else {
+            disarmBackgroundSampling(cancelInFlight: false)
+            return
+        }
+
+        if backgroundPeriodicTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            let interval = backgroundSampling.periodicInterval
+            timer.schedule(
+                deadline: .now() + interval,
+                repeating: interval,
+                leeway: .seconds(backgroundSampling.periodicLeewaySeconds)
+            )
+            timer.setEventHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.performBackgroundTrafficSample()
+                }
+            }
+            timer.resume()
+            backgroundPeriodicTimer = timer
+        }
+
+        if backgroundMidnightTimer == nil {
+            armMidnightBoundaryTimer(after: nowProvider())
+        }
+
+        if triggerInitialSettleSample {
+            backgroundSettleTask?.cancel()
+            let delayNs = backgroundSampling.settleDelayNanoseconds
+            backgroundSettleTask = Task { @MainActor [weak self] in
+                if delayNs > 0 {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                }
+                guard !Task.isCancelled, let self else { return }
+                await self.performBackgroundTrafficSample()
+            }
+        }
+    }
+
+    private func armMidnightBoundaryTimer(after referenceDate: Date) {
+        backgroundMidnightTimer?.cancel()
+        backgroundMidnightTimer = nil
+        guard canScheduleBackgroundSampling else { return }
+
+        let targetDate = Self.nextMidnightBoundarySampleDate(after: referenceDate)
+        let secondsFromWallNow = targetDate.timeIntervalSinceNow
+        var ts = timespec(tv_sec: 0, tv_nsec: 0)
+        clock_gettime(CLOCK_REALTIME, &ts)
+        let wallDeadline = DispatchWallTime(timespec: ts) + max(0.05, secondsFromWallNow)
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(wallDeadline: wallDeadline, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let nowBefore = self.nowProvider()
+                if nowBefore < targetDate {
+                    // System clock stepped backward via NTP before `targetDate` was reached; re-arm without skipping `targetDate`
+                    self.armMidnightBoundaryTimer(after: nowBefore)
+                    return
+                }
+                await self.performBackgroundTrafficSample()
+                let nextRef = max(self.nowProvider(), targetDate.addingTimeInterval(0.5))
+                self.armMidnightBoundaryTimer(after: nextRef)
+            }
+        }
+        timer.resume()
+        backgroundMidnightTimer = timer
+    }
+
+    private func scheduleBackgroundDropConfirmationIfNeeded() {
+        guard canScheduleBackgroundSampling, backgroundDropConfirmTask == nil else { return }
+        let delayNs = backgroundSampling.dropConfirmDelayNanoseconds
+        backgroundDropConfirmTask = Task { @MainActor [weak self] in
+            defer { self?.backgroundDropConfirmTask = nil }
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.performBackgroundTrafficSample()
+        }
+    }
+
+    /// Performs a single-IP unauthenticated `fetchOverview` sample in the background (`0` detail GETs, `0` `LOGIN`),
+    /// keeping the local traffic ledger and 4-bar signal icon accurate across midnight, billing rollovers, reboots, and smart-switches.
+    public func performBackgroundTrafficSample() async {
+        guard !isSystemSleeping,
+              !isPopoverOpen,
+              !isWriteBusy,
+              switchingTargetSim == nil,
+              inFlightPollTask == nil,
+              backgroundSampleInFlightTask == nil,
+              isOnTargetNetwork,
+              !isForeignGatewayInCurrentEpoch,
+              hasPriorRouterHistory else {
+            return
+        }
+        guard routeMonitor.checkReachable(gatewayIP: gatewayIP) else {
+            return
+        }
+
+        let epoch = sessionEpoch
+        let ip = gatewayIP
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let parsed = try await self.routerClient.fetchOverview(ip: ip)
+                guard epoch == self.sessionEpoch,
+                      ip == self.gatewayIP,
+                      !self.isSystemSleeping,
+                      !self.isPopoverOpen,
+                      !self.isWriteBusy,
+                      self.switchingTargetSim == nil,
+                      !Task.isCancelled else {
+                    return
+                }
+
+                var mergedSnap = self.mergeSameCellIdleRadio(
+                    snapshot: parsed.snapshot,
+                    cellIdentity: parsed.radioCellIdentity
+                )
+                mergedSnap.downloadMbps = nil
+                mergedSnap.uploadMbps = nil
+
+                let now = self.nowProvider()
+                self.ledgerStore.ingestReading(
+                    sim: mergedSnap.activeSim,
+                    iccid: parsed.simIccid,
+                    modemMainState: parsed.modemMainState,
+                    isSwitchingSim: false,
+                    rxBytes: parsed.rxBytes,
+                    txBytes: parsed.txBytes,
+                    monthlyTimeSeconds: parsed.monthlyTimeSeconds,
+                    now: now
+                )
+
+                self.consecutiveBackgroundFailures = 0
+                self.isForeignGatewayInCurrentEpoch = false
+                self.hasPollFailedInCurrentEpoch = false
+                if !self.isOnline {
+                    self.isOnline = true
+                }
+                if !self.isOnTargetNetwork {
+                    self.isOnTargetNetwork = true
+                }
+                if self.snapshot != mergedSnap {
+                    self.snapshot = mergedSnap
+                }
+                self.lastRawStations = parsed.rawStations
+                self.lastUserIpAddr = parsed.userIpAddr
+
+                self.defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+                if let encoded = try? JSONEncoder().encode(mergedSnap) {
+                    self.defaults.set(encoded, forKey: Keys.cachedSnapshot)
+                    self.defaults.set(ip, forKey: Keys.cachedSnapshotIP)
+                }
+
+                if self.ledgerStore.hasPendingDropConfirmation(for: mergedSnap.activeSim) {
+                    self.scheduleBackgroundDropConfirmationIfNeeded()
+                }
+            } catch {
+                let isCancelled = Task.isCancelled
+                    || (error is CancellationError)
+                    || ((error as? URLError)?.code == .cancelled)
+                guard epoch == self.sessionEpoch,
+                      ip == self.gatewayIP,
+                      !self.isPopoverOpen,
+                      !isCancelled else {
+                    return
+                }
+
+                switch error {
+                case RouterClientError.notF50Pro,
+                     RouterClientError.redirectBlocked,
+                     RouterClientError.httpStatus,
+                     RouterClientError.invalidGatewayIP:
+                    self.isForeignGatewayInCurrentEpoch = true
+                    self.hasPollFailedInCurrentEpoch = true
+                    self.isOnline = false
+                    self.lastActiveCellRadio = nil
+                    self.disarmBackgroundSampling(cancelInFlight: false)
+                default:
+                    self.consecutiveBackgroundFailures += 1
+                    if self.consecutiveBackgroundFailures >= 2 {
+                        self.hasPollFailedInCurrentEpoch = true
+                        self.isOnline = false
+                        self.lastActiveCellRadio = nil
+                    }
+                }
+            }
+        }
+        backgroundSampleInFlightTask = task
+        await task.value
+        if backgroundSampleInFlightTask == task {
+            backgroundSampleInFlightTask = nil
         }
     }
 
     public func popoverDidOpen() {
         guard !isPopoverOpen else { return }
         isPopoverOpen = true
+        disarmBackgroundSampling(cancelInFlight: true)
         lastSyncedSmsEpoch = nil
         syncLaunchAtLoginFromSystem()
         isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
 
+        if var snap = snapshot, (snap.downloadMbps != nil || snap.uploadMbps != nil) {
+            snap.downloadMbps = nil
+            snap.uploadMbps = nil
+            snapshot = snap
+        }
         if !isOnline {
-            if snapshot != nil {
-                var snap = snapshot
-                snap?.downloadMbps = nil
-                snap?.uploadMbps = nil
-                snapshot = snap
-            }
             isInitialBootstrapPending = isOnTargetNetwork && snapshot != nil && !hasPollFailedInCurrentEpoch
             isConnecting = true
         } else {
@@ -510,7 +864,6 @@ public final class MiFiViewModel: ObservableObject {
         isConnecting = false
         isInitialBootstrapPending = false
         popoverCloseGeneration &+= 1
-        // Immediately stop ALL read loops and in-flight manual/tab read tasks (closed panel = strictly 0 new read requests!)
         pollLoopTask?.cancel()
         pollLoopTask = nil
         inFlightPollTask?.cancel()
@@ -518,6 +871,16 @@ public final class MiFiViewModel: ObservableObject {
         inFlightPollIncludesDetails = false
         activeTabDetailTask?.cancel()
         activeTabDetailTask = nil
+
+        if var snap = snapshot, (snap.downloadMbps != nil || snap.uploadMbps != nil) {
+            snap.downloadMbps = nil
+            snap.uploadMbps = nil
+            snapshot = snap
+        }
+        reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
+        if ledgerStore.hasPendingDropConfirmation(for: snapshot?.activeSim) {
+            scheduleBackgroundDropConfirmationIfNeeded()
+        }
     }
 
     private func startOpenPopoverPolling() {
@@ -628,9 +991,24 @@ public final class MiFiViewModel: ObservableObject {
                 cellIdentity: parsed.result.radioCellIdentity
             )
 
+            // Update local anti-reset traffic ledger before publishing `snapshot`
+            let now = nowProvider()
+            ledgerStore.ingestReading(
+                sim: mergedSnap.activeSim,
+                iccid: parsed.result.simIccid,
+                modemMainState: parsed.result.modemMainState,
+                isSwitchingSim: switchingTargetSim != nil,
+                rxBytes: parsed.result.rxBytes,
+                txBytes: parsed.result.txBytes,
+                monthlyTimeSeconds: parsed.result.monthlyTimeSeconds,
+                now: now
+            )
+
             isConnecting = false
             isInitialBootstrapPending = false
             hasPollFailedInCurrentEpoch = false
+            isForeignGatewayInCurrentEpoch = false
+            consecutiveBackgroundFailures = 0
             isOnline = true
             isOnTargetNetwork = true
             snapshot = mergedSnap
@@ -643,17 +1021,9 @@ public final class MiFiViewModel: ObservableObject {
                 defaults.set(encoded, forKey: Keys.cachedSnapshot)
                 defaults.set(ip, forKey: Keys.cachedSnapshotIP)
             }
-
-            // Update local anti-reset traffic ledger
-            ledgerStore.ingestReading(
-                sim: mergedSnap.activeSim,
-                iccid: parsed.result.simIccid,
-                modemMainState: parsed.result.modemMainState,
-                isSwitchingSim: switchingTargetSim != nil,
-                rxBytes: parsed.result.rxBytes,
-                txBytes: parsed.result.txBytes,
-                monthlyTimeSeconds: parsed.result.monthlyTimeSeconds
-            )
+            if !isPopoverOpen {
+                reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
+            }
 
             await syncPollDetails(
                 ip: ip,
@@ -799,6 +1169,8 @@ public final class MiFiViewModel: ObservableObject {
         isConnecting = false
         isInitialBootstrapPending = false
         hasPollFailedInCurrentEpoch = false
+        isForeignGatewayInCurrentEpoch = false
+        consecutiveBackgroundFailures = 0
         snapshot = nil
         onlineDevices = []
         blockedDevices = []
@@ -1232,18 +1604,22 @@ public final class MiFiViewModel: ObservableObject {
     public func trafficSummary(for card: SimCardOption?) -> SimTrafficSummary {
         let target = card ?? preferredQuotaSim
         let liveRaw = validOnlineRawBytes(for: target)
-        return ledgerStore.summary(for: target, liveDeviceRawBytes: liveRaw)
+        return ledgerStore.summary(for: target, liveDeviceRawBytes: liveRaw, now: nowProvider())
+    }
+
+    public var totalTodayTrafficUsedGB: Double {
+        ledgerStore.totalTodayUsedGB(supportedCards: supportedCards, now: nowProvider())
     }
 
     public var totalTrafficUsedGB: Double {
-        ledgerStore.totalCurrentCycleUsedGB(supportedCards: supportedCards)
+        ledgerStore.totalCurrentMonthUsedGB(supportedCards: supportedCards, now: nowProvider())
     }
 
     public func saveLocalQuota(for card: SimCardOption, quotaGB: Double, resetDay: Int) {
         let clampedDay = min(28, max(1, resetDay))
         let clampedQuota = quotaGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, quotaGB)) : 0
         let cleanQuota = (clampedQuota * 10).rounded() / 10
-        ledgerStore.saveQuota(for: card, quotaGB: cleanQuota, resetDay: clampedDay)
+        ledgerStore.saveQuota(for: card, quotaGB: cleanQuota, resetDay: clampedDay, now: nowProvider())
         objectWillChange.send()
         if cleanQuota > 0 {
             let qText = abs(cleanQuota.rounded() - cleanQuota) < 0.001
@@ -1262,7 +1638,8 @@ public final class MiFiViewModel: ObservableObject {
             for: card,
             usedGB: cleanUsed,
             currentOnlineRawBytes: validOnlineRawBytes(for: card),
-            isCurrentlyActiveCard: isActive
+            isCurrentlyActiveCard: isActive,
+            now: nowProvider()
         )
         objectWillChange.send()
         showToast(String(format: "已将 %@ 本月已用校准为 %.2f GB", card.shortTitle, cleanUsed))
@@ -1273,7 +1650,8 @@ public final class MiFiViewModel: ObservableObject {
         ledgerStore.resetUsage(
             for: card,
             currentOnlineRawBytes: validOnlineRawBytes(for: card),
-            isCurrentlyActiveCard: isActive
+            isCurrentlyActiveCard: isActive,
+            now: nowProvider()
         )
         objectWillChange.send()
         showToast("已归零 \(card.shortTitle) 本地流量统计")
@@ -1302,6 +1680,7 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         isWriteBusy = true
+        cancelActiveBackgroundSampleRequests()
         extendGracePeriod(seconds: 30.0)
         defer {
             isWriteBusy = false
@@ -1402,6 +1781,7 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         isWriteBusy = true
+        cancelActiveBackgroundSampleRequests()
         extendGracePeriod(seconds: 45.0)
         defer {
             isWriteBusy = false
@@ -1692,6 +2072,7 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         isWriteBusy = true
+        cancelActiveBackgroundSampleRequests()
         switchingTargetSim = target
         lastActiveCellRadio = nil
         extendGracePeriod(seconds: 60.0)

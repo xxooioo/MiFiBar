@@ -2406,4 +2406,331 @@ struct MiFiBarCoreTests {
         #expect(vm.isWriteLocked == false)
         #expect(creds.readPassword(for: "192.168.0.1") == "new_password")
     }
+
+    @Test("Orthogonal cycle/month/day ledger, custom resetDay=15 decoupling, NVRAM trap guard, timezone & legacy v1.0.6 decode")
+    func orthogonalCycleMonthDayLedgerAndRedTeamBoundaries() throws {
+        let suiteName = "com.mifibar.tests.orthogonalLedger.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        var calUTC8 = Calendar(identifier: .gregorian)
+        calUTC8.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let giB: UInt64 = 1_073_741_824
+        let iccid1 = "89860300000000000101"
+        let iccid2 = "89860100000000000202"
+        let cards: [SimCardOption] = [.sim1, .sim2, .esimCT, .esimCU]
+
+        let nov20 = calUTC8.date(from: DateComponents(year: 2026, month: 11, day: 20, hour: 12, minute: 0, second: 0))!
+        let nov30PreMidnight = calUTC8.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 23, minute: 59, second: 55))!
+        let dec1PostMidnight = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 0, minute: 0, second: 2))!
+        let dec5Morning = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 9, minute: 0, second: 0))!
+        let dec5Afternoon = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 16, minute: 0, second: 0))!
+        let dec5Night = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 21, minute: 0, second: 0))!
+        let dec6Morning = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 9, minute: 0, second: 30))!
+        let dec6MorningPoll2 = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 9, minute: 0, second: 33))!
+        let dec6NoonPoll1 = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 12, minute: 5, second: 0))!
+        let dec6NoonPoll2 = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 12, minute: 5, second: 3))!
+        let dec14PreMidnight = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 23, minute: 59, second: 55))!
+        let dec15PostMidnight = calUTC8.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 0, minute: 0, second: 2))!
+
+        let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: calUTC8)
+
+        // 1. SIM2 has custom `resetDay = 15`: accumulates 20 GiB in Nov (Nov 20..30)
+        store.saveQuota(for: .sim2, quotaGB: 100, resetDay: 15, now: nov20)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid2, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 20 * giB, txBytes: 0, monthlyTimeSeconds: 10_000, now: nov20
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid2, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 25 * giB, txBytes: 0, monthlyTimeSeconds: 50_000, now: nov30PreMidnight
+        )
+        #expect(abs(store.summary(for: .sim2, now: nov30PreMidnight).usedGB - 25.0) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: nov30PreMidnight) - 25.0) < 0.001)
+
+        // 2. Cross Dec 1 00:00 (`23:59:55 -> 00:00:02`, `+0.25 GiB`):
+        //    - SIM2 `本卡流量` (`resetDay = 15`) continues its Nov 15..Dec 14 cycle (`25.25 GiB`)!
+        //    - `本月合计` (`1st 00:00`) & `今日合计` (`00:00`) cleanly reset to `0.25 GiB` (zero Nov carryover!).
+        store.ingestReading(
+            sim: .sim2, iccid: iccid2, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 25 * giB + (giB / 4), txBytes: 0, monthlyTimeSeconds: 50_007, now: dec1PostMidnight
+        )
+        #expect(abs(store.summary(for: .sim2, now: dec1PostMidnight).usedGB - 25.25) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec1PostMidnight) - 0.25) < 0.001)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec1PostMidnight) - 0.25) < 0.001)
+
+        // 3. Multi-card `今日合计` & `本月合计` on Dec 5 across SIM1 (`+0.75 GiB`) + Telecom eSIM (`+0.50 GiB`) = `1.25 GiB` today
+        store.ingestReading(
+            sim: .sim1, iccid: iccid1, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 26 * giB, txBytes: 0, monthlyTimeSeconds: 60_000, now: dec5Morning
+        )
+        store.ingestReading(
+            sim: .sim1, iccid: iccid1, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 26 * giB + 3 * (giB / 4), txBytes: 0, monthlyTimeSeconds: 70_000, now: dec5Afternoon
+        )
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 26 * giB + 3 * (giB / 4), txBytes: 0, monthlyTimeSeconds: 70_100, now: dec5Afternoon
+        )
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 27 * giB + (giB / 4), txBytes: 0, monthlyTimeSeconds: 72_000, now: dec5Night
+        )
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec5Night) - 1.25) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec5Night) - 1.50) < 0.001)
+
+        // 4. Red-team Counterexample 1C: uncheckpointed reset + 0.5 GiB at Dec 5 23:00 (`330s` NVRAM time) observed on Dec 6 09:00
+        //    must NOT falsely credit Dec 5's `0.5 GiB` into Dec 6's `今日合计`, whereas a same-day reboot on Dec 6 noon DOES credit!
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 330, now: dec6Morning
+        )
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 333, now: dec6MorningPoll2
+        )
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec6MorningPoll2) - 2.00) < 0.001)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6MorningPoll2) - 0.00) < 0.001)
+
+        // Same-day zero-start reboot on Dec 6 (`prevSampleAt == dec6MorningPoll2 >= Dec 6 00:00`, `+0.50 GiB` in `60s`) -> credited to Dec 6!
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 60, now: dec6NoonPoll1
+        )
+        store.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 63, now: dec6NoonPoll2
+        )
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 2.50) < 0.001)
+
+        // 5. Calibration vs Reset: calibrating monthly usage (`1.00 -> 5.20` AND `5.20 -> 4.80`) keeps today's `0.50 GiB` untouched!
+        store.calibrateUsage(for: .esimCT, usedGB: 5.20, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
+        store.calibrateUsage(for: .esimCT, usedGB: 4.80, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
+        store.calibrateUsage(for: .esimCT, usedGB: 0.20, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.20) < 0.001)
+        store.resetUsage(for: .esimCT, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(store.summary(for: .esimCT, now: dec6NoonPoll2).usedBytes == 0)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.00) < 0.001)
+
+        // 6. Cross Dec 15 00:00 (`SIM2` `resetDay = 15`): SIM2 `本卡流量` resets to `0.25 GiB`, while `本月合计` retains Dec 1..14 usage!
+        store.ingestReading(
+            sim: .sim2, iccid: iccid2, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 1000, now: dec14PreMidnight
+        )
+        let monthBefore15 = store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec14PreMidnight)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid2, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB + (giB / 4), txBytes: 0, monthlyTimeSeconds: 1007, now: dec15PostMidnight
+        )
+        #expect(abs(store.summary(for: .sim2, now: dec15PostMidnight).usedGB - 0.25) < 0.001)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec15PostMidnight) - 0.25) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec15PostMidnight) - (monthBefore15 + 0.25)) < 0.001)
+
+        // 7. Westbound timezone travel (`UTC+8 -> UTC+7` on Dec 15 morning) preserves `0.25 GiB` without false rollover wipe!
+        var calUTC7 = Calendar(identifier: .gregorian)
+        calUTC7.timeZone = TimeZone(secondsFromGMT: 7 * 3600)!
+        let dec15MorningUTC7 = calUTC7.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 10, minute: 0, second: 0))!
+        let storeUTC7 = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: calUTC7)
+        #expect(abs(storeUTC7.summary(for: .sim2, now: dec15MorningUTC7).usedGB - 0.25) < 0.001)
+        #expect(abs(storeUTC7.totalTodayUsedGB(supportedCards: cards, now: dec15MorningUTC7) - 0.25) < 0.001)
+
+        // 8. Legacy v1.0.6 JSON without `monthlyUsedBytes` / `storedCycleKey` / `storedDayKey` decodes & preserves monthly total
+        let cardKey = TrafficLedgerStore.canonicalCardKey(sim: .sim1, iccid: iccid1)!
+        let cycleStart = store.billingCycleStart(for: dec5Morning, resetDay: 1)
+        let legacyJSON = """
+        {
+          "lastObservedCardKey": "\(cardKey)",
+          "lastActiveSimRaw": "11",
+          "slotToCardKey": {"11": "\(cardKey)"},
+          "records": {
+            "\(cardKey)": {
+              "cardKey": "\(cardKey)",
+              "simOptionRaw": "11",
+              "usedBytes": \(12 * giB),
+              "lastRawBytes": \(12 * giB),
+              "lastRawTime": 50000,
+              "lastSampleAt": \(dec5Morning.timeIntervalSinceReferenceDate),
+              "quotaGB": 130,
+              "resetDay": 1,
+              "storedCycleStart": \(cycleStart.timeIntervalSinceReferenceDate),
+              "pendingDropCount": 0,
+              "needsReanchor": false
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        defs.set(legacyJSON, forKey: "legacyLedger")
+        let upgradedStore = TrafficLedgerStore(defaults: defs, storageKey: "legacyLedger", calendar: calUTC8)
+        #expect(abs(upgradedStore.totalCurrentMonthUsedGB(supportedCards: cards, now: dec5Afternoon) - 12.0) < 0.001)
+        #expect(abs(upgradedStore.totalTodayUsedGB(supportedCards: cards, now: dec5Afternoon) - 0.0) < 0.001)
+
+        upgradedStore.ingestReading(
+            sim: .sim1, iccid: iccid1, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 12 * giB + (giB / 2), txBytes: 0, monthlyTimeSeconds: 51_000, now: dec5Afternoon
+        )
+        #expect(abs(upgradedStore.totalCurrentMonthUsedGB(supportedCards: cards, now: dec5Afternoon) - 12.5) < 0.001)
+        #expect(abs(upgradedStore.totalTodayUsedGB(supportedCards: cards, now: dec5Afternoon) - 0.5) < 0.001)
+    }
+
+    @Test("Background overview sampling: 23:59:55/00:00:02 boundary pair, 2-poll reboot confirm, 0 detail GETs & foreign 192.168.0.1 latch")
+    @MainActor
+    func backgroundSamplingMidnightPairRebootConfirmAndForeignRouterLatch() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let giB: UInt64 = 1_073_741_824
+
+        // 1. Verify exact `23:59:55` -> `00:00:02` -> next `23:59:55` boundary date progression
+        let afternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 16, minute: 30, second: 0))!
+        let b1 = MiFiViewModel.nextMidnightBoundarySampleDate(after: afternoon, calendar: cal)
+        #expect(cal.dateComponents([.day, .hour, .minute, .second], from: b1) == DateComponents(day: 5, hour: 23, minute: 59, second: 55))
+        let b2 = MiFiViewModel.nextMidnightBoundarySampleDate(after: b1.addingTimeInterval(0.5), calendar: cal)
+        #expect(cal.dateComponents([.day, .hour, .minute, .second], from: b2) == DateComponents(day: 6, hour: 0, minute: 0, second: 2))
+        let b3 = MiFiViewModel.nextMidnightBoundarySampleDate(after: b2.addingTimeInterval(0.5), calendar: cal)
+        #expect(cal.dateComponents([.day, .hour, .minute, .second], from: b3) == DateComponents(day: 6, hour: 23, minute: 59, second: 55))
+
+        let suiteName = "com.mifibar.tests.bgSampling.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        final class BgStateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var now: Date
+            var rxBytes: UInt64
+            var monthlyTime: UInt64
+            var modelName: String = "MU3356"
+            var reachable: Bool = true
+            var overviewHits: Int = 0
+            var detailHits: Int = 0
+
+            init(now: Date, rxBytes: UInt64, monthlyTime: UInt64) {
+                self.now = now
+                self.rxBytes = rxBytes
+                self.monthlyTime = monthlyTime
+            }
+
+            func withState<T>(_ body: (BgStateBox) -> T) -> T {
+                lock.withLock { body(self) }
+            }
+        }
+
+        let startAt = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 10, minute: 0, second: 0))!
+        let state = BgStateBox(now: startAt, rxBytes: 10 * giB, monthlyTime: 20_000)
+
+        let transport = MockTransport()
+        transport.handler = { req in
+            let q = req.url?.query ?? ""
+            if q.contains("network_information") {
+                return state.withState { s in
+                    s.overviewHits += 1
+                    return (200, """
+                    {
+                      "model_name":"\(s.modelName)","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28",
+                      "sim_slot":"11","sim_iccid":"89860300000000000999","mc_modem_main_state":"modem_init_complete",
+                      "network_type":"5G","ppp_status":"ipv4_connected","network_signalbar":"4",
+                      "flux_realtime_rx_thrpt":5000000,"flux_realtime_tx_thrpt":1000000,
+                      "flux_monthly_rx_bytes":\(s.rxBytes),"flux_monthly_tx_bytes":0,"flux_monthly_time":\(s.monthlyTime)
+                    }
+                    """)
+                }
+            }
+            if q.contains("hostNameList") || q.contains("queryDeviceAccessControlList") || q.contains("sms_data_total") {
+                state.withState { $0.detailHits += 1 }
+            }
+            return (200, "{}")
+        }
+
+        let creds = InMemoryCredentialStore()
+        let monitor = GatewayRouteMonitor(
+            routerIPsOverride: { state.withState { $0.reachable ? ["192.168.0.1"] : ["192.168.31.1"] } },
+            reachableOverride: { ip in state.withState { $0.reachable && ip == "192.168.0.1" } }
+        )
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: creds,
+            routerClient: RouterClient(transport: transport, credentials: creds),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal),
+            routeMonitor: monitor,
+            backgroundSampling: BackgroundSamplingConfig(
+                isEnabled: true,
+                periodicInterval: 60.0,
+                periodicLeewaySeconds: 1,
+                settleDelayNanoseconds: 15_000_000,
+                dropConfirmDelayNanoseconds: 15_000_000
+            ),
+            nowProvider: { state.withState { $0.now } }
+        )
+        vm.startMonitoring()
+
+        // 2. Unconfigured fresh install sends 0 background packets before first user interaction
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(state.withState { $0.overviewHits } == 0)
+
+        // 3. First foreground refresh establishes history (`10 GiB`); background sampling then runs with 0 detail GETs & cleared speeds
+        await vm.refreshNow()
+        let hitsAfterInit = state.withState { $0.overviewHits }
+        let detailsAfterInit = state.withState { $0.detailHits }
+
+        // Simulate `23:59:55` (+1.5 GiB) -> `00:00:02` (+0.25 GiB) background midnight pair while popover stays closed!
+        let preMidnight = cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 23, minute: 59, second: 55))!
+        state.withState {
+            $0.now = preMidnight
+            $0.rxBytes = 11 * giB + (giB / 2)
+            $0.monthlyTime = 30_000
+        }
+        await vm.performBackgroundTrafficSample()
+        #expect(vm.snapshot?.downloadMbps == nil)
+        #expect(vm.snapshot?.uploadMbps == nil)
+        #expect(state.withState { $0.detailHits } == detailsAfterInit)
+        #expect(abs(vm.totalTodayTrafficUsedGB - 1.50) < 0.001)
+        #expect(abs(vm.totalTrafficUsedGB - 11.50) < 0.001)
+
+        let postMidnight = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 0, minute: 0, second: 2))!
+        state.withState {
+            $0.now = postMidnight
+            $0.rxBytes = 11 * giB + 3 * (giB / 4)
+            $0.monthlyTime = 30_007
+        }
+        await vm.performBackgroundTrafficSample()
+        #expect(abs(vm.totalTodayTrafficUsedGB - 0.25) < 0.001)
+        #expect(abs(vm.totalTrafficUsedGB - 11.75) < 0.001)
+
+        // 4. Router power-loss reboot while closed (`0.50 GiB`, `120s`) automatically triggers 2nd confirmation sample!
+        let morningReboot = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 9, minute: 0, second: 0))!
+        state.withState {
+            $0.now = morningReboot
+            $0.rxBytes = giB / 2
+            $0.monthlyTime = 120
+        }
+        await vm.performBackgroundTrafficSample()
+        state.withState {
+            $0.now = morningReboot.addingTimeInterval(3)
+            $0.monthlyTime = 123
+        }
+        try await waitUntil { abs(vm.totalTodayTrafficUsedGB - 0.75) < 0.001 }
+        #expect(abs(vm.totalTodayTrafficUsedGB - 0.75) < 0.001)
+        #expect(abs(vm.totalTrafficUsedGB - 12.25) < 0.001)
+        #expect(state.withState { $0.overviewHits } > hitsAfterInit)
+
+        // 5. Foreign `192.168.0.1` home router (`model_name != MU3356`) latches after 1 probe and stops further background polls!
+        state.withState { $0.reachable = false }
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.isOnTargetNetwork == false }
+
+        state.withState {
+            $0.modelName = "TP-LINK"
+            $0.reachable = true
+        }
+        let hitsBeforeForeign = state.withState { $0.overviewHits }
+        monitor.onNetworkChange?()
+        try await waitUntil { vm.hasPollFailedInCurrentEpoch == true }
+        let hitsAfterLatch = state.withState { $0.overviewHits }
+        #expect(hitsAfterLatch == hitsBeforeForeign + 1)
+
+        // Subsequent background sample calls are silenced while on the same foreign gateway epoch
+        await vm.performBackgroundTrafficSample()
+        #expect(state.withState { $0.overviewHits } == hitsAfterLatch)
+    }
 }

@@ -333,10 +333,12 @@ public struct SmsItem: Identifiable, Equatable, Sendable {
 public struct SimTrafficSummary: Equatable, Sendable {
     public var cardLabel: String
     public var usedBytes: UInt64
+    public var dailyUsedBytes: UInt64
     public var deviceCounterBytes: UInt64
     public var quotaGB: Double
     public var resetDay: Int
     public var usedGB: Double
+    public var dailyUsedGB: Double
     public var deviceCounterGB: Double
     public var remainingGB: Double
     public var progressFraction: Double
@@ -347,19 +349,23 @@ public struct SimTrafficSummary: Equatable, Sendable {
     public init(
         cardLabel: String,
         usedBytes: UInt64,
+        dailyUsedBytes: UInt64 = 0,
         deviceCounterBytes: UInt64,
         quotaGB: Double,
         resetDay: Int
     ) {
         self.cardLabel = cardLabel
         self.usedBytes = usedBytes
+        self.dailyUsedBytes = dailyUsedBytes
         self.deviceCounterBytes = deviceCounterBytes
         self.quotaGB = quotaGB.isFinite ? min(1_048_576.0, max(0, quotaGB)) : 0
         self.resetDay = min(28, max(1, resetDay))
 
         let used = Double(usedBytes) / Self.bytesPerGiB
+        let dailyUsed = Double(dailyUsedBytes) / Self.bytesPerGiB
         let devUsed = Double(deviceCounterBytes) / Self.bytesPerGiB
         self.usedGB = used
+        self.dailyUsedGB = dailyUsed
         self.deviceCounterGB = devUsed
 
         if self.quotaGB > 0 {
