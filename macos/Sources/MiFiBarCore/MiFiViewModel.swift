@@ -155,8 +155,12 @@ private final class NotificationTokenBag {
 public final class MiFiViewModel: ObservableObject {
     /// Factory default LAN management IP on ZTE F50 Pro (`MU3356`).
     public static let defaultGatewayIP = "192.168.0.1"
-    /// Interval between silent background update checks when `autoCheckUpdates` is enabled (12 hours).
-    public static let autoUpdateCheckInterval: TimeInterval = 12 * 3600
+    /// Interval between periodic silent background update checks when `autoCheckUpdates` is enabled (24 hours).
+    public static let autoUpdateCheckInterval: TimeInterval = 24 * 3600
+    /// Default duration for transient bottom toast notifications.
+    public static let defaultToastDuration: TimeInterval = 2.6
+    /// Duration for actionable or warning bottom toast notifications (e.g. missing password prompt).
+    public static let actionToastDuration: TimeInterval = 3.0
 
     // MARK: - Published Preferences
     @Published public var appearance: AppAppearance
@@ -205,6 +209,7 @@ public final class MiFiViewModel: ObservableObject {
     @Published public var switchingTargetSim: SimCardOption?
     @Published public var toastText: String?
     @Published public var toastShowsOpenSettings: Bool = false
+    public private(set) var lastToastDurationSeconds: TimeInterval = 0
     @Published public var connectionFeedbackText: String?
     @Published public var connectionFeedbackIsError: Bool = false
     @Published public private(set) var updateState: AppUpdateState = .idle
@@ -284,6 +289,7 @@ public final class MiFiViewModel: ObservableObject {
     private var updateActionTask: Task<Void, Never>?
     private var autoUpdateCheckTask: Task<Void, Never>?
     private var periodicUpdateLoopTask: Task<Void, Never>?
+    private var hasCompletedLaunchUpdateCheck: Bool = false
     private var lastSilentUpdateFailureAt: Date?
     private var graceDeadline: Date = .distantPast
     @Published private var isInGracePeriod: Bool = false
@@ -1124,13 +1130,14 @@ public final class MiFiViewModel: ObservableObject {
             }
         } else {
             // Keep online device count fresh from overview's `station_list` without extra requests
+            let activeBlockedMacs = aclMode == "2" ? Set(blockedDevices.map(\.wireMac)) : Set<String>()
             onlineDevices = TelemetryParser.parseConnectedDevices(
                 stations: rawStations,
                 hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
                 userIpAddr: userIpAddr,
                 localIPv4s: localId.ipv4Addresses,
                 localMacsLower: localId.macAddressesLower
-            )
+            ).filter { $0.isSelf || !activeBlockedMacs.contains($0.wireMac) }
         }
 
         guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
@@ -1465,8 +1472,9 @@ public final class MiFiViewModel: ObservableObject {
         toastDismissTask?.cancel()
         toastShowsOpenSettings = openSettingsAction
         toastText = message
-        let seconds = durationSeconds ?? (openSettingsAction ? 4.5 : 2.8)
-        let ns = UInt64(max(1.0, seconds) * 1_000_000_000)
+        let seconds = max(1.0, durationSeconds ?? (openSettingsAction ? Self.actionToastDuration : Self.defaultToastDuration))
+        lastToastDurationSeconds = seconds
+        let ns = UInt64(seconds * 1_000_000_000)
         toastDismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: ns)
             guard !Task.isCancelled else { return }
@@ -1857,9 +1865,9 @@ public final class MiFiViewModel: ObservableObject {
         case RouterClientError.badPassword, RouterClientError.badPasswordRepeated:
             showToast("密码已修改，请在设置中更新", openSettingsAction: !isSettingsOpen)
         case RouterClientError.duplicateUser:
-            showToast("网页后台正在登录使用中，请退出网页后再操作", durationSeconds: 3.8)
+            showToast("网页后台正在登录使用中，请退出网页后再操作", durationSeconds: Self.actionToastDuration)
         case RouterClientError.simSlotEmpty, RouterClientError.simPinRequired:
-            showToast(msg, durationSeconds: 4.0)
+            showToast(msg, durationSeconds: Self.actionToastDuration)
         default:
             showToast(msg)
         }
@@ -2215,8 +2223,8 @@ public final class MiFiViewModel: ObservableObject {
         autoUpdateCheckTask != nil
     }
 
-    /// Performs a silent background update check if `autoCheckUpdates` is ON and >= 12h have elapsed
-    /// since the last successful check. Network errors are ignored silently without alerting the user.
+    /// Performs a silent background update check on app launch (once per app process) and whenever >= 24h have elapsed
+    /// since the last successful check while `autoCheckUpdates` is ON. Network errors are ignored silently without alerting the user.
     public func triggerAutoUpdateCheckIfDue() {
         guard autoCheckUpdates, autoUpdateCheckTask == nil else { return }
 
@@ -2229,7 +2237,9 @@ public final class MiFiViewModel: ObservableObject {
 
         let now = nowProvider()
         let lastChecked = defaults.double(forKey: Keys.lastUpdateCheckTimestamp)
-        if lastChecked > 0, (now.timeIntervalSince1970 - lastChecked) < Self.autoUpdateCheckInterval {
+        if hasCompletedLaunchUpdateCheck,
+           lastChecked > 0,
+           (now.timeIntervalSince1970 - lastChecked) < Self.autoUpdateCheckInterval {
             return
         }
         if let lastFail = lastSilentUpdateFailureAt, now.timeIntervalSince(lastFail) < 60 {
@@ -2243,6 +2253,7 @@ public final class MiFiViewModel: ObservableObject {
             do {
                 let candidate = try await updater.checkForUpdates()
                 guard !Task.isCancelled else { return }
+                self.hasCompletedLaunchUpdateCheck = true
                 self.lastSilentUpdateFailureAt = nil
                 self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                 if let release = candidate {
@@ -2274,11 +2285,13 @@ public final class MiFiViewModel: ObservableObject {
             do {
                 if let release = try await updater.checkForUpdates() {
                     guard !Task.isCancelled else { return }
+                    self.hasCompletedLaunchUpdateCheck = true
                     self.lastSilentUpdateFailureAt = nil
                     self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .available(release)
                 } else {
                     guard !Task.isCancelled else { return }
+                    self.hasCompletedLaunchUpdateCheck = true
                     self.lastSilentUpdateFailureAt = nil
                     self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .upToDate(checkedVersion: updater.currentVersion)

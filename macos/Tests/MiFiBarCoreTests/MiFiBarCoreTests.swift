@@ -724,6 +724,25 @@ struct MiFiBarCoreTests {
         #expect(unblockPost?.body.contains("AclMode=2") == true)
         #expect(unblockPost?.body.contains("BlackMacList=&") == true || unblockPost?.body.hasSuffix("BlackMacList=") == true)
 
+        // 2b. If `station_list` briefly retains a newly blocked non-self MAC while `AclMode == "2"`, `fetchDevicesAndAcl` filters it out of `online` immediately (while preserving `isSelf`)
+        currentBlackMac = "a0:ee:1a:e7:99:93;"
+        currentBlackName = "iphone-11;"
+        let staleStations: [RawStationEntry] = [
+            RawStationEntry(mac_addr: FlexibleScalar("02:00:5e:10:00:01"), hostname: FlexibleScalar("MacBook"), ip_addr: FlexibleScalar("192.168.8.16")),
+            RawStationEntry(mac_addr: FlexibleScalar("A0:EE:1A:E7:99:93"), hostname: FlexibleScalar("iphone-11"), ip_addr: FlexibleScalar("192.168.8.187"))
+        ]
+        let devAndAcl = try await client.fetchDevicesAndAcl(
+            ip: "192.168.8.1",
+            rawStations: staleStations,
+            userIpAddr: "192.168.8.16",
+            localIdentity: LocalNetworkIdentity(ipv4Addresses: ["192.168.8.16"], macAddressesLower: ["02:00:5e:10:00:01"])
+        )
+        #expect(devAndAcl.online.map(\.wireMac) == ["02:00:5e:10:00:01"])
+        #expect(devAndAcl.blocked.map(\.wireMac) == ["a0:ee:1a:e7:99:93"])
+        #expect(devAndAcl.blocked.first?.name == "iphone-11")
+        currentBlackMac = ""
+        currentBlackName = ""
+
         // 3. Self-device block rejected inside core service
         let selfDev = ConnectedDevice(
             id: "02:00:5e:10:00:01", displayMac: "02:00:5E:10:00:01", wireMac: "02:00:5e:10:00:01",
@@ -891,15 +910,19 @@ struct MiFiBarCoreTests {
         #expect(vm.connectionFeedbackText == "后台管理密码错误（剩余 4 次尝试机会）")
         #expect(vm.toastText == nil)
 
-        // 1b. Missing password on write triggers bottom toast with `toastShowsOpenSettings == true`, and opening Settings auto-clears it
+        // 1b. Missing password on write triggers 3.0s bottom toast with `toastShowsOpenSettings == true`, and opening Settings auto-clears it
         let missingDelOk = await vm.deleteSms(SmsItem(id: "1", number: "10001", body: "hi", displayTime: "12:00", rawDate: "", tag: .read, otpCode: nil))
         #expect(missingDelOk == false)
         #expect(vm.toastText == "请先填写后台管理密码")
         #expect(vm.toastShowsOpenSettings == true)
+        #expect(vm.lastToastDurationSeconds == 3.0)
         vm.isSettingsOpen = true
         #expect(vm.toastText == nil)
         #expect(vm.toastShowsOpenSettings == false)
         vm.isSettingsOpen = false
+        vm.showToast("已删除短信")
+        #expect(vm.lastToastDurationSeconds == 2.6)
+        vm.toastText = nil
 
         // 2. Repeated wrong password in `saveAndTestConnection` shows repeated-block message, still no `toastText`
         let repeatOk = await vm.saveAndTestConnection(gatewayIP: "192.168.8.1", password: "wrong_pwd")
@@ -1959,9 +1982,9 @@ struct MiFiBarCoreTests {
         #expect(env.terminateCalledCount == 1)
     }
 
-    @Test("Auto-check updates defaults to OFF, throttles silent checks to 12 hours, ignores offline errors, and lights gear badge")
+    @Test("Auto-check updates defaults to OFF, checks once per app launch + every 24 hours, ignores offline errors, and lights gear badge")
     @MainActor
-    func autoCheckUpdates12HourThrottleSilentFailureAndBadgePromotion() async throws {
+    func autoCheckUpdatesLaunchAnd24HourThrottleSilentFailureAndBadgePromotion() async throws {
         final class CountingFeedTransport: UpdaterHTTPTransport, @unchecked Sendable {
             private let lock = NSLock()
             private(set) var requestCount: Int = 0
@@ -2076,7 +2099,7 @@ struct MiFiBarCoreTests {
         #expect(vm.updateState == .idle)
         #expect(vm.toastText == nil)
 
-        // 3. Coming online (> 60s after silent failure) and opening popover records 12h timestamp while staying `.idle` when up-to-date
+        // 3. Coming online (> 60s after silent failure) and opening popover records 24h timestamp while staying `.idle` when up-to-date
         clock.advance(65)
         feedTransport.mode = .upToDate
         vm.popoverDidOpen()
@@ -2086,8 +2109,8 @@ struct MiFiBarCoreTests {
         #expect(vm.updateState == .idle)
         #expect(vm.hasAvailableUpdateBadge == false)
 
-        // 4. Within 12h window (11h 59m later): opening popover makes 0 network requests
-        clock.advance(12 * 3600 - 60)
+        // 4. Within 24h window in the SAME app process (12h and 23h 59m later): opening popover makes 0 network requests
+        clock.advance(12 * 3600)
         feedTransport.mode = .available(tag: "v1.0.4")
         vm.popoverDidOpen()
         try await Task.sleep(nanoseconds: 25_000_000)
@@ -2095,13 +2118,44 @@ struct MiFiBarCoreTests {
         #expect(feedTransport.requestCount == 2)
         #expect(vm.hasAvailableUpdateBadge == false)
 
-        // 5. Once >= 12h has elapsed: silent check discovers v1.0.4 and lights gear badge while card stays in fixed slot
+        clock.advance(12 * 3600 - 60)
+        vm.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.popoverDidClose()
+        #expect(feedTransport.requestCount == 2)
+        #expect(vm.hasAvailableUpdateBadge == false)
+
+        // 5. Once >= 24h has elapsed in the same process: silent check discovers v1.0.4 and lights gear badge
         clock.advance(120)
         vm.popoverDidOpen()
         try await waitUntil { feedTransport.requestCount == 3 && !vm.isAutoUpdateCheckInFlight && vm.hasAvailableUpdateBadge }
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 3)
         #expect(vm.hasAvailableUpdateBadge == true)
+
+        // 5b. Launching a NEW app process (`vmRelaunch.startMonitoring()`) only 30 minutes later (< 24h!) still checks once on launch,
+        //     and subsequent `popoverDidOpen()` in that new process stays throttled for 24h.
+        clock.advance(30 * 60)
+        feedTransport.mode = .upToDate
+        let vmRelaunch = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: AppUpdater(sources: [source], transport: feedTransport, environment: FixedEnv()),
+            nowProvider: { clock.get() }
+        )
+        #expect(vmRelaunch.autoCheckUpdates == true)
+        vmRelaunch.startMonitoring()
+        try await waitUntil { feedTransport.requestCount == 4 && !vmRelaunch.isAutoUpdateCheckInFlight }
+        #expect(feedTransport.requestCount == 4)
+        clock.advance(3600)
+        vmRelaunch.popoverDidOpen()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vmRelaunch.popoverDidClose()
+        #expect(feedTransport.requestCount == 4)
+        vmRelaunch.setAutoCheckUpdates(false)
 
         // 6. Failed install on a discovered update keeps `hasAvailableUpdateBadge == true`
         await vm.installAvailableUpdate()

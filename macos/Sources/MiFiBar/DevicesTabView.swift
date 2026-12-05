@@ -72,7 +72,7 @@ struct DevicesTabView: View {
             }
 
             MagpieScrollView {
-                LazyVStack(spacing: 8) {
+                VStack(spacing: 8) {
                     if filterMode == .online {
                         if viewModel.onlineDevices.isEmpty {
                             emptyPlaceholder("暂无已接入设备")
@@ -83,6 +83,7 @@ struct DevicesTabView: View {
                                     locked: locked,
                                     aclBlocked: isWhitelistMode
                                 )
+                                .id("online:\(dev.id)")
                             }
                         }
                     } else {
@@ -94,10 +95,12 @@ struct DevicesTabView: View {
                                     dev: dev,
                                     locked: locked || isWhitelistMode
                                 )
+                                .id("blocked:\(dev.id)")
                             }
                         }
                     }
                 }
+                .id(filterMode)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
             }

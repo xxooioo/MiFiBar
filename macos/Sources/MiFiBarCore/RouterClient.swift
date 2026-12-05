@@ -298,14 +298,15 @@ public actor RouterClient {
         let (hData, aData) = try await (hostData, aclData)
         let hostMap = TelemetryParser.parseHostNameMap(data: hData)
         let acl = (try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aData)) ?? TelemetryParser.AclWireResponse()
+        let blocked = TelemetryParser.parseBlacklistEntries(acl: acl, hostNameOverrides: hostMap)
+        let activeBlockedMacs = acl.aclMode == "2" ? Set(blocked.map(\.wireMac)) : Set<String>()
         let online = TelemetryParser.parseConnectedDevices(
             stations: rawStations,
             hostNameOverrides: hostMap,
             userIpAddr: userIpAddr,
             localIPv4s: localIdentity.ipv4Addresses,
             localMacsLower: localIdentity.macAddressesLower
-        )
-        let blocked = TelemetryParser.parseBlacklistEntries(acl: acl, hostNameOverrides: hostMap)
+        ).filter { $0.isSelf || !activeBlockedMacs.contains($0.wireMac) }
         return (online, blocked, acl)
     }
 

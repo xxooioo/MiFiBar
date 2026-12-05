@@ -194,7 +194,7 @@ struct SmsTabView: View {
 
             // Overlay thin ScrollView for SMS list (0 layout width shift)
             MagpieScrollView {
-                LazyVStack(spacing: 8) {
+                VStack(spacing: 8) {
                     if viewModel.smsItems.isEmpty {
                         Text("暂无短信记录")
                             .font(.system(size: 12))
@@ -204,6 +204,7 @@ struct SmsTabView: View {
                     } else {
                         ForEach(viewModel.smsItems) { item in
                             smsCard(item: item, locked: locked)
+                                .id("sms:\(item.id):\(item.rawDate)")
                         }
                     }
                 }

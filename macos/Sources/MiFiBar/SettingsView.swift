@@ -1134,7 +1134,7 @@ struct SettingsView: View {
                     .accessibilityLabel("自动检查更新")
                 }
 
-                Text("开启后每 12 小时静默检查一次新版本")
+                Text("开启后在每次启动应用时及每 24 小时静默检查新版本")
                     .font(.system(size: 11))
                     .foregroundColor(theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
