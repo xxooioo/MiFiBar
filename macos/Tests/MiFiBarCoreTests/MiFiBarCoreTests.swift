@@ -2071,8 +2071,7 @@ struct MiFiBarCoreTests {
         vm.setAutoCheckUpdates(true)
         #expect(vm.autoCheckUpdates == true)
         #expect(defs.bool(forKey: "com.mifibar.pref.autoCheckUpdates") == true)
-        try await waitUntil { feedTransport.requestCount == 1 }
-        await Task.yield()
+        try await waitUntil { feedTransport.requestCount == 1 && !vm.isAutoUpdateCheckInFlight }
         #expect(feedTransport.requestCount == 1)
         #expect(vm.updateState == .idle)
         #expect(vm.toastText == nil)
@@ -2081,8 +2080,7 @@ struct MiFiBarCoreTests {
         clock.advance(65)
         feedTransport.mode = .upToDate
         vm.popoverDidOpen()
-        try await waitUntil { feedTransport.requestCount == 2 }
-        await Task.yield()
+        try await waitUntil { feedTransport.requestCount == 2 && !vm.isAutoUpdateCheckInFlight }
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 2)
         #expect(vm.updateState == .idle)
@@ -2100,7 +2098,7 @@ struct MiFiBarCoreTests {
         // 5. Once >= 12h has elapsed: silent check discovers v1.0.4 and lights gear badge while card stays in fixed slot
         clock.advance(120)
         vm.popoverDidOpen()
-        try await waitUntil { feedTransport.requestCount == 3 && vm.hasAvailableUpdateBadge }
+        try await waitUntil { feedTransport.requestCount == 3 && !vm.isAutoUpdateCheckInFlight && vm.hasAvailableUpdateBadge }
         vm.popoverDidClose()
         #expect(feedTransport.requestCount == 3)
         #expect(vm.hasAvailableUpdateBadge == true)

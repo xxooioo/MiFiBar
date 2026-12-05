@@ -2211,6 +2211,10 @@ public final class MiFiViewModel: ObservableObject {
         }
     }
 
+    var isAutoUpdateCheckInFlight: Bool {
+        autoUpdateCheckTask != nil
+    }
+
     /// Performs a silent background update check if `autoCheckUpdates` is ON and >= 12h have elapsed
     /// since the last successful check. Network errors are ignored silently without alerting the user.
     public func triggerAutoUpdateCheckIfDue() {
