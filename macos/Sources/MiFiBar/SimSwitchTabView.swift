@@ -9,22 +9,32 @@ struct SimSwitchTabView: View {
 
     var body: some View {
         let snap = viewModel.snapshot
+        let scheme = viewModel.currentSimSlotScheme
         let activeSim = snap?.activeSim
         let supported = Set(viewModel.supportedCards)
         let physicalCards = [SimCardOption.sim1, .sim2].filter { supported.contains($0) }
-        let esimCards = [SimCardOption.esimCM, .esimCT, .esimCU].filter { supported.contains($0) }
+        let esimCards: [SimCardOption] = (scheme == .dualSlot01 || scheme == .singlePhysical)
+            ? []
+            : [SimCardOption.esimCM, .esimCT, .esimCU].filter { supported.contains($0) }
+        let primaryGroupTitle: String = {
+            switch scheme {
+            case .dualSlot01: return "可用卡槽"
+            case .v50SinglePhysicalAndEsim: return "外置 SIM 卡槽"
+            case .f50ProDualPhysicalAndEsim, .singlePhysical: return "实体 SIM 卡槽"
+            }
+        }()
 
         MagpieScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 if !physicalCards.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("实体 SIM 卡槽")
+                        Text(primaryGroupTitle)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(theme.muted)
 
                         HStack(spacing: 8) {
                             ForEach(physicalCards) { card in
-                                simCardButton(card: card, activeSim: activeSim, snap: snap)
+                                simCardButton(card: card, scheme: scheme, activeSim: activeSim, snap: snap)
                             }
                         }
                     }
@@ -38,13 +48,13 @@ struct SimSwitchTabView: View {
 
                         HStack(spacing: 8) {
                             ForEach(esimCards) { card in
-                                simCardButton(card: card, activeSim: activeSim, snap: snap, isCompact: esimCards.count >= 3)
+                                simCardButton(card: card, scheme: scheme, activeSim: activeSim, snap: snap, isCompact: esimCards.count >= 3)
                             }
                         }
                     }
                 }
 
-                if snap?.isDualSimSmartSwitchOn == true && activeSim?.isBuiltInESIM == true {
+                if snap?.isDualSimSmartSwitchOn == true && activeSim?.isBuiltInESIM(for: scheme) == true {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 11))
@@ -63,9 +73,9 @@ struct SimSwitchTabView: View {
                 }
 
                 if let switchingTarget = viewModel.switchingTargetSim {
-                    switchingProgressBox(target: switchingTarget)
+                    switchingProgressBox(target: switchingTarget, scheme: scheme)
                 } else if let target = pendingCard {
-                    confirmSwitchBox(target: target)
+                    confirmSwitchBox(target: target, scheme: scheme)
                 } else {
                     idleConnectionBox(snap: snap)
                 }
@@ -88,6 +98,7 @@ struct SimSwitchTabView: View {
 
     private func simCardButton(
         card: SimCardOption,
+        scheme: SimSlotScheme,
         activeSim: SimCardOption?,
         snap: OverviewSnapshot?,
         isCompact: Bool = false
@@ -104,7 +115,7 @@ struct SimSwitchTabView: View {
                 }
                 return snap.networkBadge
             }
-            return card.isBuiltInESIM ? "纯流量通道" : "支持收发短信"
+            return card.isBuiltInESIM(for: scheme) ? "纯流量通道" : "支持收发短信"
         }()
 
         let usageColor: Color = traffic.isOverQuota ? theme.red : theme.muted
@@ -120,7 +131,7 @@ struct SimSwitchTabView: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: isCompact ? 2 : 4) {
-                    Text(card.shortTitle)
+                    Text(card.shortTitle(for: scheme))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(isCurrent ? theme.accent : theme.text)
                         .lineLimit(1)
@@ -184,14 +195,14 @@ struct SimSwitchTabView: View {
         return "\(traffic.cycleUsedLabel) \(usedText) GB"
     }
 
-    private func switchingProgressBox(target: SimCardOption) -> some View {
+    private func switchingProgressBox(target: SimCardOption, scheme: SimSlotScheme) -> some View {
         HStack(spacing: 10) {
             ProgressView()
                 .controlSize(.small)
                 .tint(theme.accent)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("正在切换至 \(target.shortTitle)…")
+                Text("正在切换至 \(target.shortTitle(for: scheme))…")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(theme.text)
                 Text("预计 15～30 秒，收起面板也会持续跟踪进度，请勿断电。")
@@ -212,9 +223,9 @@ struct SimSwitchTabView: View {
         )
     }
 
-    private func confirmSwitchBox(target: SimCardOption) -> some View {
+    private func confirmSwitchBox(target: SimCardOption, scheme: SimSlotScheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("确认切换至 \(target.fullTitle)？")
+            Text("确认切换至 \(target.fullTitle(for: scheme))？")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(theme.text)
 

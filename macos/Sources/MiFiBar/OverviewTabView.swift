@@ -29,6 +29,25 @@ struct OverviewTabView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(theme.text)
                 Spacer()
+                if let pct = snap?.batteryPercent {
+                    let isCharging = snap?.isBatteryCharging == true
+                    let isLow = pct <= 20 && !isCharging
+                    let badgeColor: Color = isCharging ? theme.green : (isLow ? theme.red : theme.muted)
+                    HStack(spacing: 3) {
+                        Image(systemName: isCharging ? "bolt.fill" : (pct <= 20 ? "battery.25" : "battery.100"))
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("\(pct)%")
+                            .font(.system(size: 11, weight: .semibold))
+                            .monospacedDigit()
+                    }
+                    .foregroundColor(badgeColor)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule()
+                            .fill((isCharging || isLow) ? badgeColor.opacity(0.13) : theme.track)
+                    )
+                }
             }
 
             HStack(spacing: 8) {
@@ -369,7 +388,7 @@ struct OverviewTabView: View {
 
             VStack(spacing: 6) {
                 HStack {
-                    Text("今日合计")
+                    Text(viewModel.supportsSimSwitching ? "今日合计" : "今日已用")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.muted)
                     Spacer(minLength: 6)
@@ -380,7 +399,7 @@ struct OverviewTabView: View {
                 }
 
                 HStack {
-                    Text("本月合计")
+                    Text(viewModel.supportsSimSwitching ? "本月合计" : "本月已用")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.muted)
                     Spacer(minLength: 6)

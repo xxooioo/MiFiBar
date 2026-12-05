@@ -57,6 +57,8 @@ struct PopoverRootView: View {
 
             if showOfflineGate {
                 offlineGateView
+            } else if let snap = viewModel.snapshot, snap.isLockedAwaitingReadPassword {
+                readAuthGateView(snap: snap)
             } else {
                 authenticatedTabsShell
             }
@@ -149,13 +151,15 @@ struct PopoverRootView: View {
                         .fill(theme.track)
                 )
         } else if let snap {
-            let hasSignal = snap.isConnected && snap.networkBadge != "无服务"
+            let isLocked = snap.isLockedAwaitingReadPassword
+            let hasSignal = !isLocked && snap.isConnected && snap.networkBadge != "无服务"
             let pillColor = hasSignal ? theme.green : theme.orange
+            let badgeText = isLocked ? "待解锁" : snap.networkBadge
             HStack(spacing: 4) {
                 Circle()
                     .fill(pillColor)
                     .frame(width: 6, height: 6)
-                Text(snap.networkBadge)
+                Text(badgeText)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(pillColor)
                     .lineLimit(1)
@@ -174,8 +178,11 @@ struct PopoverRootView: View {
         guard displayAsOnline, let snap else {
             return "网关 \(viewModel.gatewayIP)"
         }
+        if snap.isLockedAwaitingReadPassword {
+            return "\(snap.deviceDisplayName) · 网关 \(viewModel.gatewayIP)"
+        }
         let carrier = snap.carrierName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let simName = snap.activeSim?.shortTitle ?? ""
+        let simName = snap.activeSim?.shortTitle(for: snap.simSlotScheme) ?? ""
         if !carrier.isEmpty && !simName.isEmpty {
             return "\(carrier) · \(simName)"
         } else if !carrier.isEmpty {
@@ -186,7 +193,7 @@ struct PopoverRootView: View {
         return viewModel.gatewayIP
     }
 
-    // MARK: - Offline Gate View
+    // MARK: - Offline & Read-Auth Gate Views
 
     private var offlineGateView: some View {
         VStack(spacing: 12) {
@@ -201,11 +208,11 @@ struct PopoverRootView: View {
             .opacity(0.75)
 
             VStack(spacing: 5) {
-                Text("未检测到 F50 Pro")
+                Text("未检测到随身 Wi-Fi")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(theme.text)
 
-                Text("未能从 \(viewModel.gatewayIP) 识别到 MU3356 设备。离线时仍可进入设置调整外观或本地套餐。")
+                Text("未能从 \(viewModel.gatewayIP) 识别到受支持的中兴随身 Wi-Fi。离线时仍可进入设置调整外观或本地套餐。")
                     .font(.system(size: 12))
                     .foregroundColor(theme.muted)
                     .multilineTextAlignment(.center)
@@ -249,6 +256,121 @@ struct PopoverRootView: View {
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func readAuthGateView(snap: OverviewSnapshot) -> some View {
+        let activeToast: String? = {
+            guard let toast = viewModel.toastText, !toast.isEmpty else { return nil }
+            return toast
+        }()
+
+        return VStack(spacing: 12) {
+            Spacer()
+
+            ZStack {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(theme.orange)
+            }
+            .frame(width: 44, height: 44)
+            .magpieCard(cornerRadius: 14)
+
+            VStack(spacing: 5) {
+                Text("需验证管理密码以读取状态")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(theme.text)
+
+                Text("当前机型（\(snap.deviceDisplayName)）需登录后方可读取蜂窝信号与流量信息。密码仅保存在本机系统钥匙串中。")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2.5)
+                    .padding(.horizontal, 6)
+            }
+
+            if let err = snap.readAuthErrorMessage, !err.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.red)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.red.opacity(0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.red.opacity(0.32), lineWidth: 1)
+                )
+            }
+
+            HStack(spacing: 8) {
+                MagpieHoverFillButton(kind: .primary(cornerRadius: 8)) {
+                    viewModel.isSettingsOpen = true
+                } label: { _ in
+                    Text("前往设置填写密码")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.onAccent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                }
+
+                MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
+                    Task { await viewModel.refreshNow() }
+                } label: { _ in
+                    Text(viewModel.isConnecting ? "检测中…" : "重新检测")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                }
+                .disabled(viewModel.isConnecting)
+                .opacity(viewModel.isConnecting ? 0.6 : 1.0)
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottom) {
+            if let toast = activeToast {
+                Text(toast)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.text)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(theme.card)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(theme.accentSoft)
+                            )
+                            .shadow(color: theme.pillShadow, radius: 6, x: 0, y: 2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(theme.accentBorder, lineWidth: 1)
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: activeToast)
     }
 
     // MARK: - Tabs Shell
@@ -361,7 +483,9 @@ struct PopoverRootView: View {
                 unreadBadge: smsBadgeText,
                 isAlertBadge: isSmsFull
             )
-            tabPill(tab: .sim, title: "切卡")
+            if viewModel.supportsSimSwitching {
+                tabPill(tab: .sim, title: "切卡")
+            }
         }
         .padding(2)
         .background(

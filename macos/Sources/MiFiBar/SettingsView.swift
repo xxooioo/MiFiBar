@@ -140,6 +140,13 @@ struct SettingsView: View {
         .onAppear {
             syncInitialDrafts()
         }
+        .onChange(of: viewModel.supportedCards) { newCards in
+            if !newCards.contains(selectedQuotaCard) {
+                let fallback = viewModel.preferredQuotaSim
+                selectedQuotaCard = fallback
+                loadQuotaFields(for: fallback)
+            }
+        }
     }
 
     // MARK: - 1. Appearance & Accent Card
@@ -373,12 +380,14 @@ struct SettingsView: View {
     }
 
     private var localQuotaCard: some View {
+        let scheme = viewModel.currentSimSlotScheme
+        let cards = viewModel.supportedCards
         let summary = viewModel.trafficSummary(for: selectedQuotaCard)
         let isQuotaDirty = isLocalQuotaDirty(against: summary)
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("本地套餐与流量（按卡独立保存）")
+                Text(cards.count > 1 ? "本地套餐与流量（按卡独立保存）" : "本地套餐与流量")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.text)
                 Spacer()
@@ -388,37 +397,39 @@ struct SettingsView: View {
                     .foregroundColor(theme.muted)
             }
 
-            // Offline-capable SIM selector strip matching this device's supported slots
-            HStack(spacing: 2) {
-                ForEach(viewModel.supportedCards) { card in
-                    let isSelected = (selectedQuotaCard == card)
-                    Button {
-                        selectedQuotaCard = card
-                        loadQuotaFields(for: card)
-                    } label: {
-                        Text(card.shortTitle)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                            .foregroundColor(isSelected ? theme.text : theme.muted)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 2)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? theme.card : Color.clear)
-                                    .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
-                            )
-                            .contentShape(Rectangle())
+            if cards.count > 1 {
+                // Offline-capable SIM selector strip matching this device's supported slots
+                HStack(spacing: 2) {
+                    ForEach(cards) { card in
+                        let isSelected = (selectedQuotaCard == card)
+                        Button {
+                            selectedQuotaCard = card
+                            loadQuotaFields(for: card)
+                        } label: {
+                            Text(card.shortTitle(for: scheme))
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                .foregroundColor(isSelected ? theme.text : theme.muted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 2)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isSelected ? theme.card : Color.clear)
+                                        .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
                     }
-                    .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
                 }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.track)
+                )
             }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(theme.track)
-            )
 
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -605,7 +616,11 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("后台管理密码（存系统钥匙串，仅写操作时使用）")
+                Text(
+                    viewModel.snapshot?.requiresAuthForRead == true
+                        ? "后台管理密码（存系统钥匙串，读取状态与写操作均需使用）"
+                        : "后台管理密码（存系统钥匙串，仅写操作时使用）"
+                )
                     .font(.system(size: 11.5))
                     .foregroundColor(theme.muted)
                 MagpieInputBox(cornerRadius: 8) {
@@ -646,6 +661,42 @@ struct SettingsView: View {
                         .accessibilityLabel(isPasswordVisible ? "隐藏密码" : "显示密码")
                     }
                 }
+            }
+
+            if viewModel.snapshot?.writeSupportTier == .unverifiedReadOnly || viewModel.allowUnverifiedZteWrites {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("允许未认证中兴机型执行写操作（实验性）")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.text)
+                        Text("开启后尝试使用标准 AD 签名执行切卡、短信与设备管理")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(theme.muted)
+                    }
+                    Spacer(minLength: 4)
+                    Toggle(
+                        "允许未认证中兴机型执行写操作（实验性）",
+                        isOn: Binding(
+                            get: { viewModel.allowUnverifiedZteWrites },
+                            set: { viewModel.setAllowUnverifiedZteWrites($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(theme.accent)
+                    .accessibilityLabel("允许未认证中兴机型执行写操作（实验性）")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.canvas)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.hairline, lineWidth: 1)
+                )
             }
 
             if let msg = viewModel.connectionFeedbackText, !msg.isEmpty {
@@ -917,12 +968,31 @@ struct SettingsView: View {
                 }
 
             case .available(let release):
-                HStack {
+                HStack(spacing: 6) {
                     Text("发现新版本 v\(release.version)")
                         .font(.system(size: 12, weight: .semibold))
                         .monospacedDigit()
                         .foregroundColor(theme.accent)
-                    Spacer()
+
+                    if release.isPrerelease {
+                        Text("预览版")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.orange)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule()
+                                    .fill(theme.orange.opacity(theme.isDark ? 0.18 : 0.12))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(theme.orange.opacity(0.32), lineWidth: 0.75)
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Spacer(minLength: 4)
+
                     MagpieHoverFillButton(kind: .ghost(cornerRadius: 6)) {
                         viewModel.openUpdateReleasePage(release.htmlURL)
                     } label: { isHovered in
@@ -1139,6 +1209,36 @@ struct SettingsView: View {
                     .foregroundColor(theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("接收预览版更新")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.text)
+                    Spacer()
+                    Toggle(
+                        "接收预览版更新",
+                        isOn: Binding(
+                            get: { viewModel.includePrereleaseUpdates },
+                            set: { viewModel.setIncludePrereleaseUpdates($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(theme.accent)
+                    .accessibilityLabel("接收预览版更新")
+                }
+
+                Text("开启后可提前接收新功能与新机型适配的预发布版本")
+                    .font(.system(size: 11))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .magpieCard(cornerRadius: 12)
@@ -1147,25 +1247,99 @@ struct SettingsView: View {
     // MARK: - 6. Device Model, Firmware & Open-Source Repository Card
 
     private var firmwareInfoCard: some View {
-        let model = viewModel.snapshot?.modelName.isEmpty == false
-            ? viewModel.snapshot!.modelName
-            : "MU3356"
-        let fw = viewModel.snapshot?.firmwareVersion ?? ""
-        let displayInfo = fw.isEmpty ? model : "\(model) · \(fw)"
+        let displayInfo: String = {
+            guard let snap = viewModel.snapshot else {
+                return "未连接"
+            }
+            let model = !snap.modelName.isEmpty ? snap.modelName : snap.deviceDisplayName
+            let fw = snap.firmwareVersion
+            if model.isEmpty && fw.isEmpty {
+                return "未连接"
+            }
+            if fw.isEmpty { return model }
+            if model.isEmpty { return fw }
+            return "\(model) · \(fw)"
+        }()
+
+        let adaptationStatus: (dotColor: Color, textColor: Color, text: String) = {
+            guard let snap = viewModel.snapshot else {
+                return (theme.subtle, theme.muted, "待连接识别")
+            }
+            if snap.isLockedAwaitingReadPassword {
+                let name = snap.deviceDisplayName.isEmpty ? "中兴设备" : snap.deviceDisplayName
+                return (theme.orange, theme.orange, "\(name) · 待解锁")
+            }
+            if snap.writeSupportTier == .unverifiedReadOnly {
+                let modeLabel = viewModel.allowUnverifiedZteWrites ? "通用模式 · 实验写" : "通用模式 · 只读"
+                return (theme.orange, viewModel.isOnline ? theme.orange : theme.muted, modeLabel)
+            }
+            let familyLabel = snap.deviceDisplayName.isEmpty ? "中兴设备" : snap.deviceDisplayName
+            let dotCol = viewModel.isOnline ? theme.green : theme.subtle
+            return (dotCol, theme.muted, "\(familyLabel) · 已认证")
+        }()
 
         return VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("型号 / 固件")
                     .font(.system(size: 12))
                     .foregroundColor(theme.muted)
-                Spacer()
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 6)
+
                 Text(displayInfo)
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundColor(theme.muted)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.88)
+                    .truncationMode(.middle)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 8) {
+                Text("适配状态")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4.5) {
+                    Circle()
+                        .fill(adaptationStatus.dotColor)
+                        .frame(width: 6, height: 6)
+
+                    Text(adaptationStatus.text)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(adaptationStatus.textColor)
+                        .lineLimit(1)
+                }
+
+                MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
+                    Task {
+                        await viewModel.copyDiagnosticSnapshot()
+                    }
+                } label: { isHovered in
+                    Text(viewModel.isExportingDiagnostic ? "读取中…" : "复制快照")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHovered ? theme.accent : theme.text)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .contentShape(Rectangle())
+                }
+                .disabled(!viewModel.isOnTargetNetwork || viewModel.isExportingDiagnostic)
+                .opacity((viewModel.isOnTargetNetwork && !viewModel.isExportingDiagnostic) ? 1.0 : 0.45)
+                .help("复制已递归脱敏的设备 JSON 快照到剪贴板，便于排查或反馈新机型适配")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8.5)
 
             Rectangle()
                 .fill(theme.hairline)

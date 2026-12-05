@@ -170,6 +170,9 @@ public final class MiFiViewModel: ObservableObject {
     @Published public private(set) var launchAtLogin: Bool
     @Published public private(set) var autoHideWhenDisconnected: Bool
     @Published public private(set) var autoCheckUpdates: Bool
+    @Published public private(set) var includePrereleaseUpdates: Bool
+    @Published public private(set) var allowUnverifiedZteWrites: Bool
+    @Published public private(set) var isExportingDiagnostic: Bool = false
     @Published public private(set) var needsLoginItemApproval: Bool = false
     @Published public private(set) var launchAtLoginSyncRevision: UInt64 = 0
 
@@ -230,8 +233,11 @@ public final class MiFiViewModel: ObservableObject {
         static let gatewayManuallyPinned = "com.mifibar.pref.gatewayManuallyPinned"
         static let autoHide = "com.mifibar.pref.autoHide"
         static let autoCheckUpdates = "com.mifibar.pref.autoCheckUpdates"
+        static let includePrereleaseUpdates = "com.mifibar.pref.includePrereleaseUpdates"
+        static let allowUnverifiedWrites = "com.mifibar.pref.allowUnverifiedWrites"
         static let lastUpdateCheckTimestamp = "com.mifibar.pref.lastUpdateCheckTimestamp"
         static let supportedCards = "com.mifibar.pref.supportedCards"
+        static let simSlotScheme = "com.mifibar.pref.simSlotScheme"
         static let cachedSnapshot = "com.mifibar.cache.snapshot"
         static let cachedSnapshotIP = "com.mifibar.cache.snapshotIP"
         static let smsDraftRecipient = "com.mifibar.draft.smsRecipient"
@@ -370,6 +376,12 @@ public final class MiFiViewModel: ObservableObject {
         } else {
             self.autoCheckUpdates = defaults.bool(forKey: Keys.autoCheckUpdates)
         }
+        if defaults.object(forKey: Keys.includePrereleaseUpdates) == nil {
+            self.includePrereleaseUpdates = false
+        } else {
+            self.includePrereleaseUpdates = defaults.bool(forKey: Keys.includePrereleaseUpdates)
+        }
+        self.allowUnverifiedZteWrites = defaults.bool(forKey: Keys.allowUnverifiedWrites)
         self.launchAtLogin = (loginItems.status() == .enabled)
 
         self.selectedTab = .overview
@@ -395,7 +407,7 @@ public final class MiFiViewModel: ObservableObject {
     /// Transient-only bottom-left status text (empty in normal online state so there is zero static noise).
     public var footerStatusText: String {
         if let target = switchingTargetSim {
-            return "正在切换至 \(target.shortTitle)…"
+            return "正在切换至 \(target.shortTitle(for: currentSimSlotScheme))…"
         }
         if isWriteBusy {
             return "正在执行操作…"
@@ -416,12 +428,24 @@ public final class MiFiViewModel: ObservableObject {
     public var lastOfflineTrafficHint: String {
         ledgerStore.lastOfflineHint(
             supportedCards: supportedCards,
+            scheme: currentSimSlotScheme,
             preferredSim: snapshot?.activeSim,
             now: nowProvider()
         )
     }
 
-    /// Hardware-supported SIM slots reported by this F50 Pro (`is_support_psim` + `is_support_esim_cm/ct/cu`), persisted for offline Settings use.
+    public var currentSimSlotScheme: SimSlotScheme {
+        if let scheme = snapshot?.simSlotScheme {
+            return scheme
+        }
+        if let saved = defaults.string(forKey: Keys.simSlotScheme),
+           let decoded = SimSlotScheme(rawValue: saved) {
+            return decoded
+        }
+        return .f50ProDualPhysicalAndEsim
+    }
+
+    /// Hardware-supported SIM slots reported by the active ZTE MiFi unit, persisted for offline Settings use.
     public var supportedCards: [SimCardOption] {
         if let cards = snapshot?.supportedCards, !cards.isEmpty {
             return cards
@@ -433,6 +457,10 @@ public final class MiFiViewModel: ObservableObject {
             }
         }
         return SimCardOption.defaultSupportedCards
+    }
+
+    public var supportsSimSwitching: Bool {
+        currentSimSlotScheme != .singlePhysical && supportedCards.count > 1
     }
 
     // MARK: - Lifecycle & Zero-Packet Network Monitoring
@@ -578,6 +606,7 @@ public final class MiFiViewModel: ObservableObject {
             && isOnTargetNetwork
             && !isForeignGatewayInCurrentEpoch
             && hasPriorRouterHistory
+            && snapshot?.requiresAuthForRead != true
     }
 
     /// Computes the next upcoming `23:59:55` (pre-midnight tail checkpoint) or `00:00:02` (post-midnight rollover anchor)
@@ -761,7 +790,7 @@ public final class MiFiViewModel: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let parsed = try await self.routerClient.fetchOverview(ip: ip)
+                let parsed = try await self.routerClient.fetchOverview(ip: ip, allowSessionAuth: false)
                 guard epoch == self.sessionEpoch,
                       ip == self.gatewayIP,
                       !self.isSystemSleeping,
@@ -769,6 +798,20 @@ public final class MiFiViewModel: ObservableObject {
                       !self.isWriteBusy,
                       self.switchingTargetSim == nil,
                       !Task.isCancelled else {
+                    return
+                }
+
+                // Never run background periodic sampling on session-authenticated models (`F40` / `MU3650`)
+                // so a closed popover never logs in behind the user's browser Web UI.
+                if parsed.snapshot.requiresAuthForRead {
+                    if self.snapshot == nil {
+                        self.snapshot = parsed.snapshot
+                    } else if self.snapshot?.requiresAuthForRead != true {
+                        self.snapshot?.requiresAuthForRead = true
+                    }
+                    self.defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+                    self.defaults.set(parsed.snapshot.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
+                    self.disarmBackgroundSampling(cancelInFlight: false)
                     return
                 }
 
@@ -788,6 +831,7 @@ public final class MiFiViewModel: ObservableObject {
                     rxBytes: parsed.rxBytes,
                     txBytes: parsed.txBytes,
                     monthlyTimeSeconds: parsed.monthlyTimeSeconds,
+                    scheme: mergedSnap.simSlotScheme,
                     now: now
                 )
 
@@ -807,12 +851,13 @@ public final class MiFiViewModel: ObservableObject {
                 self.lastUserIpAddr = parsed.userIpAddr
 
                 self.defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+                self.defaults.set(mergedSnap.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
                 if let encoded = try? JSONEncoder().encode(mergedSnap) {
                     self.defaults.set(encoded, forKey: Keys.cachedSnapshot)
                     self.defaults.set(ip, forKey: Keys.cachedSnapshotIP)
                 }
 
-                if self.ledgerStore.hasPendingDropConfirmation(for: mergedSnap.activeSim) {
+                if self.ledgerStore.hasPendingDropConfirmation(for: mergedSnap.activeSim, scheme: mergedSnap.simSlotScheme) {
                     self.scheduleBackgroundDropConfirmationIfNeeded()
                 }
             } catch {
@@ -902,7 +947,7 @@ public final class MiFiViewModel: ObservableObject {
             snapshot = snap
         }
         reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
-        if ledgerStore.hasPendingDropConfirmation(for: snapshot?.activeSim) {
+        if ledgerStore.hasPendingDropConfirmation(for: snapshot?.activeSim, scheme: currentSimSlotScheme) {
             scheduleBackgroundDropConfirmationIfNeeded()
         }
     }
@@ -1034,6 +1079,7 @@ public final class MiFiViewModel: ObservableObject {
                 rxBytes: parsed.result.rxBytes,
                 txBytes: parsed.result.txBytes,
                 monthlyTimeSeconds: parsed.result.monthlyTimeSeconds,
+                scheme: mergedSnap.simSlotScheme,
                 now: now
             )
 
@@ -1045,11 +1091,15 @@ public final class MiFiViewModel: ObservableObject {
             isOnline = true
             isOnTargetNetwork = true
             snapshot = mergedSnap
+            if !supportsSimSwitching && selectedTab == .sim {
+                selectedTab = .overview
+            }
             lastRawStations = parsed.result.rawStations
             lastUserIpAddr = parsed.result.userIpAddr
 
             // Cache snapshot & hardware-supported SIM slots for instant cold/offline open
             defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+            defaults.set(mergedSnap.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
             if let encoded = try? JSONEncoder().encode(mergedSnap) {
                 defaults.set(encoded, forKey: Keys.cachedSnapshot)
                 defaults.set(ip, forKey: Keys.cachedSnapshotIP)
@@ -1113,7 +1163,10 @@ public final class MiFiViewModel: ObservableObject {
         epoch: UInt64,
         closeGen: UInt64
     ) async {
-        guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
+        guard epoch == sessionEpoch,
+              closeGen == popoverCloseGeneration,
+              snapshot?.isLockedAwaitingReadPassword != true,
+              !Task.isCancelled else { return }
 
         // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
         let localId = LocalNetworkInspector.activeIdentity()
@@ -1190,7 +1243,7 @@ public final class MiFiViewModel: ObservableObject {
                 let res = try await routerClient.fetchOverview(ip: candidate)
                 if candidate != self.gatewayIP, epoch == sessionEpoch {
                     resetGatewayRuntimeState()
-                    await routerClient.resetSession()
+                    await routerClient.resetSession(preservingIP: candidate)
                     self.gatewayIP = candidate
                     defaults.set(candidate, forKey: Keys.gatewayIP)
                     self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: candidate)
@@ -1406,7 +1459,7 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     private func refreshActiveTabDetails() async {
-        guard isOnline else { return }
+        guard isOnline, snapshot?.isLockedAwaitingReadPassword != true else { return }
         activeTabDetailTask?.cancel()
         let ip = gatewayIP
         let epoch = sessionEpoch
@@ -1418,6 +1471,7 @@ public final class MiFiViewModel: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self,
                   self.isOnline,
+                  self.snapshot?.isLockedAwaitingReadPassword != true,
                   epoch == self.sessionEpoch,
                   closeGen == self.popoverCloseGeneration,
                   !Task.isCancelled else { return }
@@ -1622,17 +1676,41 @@ public final class MiFiViewModel: ObservableObject {
         loginItems.openSystemSettingsLoginItems()
     }
 
+    public func setAllowUnverifiedZteWrites(_ enabled: Bool) {
+        allowUnverifiedZteWrites = enabled
+        defaults.set(enabled, forKey: Keys.allowUnverifiedWrites)
+    }
+
+    public func copyDiagnosticSnapshot() async {
+        guard !isExportingDiagnostic else { return }
+        isExportingDiagnostic = true
+        defer { isExportingDiagnostic = false }
+        let ip = gatewayIP
+        let client = routerClient
+        do {
+            let json = try await client.fetchRedactedDiagnosticJSON(ip: ip)
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(json, forType: .string)
+            showToast("已复制脱敏适配快照到剪贴板")
+        } catch {
+            let errMsg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            showToast("复制快照失败：\(errMsg)")
+        }
+    }
+
     // MARK: - Quota & Ledger (1 GB = 1024^3 bytes)
 
     public var preferredQuotaSim: SimCardOption {
         let cards = supportedCards
+        let scheme = currentSimSlotScheme
         if let active = snapshot?.activeSim, cards.contains(active) {
             return active
         }
         if let recorded = ledgerStore.recordedLastActiveSim, cards.contains(recorded) {
             return recorded
         }
-        if let withRecord = cards.first(where: { ledgerStore.hasRecord(for: $0) }) {
+        if let withRecord = cards.first(where: { ledgerStore.hasRecord(for: $0, scheme: scheme) }) {
             return withRecord
         }
         return cards.contains(.sim2) ? .sim2 : (cards.first ?? .sim2)
@@ -1651,58 +1729,79 @@ public final class MiFiViewModel: ObservableObject {
     public func trafficSummary(for card: SimCardOption?) -> SimTrafficSummary {
         let target = card ?? preferredQuotaSim
         let liveRaw = validOnlineRawBytes(for: target)
-        return ledgerStore.summary(for: target, liveDeviceRawBytes: liveRaw, now: nowProvider())
+        return ledgerStore.summary(
+            for: target,
+            scheme: currentSimSlotScheme,
+            liveDeviceRawBytes: liveRaw,
+            now: nowProvider()
+        )
     }
 
     public var totalTodayTrafficUsedGB: Double {
-        ledgerStore.totalTodayUsedGB(supportedCards: supportedCards, now: nowProvider())
+        ledgerStore.totalTodayUsedGB(
+            supportedCards: supportedCards,
+            scheme: currentSimSlotScheme,
+            now: nowProvider()
+        )
     }
 
     public var totalTrafficUsedGB: Double {
-        ledgerStore.totalCurrentMonthUsedGB(supportedCards: supportedCards, now: nowProvider())
+        ledgerStore.totalCurrentMonthUsedGB(
+            supportedCards: supportedCards,
+            scheme: currentSimSlotScheme,
+            now: nowProvider()
+        )
     }
 
     public func saveLocalQuota(for card: SimCardOption, quotaGB: Double, resetDay: Int) {
         let clampedDay = min(28, max(1, resetDay))
         let clampedQuota = quotaGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, quotaGB)) : 0
         let cleanQuota = (clampedQuota * 10).rounded() / 10
-        ledgerStore.saveQuota(for: card, quotaGB: cleanQuota, resetDay: clampedDay, now: nowProvider())
+        let scheme = currentSimSlotScheme
+        let title = card.shortTitle(for: scheme)
+        ledgerStore.saveQuota(for: card, scheme: scheme, quotaGB: cleanQuota, resetDay: clampedDay, now: nowProvider())
         objectWillChange.send()
         if cleanQuota > 0 {
             let qText = abs(cleanQuota.rounded() - cleanQuota) < 0.001
                 ? String(format: "%.0f", cleanQuota)
                 : String(format: "%.1f", cleanQuota)
-            showToast("已保存 \(card.shortTitle) 套餐：\(qText) GB，每月 \(clampedDay) 日清零")
+            showToast("已保存 \(title) 套餐：\(qText) GB，每月 \(clampedDay) 日清零")
         } else {
-            showToast("已将 \(card.shortTitle) 设为不限套餐（每月 \(clampedDay) 日清零）")
+            showToast("已将 \(title) 设为不限套餐（每月 \(clampedDay) 日清零）")
         }
     }
 
     public func calibrateLocalUsage(for card: SimCardOption, usedGB: Double) {
         let cleanUsed = usedGB.isFinite ? min(TrafficLedgerStore.maxSupportedGB, max(0, usedGB)) : 0
         let isActive = isOnline && (snapshot?.activeSim == card)
+        let scheme = currentSimSlotScheme
+        let title = card.shortTitle(for: scheme)
         ledgerStore.calibrateUsage(
             for: card,
+            scheme: scheme,
             usedGB: cleanUsed,
             currentOnlineRawBytes: validOnlineRawBytes(for: card),
             isCurrentlyActiveCard: isActive,
             now: nowProvider()
         )
-        let updatedSummary = ledgerStore.summary(for: card, liveDeviceRawBytes: nil, now: nowProvider())
+        let updatedSummary = ledgerStore.summary(for: card, scheme: scheme, liveDeviceRawBytes: nil, now: nowProvider())
         objectWillChange.send()
-        showToast(String(format: "已将 %@ %@校准为 %.2f GB", card.shortTitle, updatedSummary.cycleUsedLabel, cleanUsed))
+        showToast(String(format: "已将 %@ %@校准为 %.2f GB", title, updatedSummary.cycleUsedLabel, cleanUsed))
     }
 
     public func resetLocalUsage(for card: SimCardOption) {
         let isActive = isOnline && (snapshot?.activeSim == card)
+        let scheme = currentSimSlotScheme
+        let title = card.shortTitle(for: scheme)
         ledgerStore.resetUsage(
             for: card,
+            scheme: scheme,
             currentOnlineRawBytes: validOnlineRawBytes(for: card),
             isCurrentlyActiveCard: isActive,
             now: nowProvider()
         )
         objectWillChange.send()
-        showToast("已归零 \(card.shortTitle) 本地流量统计")
+        showToast("已归零 \(title) 本地流量统计")
     }
 
     // MARK: - Connection & OTA Guard
@@ -1762,12 +1861,14 @@ public final class MiFiViewModel: ObservableObject {
         defaults.set(trimmedIP, forKey: Keys.gatewayIP)
 
         do {
-            // Verify target is genuinely MU3356 BEFORE saving or sending password (inside unstructured Task to survive popover close)
+            // Verify target is a supported ZTE MiFi BEFORE saving or sending password (inside unstructured Task to survive popover close)
             let explicitPwd: String? = hasNewPwd ? cleanedPwd : nil
+            let allowExp = allowUnverifiedZteWrites
             let verifyTask = Task {
                 try await client.verifyGatewayAndOptionalAuth(
                     ip: trimmedIP,
-                    explicitPassword: explicitPwd
+                    explicitPassword: explicitPwd,
+                    allowUnverifiedWrites: allowExp
                 )
             }
             let parsed = try await verifyTask.value
@@ -1782,11 +1883,18 @@ public final class MiFiViewModel: ObservableObject {
             }
             snapshot = parsed.snapshot
             defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
+            defaults.set(parsed.snapshot.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
+            if !supportsSimSwitching && selectedTab == .sim {
+                selectedTab = .overview
+            }
             isOnline = true
             isConnecting = false
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
 
-            let successMsg = hasNewPwd ? "密码验证通过并已保存" : "网关连接验证通过 (MU3356)"
+            let labelModel = !parsed.snapshot.deviceDisplayName.isEmpty
+                ? parsed.snapshot.deviceDisplayName
+                : parsed.snapshot.modelName
+            let successMsg = hasNewPwd ? "密码验证通过并已保存" : "网关连接验证通过 (\(labelModel))"
             connectionFeedbackIsError = false
             connectionFeedbackText = successMsg
             return true
@@ -1824,11 +1932,15 @@ public final class MiFiViewModel: ObservableObject {
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
         let isCurrent = (ip == gatewayIP)
+        let needsReadAuth = isCurrent && (snapshot?.requiresAuthForRead == true)
         let client = routerClient
-        Task {
+        Task { @MainActor [weak self] in
             await client.clearRejectedLatch(for: ip)
             if isCurrent {
                 await client.resetSession()
+                if needsReadAuth {
+                    await self?.refreshAfterWrite(includeTabDetails: false)
+                }
             }
         }
         objectWillChange.send()
@@ -1864,6 +1976,8 @@ public final class MiFiViewModel: ObservableObject {
             showToast("请先填写后台管理密码", openSettingsAction: !isSettingsOpen)
         case RouterClientError.badPassword, RouterClientError.badPasswordRepeated:
             showToast("密码已修改，请在设置中更新", openSettingsAction: !isSettingsOpen)
+        case RouterClientError.unverifiedModelWriteBlocked:
+            showToast(msg, openSettingsAction: !isSettingsOpen, durationSeconds: Self.actionToastDuration)
         case RouterClientError.duplicateUser:
             showToast("网页后台正在登录使用中，请退出网页后再操作", durationSeconds: Self.actionToastDuration)
         case RouterClientError.simSlotEmpty, RouterClientError.simPinRequired:
@@ -1884,10 +1998,16 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
         do {
             try await runProtectedWrite {
-                try await client.renameDevice(ip: ip, wireMac: device.wireMac, newName: validName)
+                try await client.renameDevice(
+                    ip: ip,
+                    wireMac: device.wireMac,
+                    newName: validName,
+                    allowUnverifiedWrites: allowExp
+                )
             }
             if let idx = onlineDevices.firstIndex(where: { $0.id == device.id }) {
                 onlineDevices[idx].name = validName
@@ -1909,11 +2029,18 @@ public final class MiFiViewModel: ObservableObject {
         let ip = gatewayIP
         let userIp = lastUserIpAddr
         let localId = LocalNetworkInspector.activeIdentity()
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
 
         do {
             try await runProtectedWrite {
-                try await client.blockDevice(ip: ip, device: device, userIpAddr: userIp, localIdentity: localId)
+                try await client.blockDevice(
+                    ip: ip,
+                    device: device,
+                    userIpAddr: userIp,
+                    localIdentity: localId,
+                    allowUnverifiedWrites: allowExp
+                )
             }
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
             if isPopoverOpen {
@@ -1929,10 +2056,15 @@ public final class MiFiViewModel: ObservableObject {
 
     public func unblockDevice(_ device: BlockedDevice) async -> Bool {
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
         do {
             try await runProtectedWrite {
-                try await client.unblockDevice(ip: ip, wireMac: device.wireMac)
+                try await client.unblockDevice(
+                    ip: ip,
+                    wireMac: device.wireMac,
+                    allowUnverifiedWrites: allowExp
+                )
             }
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
             if isPopoverOpen {
@@ -1949,10 +2081,11 @@ public final class MiFiViewModel: ObservableObject {
     public func markSmsRead(_ item: SmsItem) async {
         guard item.tag == .unread, !isWriteLocked else { return }
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
         do {
             try await runProtectedWrite {
-                try await client.markSmsRead(ip: ip, id: item.id)
+                try await client.markSmsRead(ip: ip, id: item.id, allowUnverifiedWrites: allowExp)
             }
             if let idx = smsItems.firstIndex(where: { $0.id == item.id }) {
                 smsItems[idx].tag = .read
@@ -1978,10 +2111,11 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
         do {
             try await runProtectedWrite {
-                try await client.markSmsRead(ip: ip, id: item.id)
+                try await client.markSmsRead(ip: ip, id: item.id, allowUnverifiedWrites: allowExp)
             }
             if let idx = smsItems.firstIndex(where: { $0.id == item.id }) {
                 smsItems[idx].tag = .read
@@ -2009,11 +2143,12 @@ public final class MiFiViewModel: ObservableObject {
         let ids = unread.map(\.id)
         let idSet = Set(ids)
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
 
         do {
             try await runProtectedWrite {
-                try await client.markSmsReadBatch(ip: ip, ids: ids)
+                try await client.markSmsReadBatch(ip: ip, ids: ids, allowUnverifiedWrites: allowExp)
             }
             for idx in smsItems.indices where idSet.contains(smsItems[idx].id) {
                 smsItems[idx].tag = .read
@@ -2037,10 +2172,11 @@ public final class MiFiViewModel: ObservableObject {
 
     public func deleteSms(_ item: SmsItem) async -> Bool {
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
         do {
             try await runProtectedWrite {
-                try await client.deleteSms(ip: ip, id: item.id)
+                try await client.deleteSms(ip: ip, id: item.id, allowUnverifiedWrites: allowExp)
             }
             smsItems.removeAll { $0.id == item.id }
             smsUsedCount = max(0, smsUsedCount - 1)
@@ -2065,11 +2201,12 @@ public final class MiFiViewModel: ObservableObject {
         let ids = validItems.map(\.id)
         let idSet = Set(ids)
         let ip = gatewayIP
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
 
         do {
             try await runProtectedWrite {
-                try await client.deleteSmsBatch(ip: ip, ids: ids)
+                try await client.deleteSmsBatch(ip: ip, ids: ids, allowUnverifiedWrites: allowExp)
             }
             smsItems.removeAll { idSet.contains($0.id) }
             smsUsedCount = max(0, smsUsedCount - idSet.count)
@@ -2085,6 +2222,8 @@ public final class MiFiViewModel: ObservableObject {
 
     public func sendSms(to recipient: String, body: String) async -> Bool {
         let activeSim = snapshot?.activeSim
+        let scheme = currentSimSlotScheme
+        let allowExp = allowUnverifiedZteWrites
         let used = smsUsedCount
         let total = smsTotalCapacity
         let ip = gatewayIP
@@ -2099,8 +2238,10 @@ public final class MiFiViewModel: ObservableObject {
                     recipient: recipient,
                     body: body,
                     activeSim: activeSim,
+                    scheme: scheme,
                     smsUsed: used,
-                    smsTotal: total
+                    smsTotal: total,
+                    allowUnverifiedWrites: allowExp
                 )
             }
             // Clear draft ONLY after confirmed send (`sms_cmd_status_result == "3"`), preserving any new text typed meanwhile
@@ -2140,6 +2281,8 @@ public final class MiFiViewModel: ObservableObject {
         extendGracePeriod(seconds: 60.0)
 
         let ip = gatewayIP
+        let scheme = currentSimSlotScheme
+        let allowExp = allowUnverifiedZteWrites
         let client = routerClient
 
         defer {
@@ -2150,12 +2293,17 @@ public final class MiFiViewModel: ObservableObject {
 
         do {
             let task = Task {
-                try await client.switchSim(ip: ip, target: target)
+                try await client.switchSim(
+                    ip: ip,
+                    target: target,
+                    scheme: scheme,
+                    allowUnverifiedWrites: allowExp
+                )
             }
             try await task.value
             switchingTargetSim = nil
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
-            showToast("已切换至 \(target.shortTitle)")
+            showToast("已切换至 \(target.shortTitle(for: currentSimSlotScheme))")
             return true
         } catch {
             switchingTargetSim = nil
@@ -2204,6 +2352,31 @@ public final class MiFiViewModel: ObservableObject {
         }
     }
 
+    public func setIncludePrereleaseUpdates(_ enabled: Bool) {
+        let wasEnabled = includePrereleaseUpdates
+        includePrereleaseUpdates = enabled
+        defaults.set(enabled, forKey: Keys.includePrereleaseUpdates)
+
+        if wasEnabled && !enabled {
+            autoUpdateCheckTask?.cancel()
+            autoUpdateCheckTask = nil
+            switch updateState {
+            case .available(let release) where release.isPrerelease:
+                updateState = .idle
+            case .failed(_, let .some(release)) where release.isPrerelease:
+                updateState = .idle
+            case .upToDate:
+                updateState = .idle
+            default:
+                break
+            }
+        } else if !wasEnabled && enabled {
+            if case .upToDate = updateState {
+                updateState = .idle
+            }
+        }
+    }
+
     public func startPeriodicAutoUpdateScheduleIfNeeded() {
         periodicUpdateLoopTask?.cancel()
         periodicUpdateLoopTask = nil
@@ -2247,16 +2420,17 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         let updater = appUpdater
+        let includePrerelease = includePrereleaseUpdates
         autoUpdateCheckTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.autoUpdateCheckTask = nil }
             do {
-                let candidate = try await updater.checkForUpdates()
+                let candidate = try await updater.checkForUpdates(includePrerelease: includePrerelease)
                 guard !Task.isCancelled else { return }
                 self.hasCompletedLaunchUpdateCheck = true
                 self.lastSilentUpdateFailureAt = nil
                 self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
-                if let release = candidate {
+                if let release = candidate, (self.includePrereleaseUpdates || !release.isPrerelease) {
                     self.updateState = .available(release)
                 }
             } catch {
@@ -2279,11 +2453,13 @@ public final class MiFiViewModel: ObservableObject {
         updateActionTask?.cancel()
         updateState = .checking
         let updater = appUpdater
+        let includePrerelease = includePrereleaseUpdates
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                if let release = try await updater.checkForUpdates() {
+                if let release = try await updater.checkForUpdates(includePrerelease: includePrerelease),
+                   (self.includePrereleaseUpdates || !release.isPrerelease) {
                     guard !Task.isCancelled else { return }
                     self.hasCompletedLaunchUpdateCheck = true
                     self.lastSilentUpdateFailureAt = nil

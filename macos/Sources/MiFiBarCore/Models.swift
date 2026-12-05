@@ -94,6 +94,67 @@ public enum ThermalLevel: String, Codable, Equatable, Sendable {
     case unknown
 }
 
+public enum ZteDeviceFamily: String, CaseIterable, Codable, Equatable, Sendable {
+    case f50Pro
+    case u30Pro
+    case v50
+    case u30
+    case m3
+    case f40RedCap
+    case f50
+    case genericZte
+}
+
+public enum SimSlotScheme: String, CaseIterable, Codable, Equatable, Sendable {
+    case f50ProDualPhysicalAndEsim
+    case v50SinglePhysicalAndEsim
+    case dualSlot01
+    case singlePhysical
+}
+
+public enum WriteSupportTier: String, CaseIterable, Codable, Equatable, Sendable {
+    case verified
+    case unverifiedReadOnly
+}
+
+public struct ZteDeviceProfile: Equatable, Sendable {
+    public var family: ZteDeviceFamily
+    public var displayName: String
+    public var simSlotScheme: SimSlotScheme
+    public var writeSupportTier: WriteSupportTier
+    public var requiresAuthForRead: Bool
+    public var defaultSupportedCards: [SimCardOption]?
+    public var probedModelName: String?
+
+    public init(
+        family: ZteDeviceFamily,
+        displayName: String,
+        simSlotScheme: SimSlotScheme,
+        writeSupportTier: WriteSupportTier,
+        requiresAuthForRead: Bool = false,
+        defaultSupportedCards: [SimCardOption]? = nil,
+        probedModelName: String? = nil
+    ) {
+        self.family = family
+        self.displayName = displayName
+        self.simSlotScheme = simSlotScheme
+        self.writeSupportTier = writeSupportTier
+        self.requiresAuthForRead = requiresAuthForRead
+        self.defaultSupportedCards = defaultSupportedCards
+        self.probedModelName = probedModelName
+    }
+
+    public static let f50ProDefault = ZteDeviceProfile(
+        family: .f50Pro,
+        displayName: "F50 Pro",
+        simSlotScheme: .f50ProDualPhysicalAndEsim,
+        writeSupportTier: .verified,
+        requiresAuthForRead: false,
+        defaultSupportedCards: nil,
+        probedModelName: "MU3356"
+    )
+}
+
 public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case sim1 = "11"
     case sim2 = "12"
@@ -107,29 +168,133 @@ public enum SimCardOption: String, CaseIterable, Identifiable, Codable, Sendable
     public var id: String { rawValue }
 
     public var shortTitle: String {
-        switch self {
-        case .sim1: return "实体 SIM1"
-        case .sim2: return "实体 SIM2"
-        case .esimCM: return "移动 eSIM"
-        case .esimCT: return "电信 eSIM"
-        case .esimCU: return "联通 eSIM"
-        }
+        shortTitle(for: .f50ProDualPhysicalAndEsim)
     }
 
     public var fullTitle: String {
-        switch self {
-        case .sim1: return "实体 SIM1"
-        case .sim2: return "实体 SIM2"
-        case .esimCM: return "内置移动 eSIM"
-        case .esimCT: return "内置电信 eSIM"
-        case .esimCU: return "内置联通 eSIM"
-        }
+        fullTitle(for: .f50ProDualPhysicalAndEsim)
     }
 
     public var isBuiltInESIM: Bool {
-        switch self {
-        case .sim1, .sim2: return false
-        case .esimCM, .esimCT, .esimCU: return true
+        isBuiltInESIM(for: .f50ProDualPhysicalAndEsim)
+    }
+
+    public func shortTitle(for scheme: SimSlotScheme) -> String {
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim:
+            switch self {
+            case .sim1: return "实体 SIM1"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "移动 eSIM"
+            case .esimCT: return "电信 eSIM"
+            case .esimCU: return "联通 eSIM"
+            }
+        case .v50SinglePhysicalAndEsim:
+            switch self {
+            case .sim1: return "外置 SIM"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "移动 eSIM"
+            case .esimCT: return "电信 eSIM"
+            case .esimCU: return "联通 eSIM"
+            }
+        case .dualSlot01:
+            switch self {
+            case .sim1: return "卡槽 1"
+            case .sim2: return "卡槽 2"
+            case .esimCM: return "移动 eSIM"
+            case .esimCT: return "电信 eSIM"
+            case .esimCU: return "联通 eSIM"
+            }
+        case .singlePhysical:
+            switch self {
+            case .sim1: return "当前 SIM"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "移动 eSIM"
+            case .esimCT: return "电信 eSIM"
+            case .esimCU: return "联通 eSIM"
+            }
+        }
+    }
+
+    public func fullTitle(for scheme: SimSlotScheme) -> String {
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim:
+            switch self {
+            case .sim1: return "实体 SIM1"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "内置移动 eSIM"
+            case .esimCT: return "内置电信 eSIM"
+            case .esimCU: return "内置联通 eSIM"
+            }
+        case .v50SinglePhysicalAndEsim:
+            switch self {
+            case .sim1: return "外置 SIM"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "内置移动 eSIM"
+            case .esimCT: return "内置电信 eSIM"
+            case .esimCU: return "内置联通 eSIM"
+            }
+        case .dualSlot01:
+            switch self {
+            case .sim1: return "卡槽 1"
+            case .sim2: return "卡槽 2"
+            case .esimCM: return "内置移动 eSIM"
+            case .esimCT: return "内置电信 eSIM"
+            case .esimCU: return "内置联通 eSIM"
+            }
+        case .singlePhysical:
+            switch self {
+            case .sim1: return "当前 SIM"
+            case .sim2: return "实体 SIM2"
+            case .esimCM: return "内置移动 eSIM"
+            case .esimCT: return "内置电信 eSIM"
+            case .esimCU: return "内置联通 eSIM"
+            }
+        }
+    }
+
+    public func isBuiltInESIM(for scheme: SimSlotScheme) -> Bool {
+        switch scheme {
+        case .dualSlot01, .singlePhysical:
+            return false
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            switch self {
+            case .sim1, .sim2: return false
+            case .esimCM, .esimCT, .esimCU: return true
+            }
+        }
+    }
+
+    /// Maps logical `SimCardOption` to the router wire `sim_slot` value for `SEND_SMS` and `SET_SIM_SLOT`.
+    /// Returns `nil` for `.singlePhysical` where `SEND_SMS` must omit `sim_slot` and SIM switching is unsupported.
+    public func wireSlotValue(for scheme: SimSlotScheme) -> String? {
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return rawValue
+        case .dualSlot01:
+            switch self {
+            case .sim1: return "0"
+            case .sim2: return "1"
+            case .esimCM, .esimCT, .esimCU: return rawValue
+            }
+        case .singlePhysical:
+            return nil
+        }
+    }
+
+    public static func fromWireSlot(_ raw: String, scheme: SimSlotScheme) -> SimCardOption? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return SimCardOption(rawValue: trimmed)
+        case .dualSlot01:
+            switch trimmed {
+            case "0", "11": return .sim1
+            case "1", "12": return .sim2
+            default: return nil
+            }
+        case .singlePhysical:
+            return .sim1
         }
     }
 }
@@ -168,6 +333,15 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
     public var modelName: String
     public var isDualSimSmartSwitchOn: Bool
     public var supportedCards: [SimCardOption]
+    public var deviceFamily: ZteDeviceFamily
+    public var deviceDisplayName: String
+    public var simSlotScheme: SimSlotScheme
+    public var writeSupportTier: WriteSupportTier
+    public var requiresAuthForRead: Bool
+    public var isLockedAwaitingReadPassword: Bool
+    public var readAuthErrorMessage: String?
+    public var batteryPercent: Int?
+    public var isBatteryCharging: Bool
 
     public var topPillText: String {
         guard networkBadge != "无服务",
@@ -176,6 +350,51 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
             return networkBadge
         }
         return "\(networkBadge) · \(band)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceTitle
+        case networkBadge
+        case primaryBand
+        case isConnected
+        case pppStatusText
+        case carrierName
+        case activeSim
+        case signalBars4
+        case downloadMbps
+        case uploadMbps
+        case qciSummary
+        case cpuTempC
+        case thermalLevel
+        case bandSummary
+        case qciLabel
+        case compactModulationText
+        case rsrp
+        case rsrpGrade
+        case sinr
+        case sinrGrade
+        case rsrq
+        case rsrqGrade
+        case modulationSummary
+        case pciText
+        case deviceRawUsedBytes
+        case hasValidDeviceRawBytes
+        case unreadSmsCount
+        case firmwareVersion
+        case crVersion
+        case hardwareVersion
+        case modelName
+        case isDualSimSmartSwitchOn
+        case supportedCards
+        case deviceFamily
+        case deviceDisplayName
+        case simSlotScheme
+        case writeSupportTier
+        case requiresAuthForRead
+        case isLockedAwaitingReadPassword
+        case readAuthErrorMessage
+        case batteryPercent
+        case isBatteryCharging
     }
 
     public init(
@@ -211,7 +430,16 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
         hardwareVersion: String = "",
         modelName: String = "",
         isDualSimSmartSwitchOn: Bool = false,
-        supportedCards: [SimCardOption] = SimCardOption.defaultSupportedCards
+        supportedCards: [SimCardOption] = SimCardOption.defaultSupportedCards,
+        deviceFamily: ZteDeviceFamily = .f50Pro,
+        deviceDisplayName: String = "F50 Pro",
+        simSlotScheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
+        writeSupportTier: WriteSupportTier = .verified,
+        requiresAuthForRead: Bool = false,
+        isLockedAwaitingReadPassword: Bool = false,
+        readAuthErrorMessage: String? = nil,
+        batteryPercent: Int? = nil,
+        isBatteryCharging: Bool = false
     ) {
         self.deviceTitle = deviceTitle
         self.networkBadge = networkBadge
@@ -246,6 +474,61 @@ public struct OverviewSnapshot: Codable, Equatable, Sendable {
         self.modelName = modelName
         self.isDualSimSmartSwitchOn = isDualSimSmartSwitchOn
         self.supportedCards = supportedCards
+        self.deviceFamily = deviceFamily
+        self.deviceDisplayName = deviceDisplayName
+        self.simSlotScheme = simSlotScheme
+        self.writeSupportTier = writeSupportTier
+        self.requiresAuthForRead = requiresAuthForRead
+        self.isLockedAwaitingReadPassword = isLockedAwaitingReadPassword
+        self.readAuthErrorMessage = readAuthErrorMessage
+        self.batteryPercent = batteryPercent
+        self.isBatteryCharging = isBatteryCharging
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceTitle = try c.decodeIfPresent(String.self, forKey: .deviceTitle) ?? "MiFiBar"
+        self.networkBadge = try c.decodeIfPresent(String.self, forKey: .networkBadge) ?? "无服务"
+        self.primaryBand = try c.decodeIfPresent(String.self, forKey: .primaryBand)
+        self.isConnected = try c.decodeIfPresent(Bool.self, forKey: .isConnected) ?? false
+        self.pppStatusText = try c.decodeIfPresent(String.self, forKey: .pppStatusText) ?? "未连接"
+        self.carrierName = try c.decodeIfPresent(String.self, forKey: .carrierName) ?? "未知运营商"
+        self.activeSim = try c.decodeIfPresent(SimCardOption.self, forKey: .activeSim)
+        self.signalBars4 = try c.decodeIfPresent(Int.self, forKey: .signalBars4) ?? 0
+        self.downloadMbps = try c.decodeIfPresent(Double.self, forKey: .downloadMbps)
+        self.uploadMbps = try c.decodeIfPresent(Double.self, forKey: .uploadMbps)
+        self.qciSummary = try c.decodeIfPresent(String.self, forKey: .qciSummary) ?? "—"
+        self.cpuTempC = try c.decodeIfPresent(Int.self, forKey: .cpuTempC)
+        self.thermalLevel = try c.decodeIfPresent(ThermalLevel.self, forKey: .thermalLevel) ?? .unknown
+        self.bandSummary = try c.decodeIfPresent(String.self, forKey: .bandSummary) ?? "—"
+        self.qciLabel = try c.decodeIfPresent(String.self, forKey: .qciLabel)
+        self.compactModulationText = try c.decodeIfPresent(String.self, forKey: .compactModulationText)
+        self.rsrp = try c.decodeIfPresent(Double.self, forKey: .rsrp)
+        self.rsrpGrade = try c.decodeIfPresent(SignalGrade.self, forKey: .rsrpGrade)
+        self.sinr = try c.decodeIfPresent(Double.self, forKey: .sinr)
+        self.sinrGrade = try c.decodeIfPresent(SignalGrade.self, forKey: .sinrGrade)
+        self.rsrq = try c.decodeIfPresent(Double.self, forKey: .rsrq)
+        self.rsrqGrade = try c.decodeIfPresent(SignalGrade.self, forKey: .rsrqGrade)
+        self.modulationSummary = try c.decodeIfPresent(String.self, forKey: .modulationSummary) ?? "调制 —"
+        self.pciText = try c.decodeIfPresent(String.self, forKey: .pciText) ?? "PCI —"
+        self.deviceRawUsedBytes = try c.decodeIfPresent(UInt64.self, forKey: .deviceRawUsedBytes) ?? 0
+        self.hasValidDeviceRawBytes = try c.decodeIfPresent(Bool.self, forKey: .hasValidDeviceRawBytes)
+        self.unreadSmsCount = try c.decodeIfPresent(Int.self, forKey: .unreadSmsCount) ?? 0
+        self.firmwareVersion = try c.decodeIfPresent(String.self, forKey: .firmwareVersion) ?? ""
+        self.crVersion = try c.decodeIfPresent(String.self, forKey: .crVersion) ?? ""
+        self.hardwareVersion = try c.decodeIfPresent(String.self, forKey: .hardwareVersion) ?? ""
+        self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
+        self.isDualSimSmartSwitchOn = try c.decodeIfPresent(Bool.self, forKey: .isDualSimSmartSwitchOn) ?? false
+        self.supportedCards = try c.decodeIfPresent([SimCardOption].self, forKey: .supportedCards) ?? SimCardOption.defaultSupportedCards
+        self.deviceFamily = try c.decodeIfPresent(ZteDeviceFamily.self, forKey: .deviceFamily) ?? .f50Pro
+        self.deviceDisplayName = try c.decodeIfPresent(String.self, forKey: .deviceDisplayName) ?? "F50 Pro"
+        self.simSlotScheme = try c.decodeIfPresent(SimSlotScheme.self, forKey: .simSlotScheme) ?? .f50ProDualPhysicalAndEsim
+        self.writeSupportTier = try c.decodeIfPresent(WriteSupportTier.self, forKey: .writeSupportTier) ?? .verified
+        self.requiresAuthForRead = try c.decodeIfPresent(Bool.self, forKey: .requiresAuthForRead) ?? false
+        self.isLockedAwaitingReadPassword = try c.decodeIfPresent(Bool.self, forKey: .isLockedAwaitingReadPassword) ?? false
+        self.readAuthErrorMessage = try c.decodeIfPresent(String.self, forKey: .readAuthErrorMessage)
+        self.batteryPercent = try c.decodeIfPresent(Int.self, forKey: .batteryPercent)
+        self.isBatteryCharging = try c.decodeIfPresent(Bool.self, forKey: .isBatteryCharging) ?? false
     }
 }
 

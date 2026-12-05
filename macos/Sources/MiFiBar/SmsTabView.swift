@@ -21,8 +21,9 @@ struct SmsTabView: View {
 
     var body: some View {
         let locked = viewModel.isWriteLocked
+        let scheme = viewModel.currentSimSlotScheme
         let activeSim = viewModel.snapshot?.activeSim
-        let isBuiltInESIM = activeSim?.isBuiltInESIM == true
+        let isBuiltInESIM = activeSim?.isBuiltInESIM(for: scheme) == true
         let totalCap = viewModel.smsTotalCapacity
         let usedCount = viewModel.smsUsedCount
         let isStorageFull = totalCap > 0 && usedCount >= totalCap
@@ -52,7 +53,7 @@ struct SmsTabView: View {
         VStack(spacing: 0) {
             // Top Capacity + Cleanup + Compose Button Bar
             HStack(spacing: 6) {
-                let simSuffix = activeSim?.shortTitle ?? "设备存储"
+                let simSuffix = activeSim?.shortTitle(for: scheme) ?? "设备存储"
                 let countColor: Color = {
                     if isStorageFull { return theme.red }
                     if isNearFull { return theme.orange }
@@ -422,7 +423,7 @@ struct SmsTabView: View {
 
             if isConfirmingSend {
                 let cleanRecipient = normalizedRecipient(viewModel.smsDraftRecipient)
-                let simLabel = activeSim?.shortTitle ?? "当前 SIM"
+                let simLabel = activeSim?.shortTitle(for: viewModel.currentSimSlotScheme) ?? "当前 SIM"
                 VStack(alignment: .leading, spacing: 8) {
                     Text("确认经 \(simLabel) 发往 \(cleanRecipient)（\(counter.parts) 条）？")
                         .font(.system(size: 11.5))

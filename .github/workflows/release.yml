@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 Git 标签（例如 v1.0.5）"
+        description: "要发布的 Git 标签（例如 v1.1.0）"
         required: true
         type: string
+      channel:
+        description: "发布通道（auto 按标签附注/提交标记识别 / preview 预览版 / stable 稳定版或一键转正）"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - preview
+          - stable
 
 permissions:
   contents: write
@@ -19,6 +28,7 @@ jobs:
     runs-on: macos-15-intel
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      INPUT_CHANNEL: ${{ inputs.channel || 'auto' }}
     steps:
       - name: Validate release tag
         run: |
@@ -32,6 +42,79 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
+
+      - name: Resolve release channel and release notes
+        run: |
+          TAG_CONTENTS="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(contents)')"
+          TAG_TYPE="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(objecttype)')"
+          COMMIT_FULL="$(git log -1 --format=%B "${RELEASE_TAG}^{commit}")"
+          COMMIT_BODY="$(git log -1 --format=%b "${RELEASE_TAG}^{commit}")"
+          PREV_TAG="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
+
+          INPUT_CHANNEL_ENV="${INPUT_CHANNEL}" \
+          TAG_CONTENTS_ENV="$TAG_CONTENTS" \
+          TAG_TYPE_ENV="$TAG_TYPE" \
+          COMMIT_FULL_ENV="$COMMIT_FULL" \
+          COMMIT_BODY_ENV="$COMMIT_BODY" \
+          PREV_TAG_ENV="$PREV_TAG" \
+          CURR_TAG_ENV="${RELEASE_TAG}" \
+          python3 - <<'PY'
+          import os
+          import re
+
+          input_channel = os.environ.get("INPUT_CHANNEL_ENV", "auto").strip().lower()
+          tag_contents = os.environ.get("TAG_CONTENTS_ENV", "")
+          tag_type = os.environ.get("TAG_TYPE_ENV", "").strip()
+          commit_full = os.environ.get("COMMIT_FULL_ENV", "")
+          commit_body = os.environ.get("COMMIT_BODY_ENV", "")
+
+          marker_re = re.compile(r"\[(?:preview|prerelease)\]", re.IGNORECASE)
+          strip_marker_re = re.compile(r"\[(?:preview|prerelease)\]\s*", re.IGNORECASE)
+
+          if input_channel in ("preview", "stable"):
+              channel = input_channel
+          else:
+              combined_meta = f"{tag_contents}\n{commit_full}"
+              channel = "preview" if marker_re.search(combined_meta) else "stable"
+
+          raw_notes = commit_body.strip()
+          if not raw_notes and tag_type == "tag" and tag_contents.strip():
+              tag_lines = tag_contents.strip().splitlines()
+              after_subject = "\n".join(tag_lines[1:]).strip()
+              raw_notes = after_subject if after_subject else tag_lines[0]
+
+          clean_lines = []
+          for ln in raw_notes.splitlines():
+              stripped = ln.strip()
+              if stripped.startswith(("Verified:", "Revert:", "Full Changelog:")):
+                  continue
+              cleaned = strip_marker_re.sub("", ln)
+              if stripped and not cleaned.strip():
+                  continue
+              clean_lines.append(cleaned)
+
+          notes = "\n".join(clean_lines).strip()
+          with open("clean_notes.txt", "w", encoding="utf-8") as f:
+              f.write(notes)
+
+          prev_tag = os.environ.get("PREV_TAG_ENV", "").strip()
+          curr_tag = os.environ["CURR_TAG_ENV"].strip()
+          changelog_url = (
+              f"https://github.com/xxooioo/MiFiBar/compare/{prev_tag}...{curr_tag}"
+              if prev_tag else f"https://github.com/xxooioo/MiFiBar/commits/{curr_tag}"
+          )
+          gh_notes = (
+              f"{notes}\n\n**Full Changelog**: {changelog_url}"
+              if notes else f"**Full Changelog**: {changelog_url}"
+          )
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(gh_notes + "\n")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"RELEASE_CHANNEL={channel}\n")
+
+          print(f"Resolved RELEASE_CHANNEL={channel} for {curr_tag}")
+          PY
 
       - name: Run unit tests
         run: |
@@ -72,32 +155,12 @@ jobs:
         run: |
           DMG_FILE="MiFiBar-macOS-universal.dmg"
           ZIP_FILE="MiFiBar-macOS-universal.zip"
-          PREV_TAG="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
-          COMMIT_BODY="$(git log -1 --format=%b "${RELEASE_TAG}^{commit}")"
 
-          PREV_TAG_ENV="$PREV_TAG" \
-          CURR_TAG_ENV="${RELEASE_TAG}" \
-          BODY_ENV="$COMMIT_BODY" \
-          python3 - <<'PY' > release_notes.md
-          import os
-
-          raw_body = os.environ.get("BODY_ENV", "")
-          clean_lines = [
-              ln for ln in raw_body.splitlines()
-              if not ln.strip().startswith(("Verified:", "Revert:", "Full Changelog:"))
-          ]
-          notes = "\n".join(clean_lines).strip()
-          prev_tag = os.environ.get("PREV_TAG_ENV", "").strip()
-          curr_tag = os.environ["CURR_TAG_ENV"].strip()
-          changelog_url = (
-              f"https://github.com/xxooioo/MiFiBar/compare/{prev_tag}...{curr_tag}"
-              if prev_tag else f"https://github.com/xxooioo/MiFiBar/commits/{curr_tag}"
-          )
-          if notes:
-              print(f"{notes}\n\n**Full Changelog**: {changelog_url}")
-          else:
-              print(f"**Full Changelog**: {changelog_url}")
-          PY
+          if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+            GH_CHANNEL_FLAGS=(--prerelease --latest=false)
+          else
+            GH_CHANNEL_FLAGS=(--prerelease=false --latest=true)
+          fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
@@ -107,17 +170,19 @@ jobs:
               --clobber
             gh release edit "${RELEASE_TAG}" \
               --title "MiFiBar ${RELEASE_TAG}" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md \
+              "${GH_CHANNEL_FLAGS[@]}"
           else
             gh release create "${RELEASE_TAG}" \
               "$DMG_FILE" \
               "$ZIP_FILE" \
               "${ZIP_FILE}.sha256" \
               --title "MiFiBar ${RELEASE_TAG}" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md \
+              "${GH_CHANNEL_FLAGS[@]}"
           fi
 
-      - name: Sync source, auto-update feed & web Release to CNB mirror
+      - name: Sync source, web Release & auto-update feed to CNB mirror
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
@@ -130,7 +195,6 @@ jobs:
           ZIP_FILE="MiFiBar-macOS-universal.zip"
           SHA256_HEX="$(awk '{print $1}' "${ZIP_FILE}.sha256")"
           FILE_SIZE="$(wc -c < "$ZIP_FILE" | tr -d ' ')"
-          COMMIT_BODY="$(git log -1 --format=%b "${RELEASE_TAG}^{commit}")"
           AUTH_HEADER="Authorization: Basic $(printf 'cnb:%s' "$CNB_TOKEN" | base64 | tr -d '\r\n')"
           CNB_REPO_URL="https://cnb.cool/xxooioo/MiFiBar.git"
 
@@ -143,53 +207,10 @@ jobs:
             "${MAIN_SRC}:refs/heads/main" \
             "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
 
-          # 2. Publish single-commit orphan `releases` branch (anonymous raw feed for in-app AppUpdater)
-          SYNC_DIR="$(mktemp -d)"
-          cp "$ZIP_FILE" "$SYNC_DIR/MiFiBar-macOS-universal.zip"
-
+          # 2. Publish web Release card & upload .dmg + .zip attachments via CNB OpenAPI first
           TAG_ENV="${RELEASE_TAG}" \
-          SHA_ENV="$SHA256_HEX" \
-          SIZE_ENV="$FILE_SIZE" \
-          NOTES_ENV="$COMMIT_BODY" \
-          OUT_JSON="$SYNC_DIR/latest.json" \
-          python3 - <<'PY'
-          import json, os
-
-          tag = os.environ["TAG_ENV"].strip()
-          raw_notes = os.environ.get("NOTES_ENV", "")
-          clean_lines = [
-              ln for ln in raw_notes.splitlines()
-              if not ln.strip().startswith(("Verified:", "Revert:", "Full Changelog:"))
-          ]
-          notes = "\n".join(clean_lines).strip()
-
-          payload = {
-              "tag_name": tag,
-              "release_notes": notes,
-              "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
-              "dmg_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest/download/MiFiBar-macOS-universal.dmg",
-              "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
-              "sha256": os.environ["SHA_ENV"],
-              "size": int(os.environ["SIZE_ENV"]),
-          }
-          with open(os.environ["OUT_JSON"], "w", encoding="utf-8") as f:
-              json.dump(payload, f, ensure_ascii=False, indent=2)
-          PY
-
-          (
-            cd "$SYNC_DIR"
-            git init -b releases
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add MiFiBar-macOS-universal.zip latest.json
-            git commit -m "release: MiFiBar ${RELEASE_TAG}"
-            git -c http.extraHeader="$AUTH_HEADER" push --force "$CNB_REPO_URL" releases:releases
-          )
-          rm -rf "$SYNC_DIR"
-
-          # 3. Publish web Release card & upload .dmg + .zip attachments via CNB OpenAPI
-          TAG_ENV="${RELEASE_TAG}" \
-          NOTES_ENV="$COMMIT_BODY" \
+          CHANNEL_ENV="${RELEASE_CHANNEL}" \
+          NOTES_FILE="clean_notes.txt" \
           DMG_ENV="$DMG_FILE" \
           ZIP_ENV="$ZIP_FILE" \
           python3 - <<'PY'
@@ -205,15 +226,13 @@ jobs:
           REPO_SLUG = "xxooioo/MiFiBar"
           TOKEN = os.environ["CNB_TOKEN"].strip()
           TAG = os.environ["TAG_ENV"].strip()
-          RAW_NOTES = os.environ.get("NOTES_ENV", "")
-          ASSETS = [os.environ["DMG_ENV"], os.environ["ZIP_ENV"]]
-
-          clean_lines = [
-              ln for ln in RAW_NOTES.splitlines()
-              if not ln.strip().startswith(("Verified:", "Revert:", "Full Changelog:"))
-          ]
-          body_text = "\n".join(clean_lines).strip() or f"MiFiBar {TAG}"
+          IS_PREVIEW = (os.environ["CHANNEL_ENV"].strip() == "preview")
+          MAKE_LATEST = "false" if IS_PREVIEW else "true"
+          with open(os.environ["NOTES_FILE"], "r", encoding="utf-8") as nf:
+              notes_text = nf.read().strip()
+          body_text = notes_text or f"MiFiBar {TAG}"
           release_title = f"MiFiBar {TAG}"
+          ASSETS = [os.environ["DMG_ENV"], os.environ["ZIP_ENV"]]
 
           def api_request(method: str, url: str, json_body=None, expected=(200, 201)):
               data = None
@@ -249,7 +268,7 @@ jobs:
               except Exception:
                   return status, {}
 
-          # 3a. Create or update CNB Release for tag
+          # 2a. Create or update CNB Release for tag
           encoded_tag = urllib.parse.quote(TAG, safe="")
           status, existing = api_request(
               "GET",
@@ -259,7 +278,7 @@ jobs:
 
           if status == 200 and existing.get("id"):
               release_id = str(existing["id"])
-              print(f"Updating existing CNB release {TAG} (id={release_id})...")
+              print(f"Updating existing CNB release {TAG} (id={release_id}, channel={'preview' if IS_PREVIEW else 'stable'})...")
               api_request(
                   "PATCH",
                   f"{API_BASE}/{REPO_SLUG}/-/releases/{urllib.parse.quote(release_id, safe='')}",
@@ -267,13 +286,13 @@ jobs:
                       "name": release_title,
                       "body": body_text,
                       "draft": False,
-                      "prerelease": False,
-                      "make_latest": "true",
+                      "prerelease": IS_PREVIEW,
+                      "make_latest": MAKE_LATEST,
                   },
                   expected=(200,),
               )
           else:
-              print(f"Creating CNB release {TAG}...")
+              print(f"Creating CNB release {TAG} (channel={'preview' if IS_PREVIEW else 'stable'})...")
               _, created = api_request(
                   "POST",
                   f"{API_BASE}/{REPO_SLUG}/-/releases",
@@ -283,8 +302,8 @@ jobs:
                       "name": release_title,
                       "body": body_text,
                       "draft": False,
-                      "prerelease": False,
-                      "make_latest": "true",
+                      "prerelease": IS_PREVIEW,
+                      "make_latest": MAKE_LATEST,
                   },
                   expected=(200, 201),
               )
@@ -292,7 +311,7 @@ jobs:
               if not release_id:
                   raise RuntimeError(f"CNB POST release succeeded without returning id: {created}")
 
-          # 3b. Upload each release asset (pre-signed PUT + confirmation POST, up to 3 attempts)
+          # 2b. Upload each release asset (pre-signed PUT + confirmation POST, up to 3 attempts)
           def upload_asset(file_path: str) -> None:
               file_name = os.path.basename(file_path)
               file_size = os.path.getsize(file_path)
@@ -347,3 +366,84 @@ jobs:
 
           print(f"CNB web release published: https://cnb.cool/{REPO_SLUG}/-/releases/tag/{TAG}")
           PY
+
+          # 3. Publish single-commit orphan `releases` branch (anonymous raw feed for in-app AppUpdater)
+          SYNC_DIR="$(mktemp -d)"
+          REMOTE_RELEASES_REF="$(git -c http.extraHeader="$AUTH_HEADER" ls-remote --heads "$CNB_REPO_URL" refs/heads/releases)"
+          if [[ -n "$REMOTE_RELEASES_REF" ]]; then
+            EXISTING_DIR="$(mktemp -d)"
+            git -c http.extraHeader="$AUTH_HEADER" clone --depth 1 --branch releases "$CNB_REPO_URL" "$EXISTING_DIR"
+            rm -rf "$EXISTING_DIR/.git"
+            cp -a "$EXISTING_DIR/." "$SYNC_DIR/"
+            rm -rf "$EXISTING_DIR"
+          fi
+
+          if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+            if [[ -n "$REMOTE_RELEASES_REF" && ( ! -f "$SYNC_DIR/latest.json" || ! -f "$SYNC_DIR/MiFiBar-macOS-universal.zip" ) ]]; then
+              echo "Error: Refusing preview sync because existing stable latest.json or MiFiBar-macOS-universal.zip is missing!" >&2
+              rm -rf "$SYNC_DIR"
+              exit 1
+            fi
+            cp "$ZIP_FILE" "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
+          else
+            rm -f "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
+            cp "$ZIP_FILE" "$SYNC_DIR/MiFiBar-macOS-universal.zip"
+          fi
+
+          TAG_ENV="${RELEASE_TAG}" \
+          CHANNEL_ENV="${RELEASE_CHANNEL}" \
+          SHA_ENV="$SHA256_HEX" \
+          SIZE_ENV="$FILE_SIZE" \
+          NOTES_FILE="clean_notes.txt" \
+          SYNC_DIR_ENV="$SYNC_DIR" \
+          python3 - <<'PY'
+          import json
+          import os
+
+          tag = os.environ["TAG_ENV"].strip()
+          is_preview = (os.environ["CHANNEL_ENV"].strip() == "preview")
+          sync_dir = os.environ["SYNC_DIR_ENV"]
+          with open(os.environ["NOTES_FILE"], "r", encoding="utf-8") as nf:
+              notes = nf.read().strip()
+
+          if is_preview:
+              preview_payload = {
+                  "tag_name": tag,
+                  "prerelease": True,
+                  "release_notes": notes,
+                  "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
+                  "dmg_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/download/{tag}/MiFiBar-macOS-universal.dmg",
+                  "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal-preview.zip",
+                  "sha256": os.environ["SHA_ENV"],
+                  "size": int(os.environ["SIZE_ENV"]),
+              }
+              with open(os.path.join(sync_dir, "latest-preview.json"), "w", encoding="utf-8") as f:
+                  json.dump(preview_payload, f, ensure_ascii=False, indent=2)
+                  f.write("\n")
+          else:
+              stable_payload = {
+                  "tag_name": tag,
+                  "prerelease": False,
+                  "release_notes": notes,
+                  "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
+                  "dmg_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest/download/MiFiBar-macOS-universal.dmg",
+                  "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
+                  "sha256": os.environ["SHA_ENV"],
+                  "size": int(os.environ["SIZE_ENV"]),
+              }
+              for filename in ("latest.json", "latest-preview.json"):
+                  with open(os.path.join(sync_dir, filename), "w", encoding="utf-8") as f:
+                      json.dump(stable_payload, f, ensure_ascii=False, indent=2)
+                      f.write("\n")
+          PY
+
+          (
+            cd "$SYNC_DIR"
+            git init -b releases
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "release(${RELEASE_CHANNEL}): MiFiBar ${RELEASE_TAG}"
+            git -c http.extraHeader="$AUTH_HEADER" push --force "$CNB_REPO_URL" releases:releases
+          )
+          rm -rf "$SYNC_DIR"

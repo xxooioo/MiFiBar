@@ -197,32 +197,70 @@ public final class TrafficLedgerStore {
 
     // MARK: - Card Key & Civil Period Helpers
 
-    /// Resolves canonical ledger key:
-    /// - Built-in eSIM (`0` / `1` / `2`): stable slot key (`slot:0` / `slot:1` / `slot:2`) so profile refresh never orphans quota.
-    /// - Physical SIM (`11` / `12`): `iccid:<sha256_prefix16>` when valid ICCID is ready; returns `nil` during transient empty ICCID on init.
-    public static func canonicalCardKey(sim: SimCardOption, iccid: String) -> String? {
-        switch sim {
-        case .esimCM:
-            return "slot:0"
-        case .esimCT:
-            return "slot:1"
-        case .esimCU:
-            return "slot:2"
-        case .sim1, .sim2:
-            let trimmed = iccid.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 10 else { return nil }
-            return "iccid:\(ZteCrypto.shortCardHash(trimmed))"
+    public static func fallbackSlotKey(for sim: SimCardOption, scheme: SimSlotScheme) -> String {
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return "slot:\(sim.rawValue)"
+        case .dualSlot01:
+            return "slot:dual01:\(sim.rawValue)"
+        case .singlePhysical:
+            return "slot:single:\(sim.rawValue)"
         }
     }
 
-    private func storageKeyForOption(_ option: SimCardOption) -> String {
-        if option.isBuiltInESIM {
-            return "slot:\(option.rawValue)"
+    public static func slotBindingKey(for sim: SimCardOption, scheme: SimSlotScheme) -> String {
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return sim.rawValue
+        case .dualSlot01:
+            return "dual01:\(sim.rawValue)"
+        case .singlePhysical:
+            return "single:\(sim.rawValue)"
         }
-        if let bound = state.slotToCardKey[option.rawValue] {
+    }
+
+    /// Resolves canonical ledger key:
+    /// - Built-in eSIM (`0` / `1` / `2` on F50 Pro / V50): stable slot key (`slot:0` / `slot:1` / `slot:2`) so profile refresh never orphans quota.
+    /// - Physical SIM on `.f50ProDualPhysicalAndEsim` / `.v50SinglePhysicalAndEsim`: `iccid:<sha256_prefix16>` when valid ICCID (`>= 10` chars) is ready; `nil` during transient empty ICCID on init.
+    /// - `.dualSlot01` / `.singlePhysical`: `iccid:<sha256_prefix16>` when valid ICCID is ready; otherwise falls back to namespaced slot key (`slot:dual01:*` / `slot:single:*`) so cloud SIMs or firmwares omitting ICCID still accumulate traffic cleanly.
+    public static func canonicalCardKey(
+        sim: SimCardOption,
+        iccid: String,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim
+    ) -> String? {
+        if sim.isBuiltInESIM(for: scheme) {
+            return fallbackSlotKey(for: sim, scheme: scheme)
+        }
+        let trimmed = iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 10 {
+            return "iccid:\(ZteCrypto.shortCardHash(trimmed))"
+        }
+        switch scheme {
+        case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+            return nil
+        case .dualSlot01, .singlePhysical:
+            return fallbackSlotKey(for: sim, scheme: scheme)
+        }
+    }
+
+    private func storageKeyForOption(_ option: SimCardOption, scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim) -> String {
+        if option.isBuiltInESIM(for: scheme) {
+            return Self.fallbackSlotKey(for: option, scheme: scheme)
+        }
+        let bindingKey = Self.slotBindingKey(for: option, scheme: scheme)
+        if let bound = state.slotToCardKey[bindingKey] {
             return bound
         }
-        return "slot:\(option.rawValue)"
+        return Self.fallbackSlotKey(for: option, scheme: scheme)
+    }
+
+    private func defaultSimOption(for scheme: SimSlotScheme) -> SimCardOption {
+        switch scheme {
+        case .singlePhysical, .v50SinglePhysicalAndEsim:
+            return recordedLastActiveSim ?? .sim1
+        case .dualSlot01, .f50ProDualPhysicalAndEsim:
+            return lastActiveSim
+        }
     }
 
     public func dayStart(for date: Date) -> Date {
@@ -409,6 +447,7 @@ public final class TrafficLedgerStore {
         rxBytes: UInt64?,
         txBytes: UInt64?,
         monthlyTimeSeconds: UInt64?,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) {
         // Gate strictly on ready modem, idle switch state, and valid rx+tx UInt64 values
@@ -417,7 +456,7 @@ public final class TrafficLedgerStore {
               let sim = sim,
               let rx = rxBytes,
               let tx = txBytes,
-              let cardKey = Self.canonicalCardKey(sim: sim, iccid: iccid) else {
+              let cardKey = Self.canonicalCardKey(sim: sim, iccid: iccid, scheme: scheme) else {
             return
         }
 
@@ -426,9 +465,10 @@ public final class TrafficLedgerStore {
         let curMonthStart = monthStart(for: now)
         let isFirstEverCard = (state.lastObservedCardKey == nil)
         let previousCardKey = state.lastObservedCardKey
-        let fallbackSlotKey = "slot:\(sim.rawValue)"
+        let fallbackSlotKey = Self.fallbackSlotKey(for: sim, scheme: scheme)
+        var migratedFromLiveFallbackSlot = false
 
-        // Migrate or merge any offline pre-configured quota/calibration on `slot:11` / `slot:12` once real ICCID arrives
+        // Migrate or merge any offline pre-configured quota/calibration (or live pre-ICCID slot record) once real ICCID arrives
         if fallbackSlotKey != cardKey, let preconfig = state.records.removeValue(forKey: fallbackSlotKey) {
             if var existing = state.records[cardKey] {
                 settlePeriodRollovers(&existing, now: now)
@@ -451,35 +491,56 @@ public final class TrafficLedgerStore {
                 }
                 existing.hasPendingQuotaEdit = nil
                 existing.hasPendingUsageEdit = nil
+                if previousCardKey == fallbackSlotKey && preconfig.hasPendingUsageEdit != true && !existing.needsReanchor {
+                    migratedFromLiveFallbackSlot = true
+                }
                 state.records[cardKey] = existing
             } else {
                 var migrated = preconfig
                 migrated.cardKey = cardKey
-                let preResolved = settlePeriodRollovers(&migrated, now: now)
-                if !preResolved.cycleRolledOver && isFirstEverCard && preconfig.hasPendingUsageEdit != true {
-                    migrated.usedBytes = current
-                    migrated.monthlyUsedBytes = current
-                    migrated.dailyUsedBytes = 0
+                if previousCardKey == fallbackSlotKey && preconfig.lastSampleAt != nil && preconfig.needsReanchor == false {
+                    migratedFromLiveFallbackSlot = true
+                    state.records[cardKey] = migrated
+                } else {
+                    let preResolved = settlePeriodRollovers(&migrated, now: now)
+                    if !preResolved.cycleRolledOver && isFirstEverCard && preconfig.hasPendingUsageEdit != true {
+                        migrated.usedBytes = current
+                        migrated.monthlyUsedBytes = current
+                        migrated.dailyUsedBytes = 0
+                    }
+                    migrated.lastRawBytes = current
+                    migrated.lastRawTime = monthlyTimeSeconds
+                    migrated.lastSampleAt = now
+                    migrated.firstDropSampleAt = nil
+                    migrated.needsReanchor = false
+                    migrated.pendingDropCount = 0
+                    migrated.pendingDropBytes = nil
+                    migrated.pendingDropTime = nil
+                    migrated.hasPendingQuotaEdit = nil
+                    migrated.hasPendingUsageEdit = nil
+                    state.records[cardKey] = migrated
                 }
-                migrated.lastRawBytes = current
-                migrated.lastRawTime = monthlyTimeSeconds
-                migrated.lastSampleAt = now
-                migrated.firstDropSampleAt = nil
-                migrated.needsReanchor = false
-                migrated.pendingDropCount = 0
-                migrated.pendingDropBytes = nil
-                migrated.pendingDropTime = nil
-                migrated.hasPendingQuotaEdit = nil
-                migrated.hasPendingUsageEdit = nil
-                state.records[cardKey] = migrated
             }
         }
 
-        // If a physical SIM was moved from one physical tray to the other, unbind the old tray slot first
-        for (slotRaw, boundKey) in state.slotToCardKey where boundKey == cardKey && slotRaw != sim.rawValue {
-            state.slotToCardKey.removeValue(forKey: slotRaw)
+        // If a physical SIM was moved from one physical tray to the other within the same slot scheme namespace, unbind the old tray slot first
+        let bindingKey = Self.slotBindingKey(for: sim, scheme: scheme)
+        for (slotKey, boundKey) in state.slotToCardKey where boundKey == cardKey && slotKey != bindingKey {
+            let sameNamespace: Bool = {
+                switch scheme {
+                case .f50ProDualPhysicalAndEsim, .v50SinglePhysicalAndEsim:
+                    return !slotKey.contains(":")
+                case .dualSlot01:
+                    return slotKey.hasPrefix("dual01:")
+                case .singlePhysical:
+                    return slotKey.hasPrefix("single:")
+                }
+            }()
+            if sameNamespace {
+                state.slotToCardKey.removeValue(forKey: slotKey)
+            }
         }
-        state.slotToCardKey[sim.rawValue] = cardKey
+        state.slotToCardKey[bindingKey] = cardKey
         state.lastActiveSimRaw = sim.rawValue
 
         guard var record = state.records[cardKey] else {
@@ -534,7 +595,7 @@ public final class TrafficLedgerStore {
         record.hasPendingUsageEdit = nil
 
         // Card switch (manual or `dual_sim_smart_switch`) or offline calibration re-anchor: anchor only (`delta = 0`)
-        if previousCardKey != cardKey || record.needsReanchor {
+        if (previousCardKey != cardKey && !migratedFromLiveFallbackSlot) || record.needsReanchor {
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
             record.lastSampleAt = now
@@ -696,29 +757,33 @@ public final class TrafficLedgerStore {
         recordedLastActiveSim ?? .sim2
     }
 
-    public func hasRecord(for card: SimCardOption) -> Bool {
-        state.records[storageKeyForOption(card)] != nil
+    public func hasRecord(for card: SimCardOption, scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim) -> Bool {
+        state.records[storageKeyForOption(card, scheme: scheme)] != nil
     }
 
     /// Returns `true` when the target card is awaiting a 2nd consecutive poll to confirm a router reboot / counter drop.
-    public func hasPendingDropConfirmation(for card: SimCardOption?) -> Bool {
-        let target = card ?? lastActiveSim
-        guard let rec = state.records[storageKeyForOption(target)] else { return false }
+    public func hasPendingDropConfirmation(
+        for card: SimCardOption?,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim
+    ) -> Bool {
+        let target = card ?? defaultSimOption(for: scheme)
+        guard let rec = state.records[storageKeyForOption(target, scheme: scheme)] else { return false }
         return rec.pendingDropCount >= 1
     }
 
     public func summary(
         for card: SimCardOption?,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         liveDeviceRawBytes: UInt64? = nil,
         now: Date = Date()
     ) -> SimTrafficSummary {
-        let target = card ?? lastActiveSim
-        let key = storageKeyForOption(target)
+        let target = card ?? defaultSimOption(for: scheme)
+        let key = storageKeyForOption(target, scheme: scheme)
         if let rec = state.records[key] {
             let resolved = resolveCounters(for: rec, now: now)
             let devBytes = liveDeviceRawBytes ?? rec.lastRawBytes
             return SimTrafficSummary(
-                cardLabel: target.shortTitle,
+                cardLabel: target.shortTitle(for: scheme),
                 usedBytes: resolved.cycleBytes,
                 dailyUsedBytes: resolved.dayBytes,
                 deviceCounterBytes: devBytes,
@@ -727,7 +792,7 @@ public final class TrafficLedgerStore {
             )
         }
         return SimTrafficSummary(
-            cardLabel: target.shortTitle,
+            cardLabel: target.shortTitle(for: scheme),
             usedBytes: 0,
             dailyUsedBytes: 0,
             deviceCounterBytes: liveDeviceRawBytes ?? 0,
@@ -736,10 +801,17 @@ public final class TrafficLedgerStore {
         )
     }
 
-    public func saveQuota(for card: SimCardOption, quotaGB: Double, resetDay: Int, now: Date = Date()) {
+    public func saveQuota(
+        for card: SimCardOption,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
+        quotaGB: Double,
+        resetDay: Int,
+        now: Date = Date()
+    ) {
         let clampedDay = min(28, max(1, resetDay))
         let cleanQuota = Self.sanitizeGB(quotaGB)
-        let key = storageKeyForOption(card)
+        let key = storageKeyForOption(card, scheme: scheme)
+        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
         let newCycle = billingCycleStart(for: now, resetDay: clampedDay)
         let newCycleKey = cycleKey(for: now, resetDay: clampedDay)
         let todayStart = dayStart(for: now)
@@ -760,7 +832,7 @@ public final class TrafficLedgerStore {
             // Preserve `usedBytes`, `monthlyUsedBytes`, and `dailyUsedBytes` on mid-month `resetDay` edit
             rec.storedCycleStart = newCycle
             rec.storedCycleKey = newCycleKey
-            if (key == "slot:\(card.rawValue)" && !card.isBuiltInESIM) || (state.lastObservedCardKey == nil && rec.lastSampleAt == nil) {
+            if (key == fallbackKey && !card.isBuiltInESIM(for: scheme)) || (state.lastObservedCardKey == nil && rec.lastSampleAt == nil) {
                 rec.hasPendingQuotaEdit = true
             }
             state.records[key] = rec
@@ -816,6 +888,7 @@ public final class TrafficLedgerStore {
 
     public func calibrateUsage(
         for card: SimCardOption,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         usedGB: Double,
         currentOnlineRawBytes: UInt64? = nil,
         isCurrentlyActiveCard: Bool = false,
@@ -823,7 +896,8 @@ public final class TrafficLedgerStore {
     ) {
         let clampedUsed = Self.sanitizeGB(usedGB)
         let targetBytes = UInt64(clampedUsed * SimTrafficSummary.bytesPerGiB)
-        let key = storageKeyForOption(card)
+        let key = storageKeyForOption(card, scheme: scheme)
+        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
         let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
         let todayStart = dayStart(for: now)
 
@@ -844,7 +918,7 @@ public final class TrafficLedgerStore {
             } else {
                 rec.lastSampleAt = nil
                 rec.needsReanchor = true
-                if !card.isBuiltInESIM && key == "slot:\(card.rawValue)" {
+                if !card.isBuiltInESIM(for: scheme) && key == fallbackKey {
                     rec.hasPendingUsageEdit = true
                 } else if state.lastObservedCardKey == nil {
                     rec.hasPendingUsageEdit = true
@@ -882,11 +956,13 @@ public final class TrafficLedgerStore {
     /// Explicitly zeroes billing-cycle, natural-month, and natural-day counters for `card`.
     public func resetUsage(
         for card: SimCardOption,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         currentOnlineRawBytes: UInt64? = nil,
         isCurrentlyActiveCard: Bool = false,
         now: Date = Date()
     ) {
-        let key = storageKeyForOption(card)
+        let key = storageKeyForOption(card, scheme: scheme)
+        let fallbackKey = Self.fallbackSlotKey(for: card, scheme: scheme)
         let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
         let todayStart = dayStart(for: now)
 
@@ -909,7 +985,7 @@ public final class TrafficLedgerStore {
             } else {
                 rec.lastSampleAt = nil
                 rec.needsReanchor = true
-                if !card.isBuiltInESIM && key == "slot:\(card.rawValue)" {
+                if !card.isBuiltInESIM(for: scheme) && key == fallbackKey {
                     rec.hasPendingUsageEdit = true
                 } else if state.lastObservedCardKey == nil {
                     rec.hasPendingUsageEdit = true
@@ -946,31 +1022,33 @@ public final class TrafficLedgerStore {
 
     public func lastOfflineHint(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         preferredSim: SimCardOption? = nil,
         now: Date = Date()
     ) -> String {
         let validSlots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
         let resolvedCard: SimCardOption? = {
-            if let pref = preferredSim, validSlots.contains(pref), hasRecord(for: pref) {
+            if let pref = preferredSim, validSlots.contains(pref), hasRecord(for: pref, scheme: scheme) {
                 return pref
             }
-            if let last = recordedLastActiveSim, validSlots.contains(last), hasRecord(for: last) {
+            if let last = recordedLastActiveSim, validSlots.contains(last), hasRecord(for: last, scheme: scheme) {
                 return last
             }
-            return validSlots.first(where: { hasRecord(for: $0) })
+            return validSlots.first(where: { hasRecord(for: $0, scheme: scheme) })
         }()
         guard let target = resolvedCard else { return "" }
-        let sum = summary(for: target, liveDeviceRawBytes: nil, now: now)
-        return String(format: "上次本地记录：%@ %.2f GB（%@）", sum.cycleUsedLabel, sum.usedGB, target.shortTitle)
+        let sum = summary(for: target, scheme: scheme, liveDeviceRawBytes: nil, now: now)
+        return String(format: "上次本地记录：%@ %.2f GB（%@）", sum.cycleUsedLabel, sum.usedGB, target.shortTitle(for: scheme))
     }
 
     /// Sums per-card billing-cycle `usedBytes` across deduplicated supported SIM records.
     public func totalCurrentCycleUsedBytes(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> UInt64 {
         let slots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
-        let activeKeys = Set(slots.map { storageKeyForOption($0) })
+        let activeKeys = Set(slots.map { storageKeyForOption($0, scheme: scheme) })
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
@@ -982,18 +1060,20 @@ public final class TrafficLedgerStore {
 
     public func totalCurrentCycleUsedGB(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> Double {
-        Double(totalCurrentCycleUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
+        Double(totalCurrentCycleUsedBytes(supportedCards: supportedCards, scheme: scheme, now: now)) / SimTrafficSummary.bytesPerGiB
     }
 
     /// Sums natural calendar-month (`1st 00:00`) `monthlyUsedBytes` across deduplicated supported SIM records (`本月合计`).
     public func totalCurrentMonthUsedBytes(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> UInt64 {
         let slots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
-        let activeKeys = Set(slots.map { storageKeyForOption($0) })
+        let activeKeys = Set(slots.map { storageKeyForOption($0, scheme: scheme) })
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
@@ -1005,18 +1085,20 @@ public final class TrafficLedgerStore {
 
     public func totalCurrentMonthUsedGB(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> Double {
-        Double(totalCurrentMonthUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
+        Double(totalCurrentMonthUsedBytes(supportedCards: supportedCards, scheme: scheme, now: now)) / SimTrafficSummary.bytesPerGiB
     }
 
     /// Sums natural calendar-day (`00:00`) `dailyUsedBytes` across deduplicated supported SIM records (`今日合计`).
     public func totalTodayUsedBytes(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> UInt64 {
         let slots = supportedCards.isEmpty ? SimCardOption.allCases : supportedCards
-        let activeKeys = Set(slots.map { storageKeyForOption($0) })
+        let activeKeys = Set(slots.map { storageKeyForOption($0, scheme: scheme) })
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
@@ -1028,8 +1110,9 @@ public final class TrafficLedgerStore {
 
     public func totalTodayUsedGB(
         supportedCards: [SimCardOption] = SimCardOption.allCases,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
         now: Date = Date()
     ) -> Double {
-        Double(totalTodayUsedBytes(supportedCards: supportedCards, now: now)) / SimTrafficSummary.bytesPerGiB
+        Double(totalTodayUsedBytes(supportedCards: supportedCards, scheme: scheme, now: now)) / SimTrafficSummary.bytesPerGiB
     }
 }

@@ -67,6 +67,7 @@ public struct AvailableRelease: Equatable, Sendable {
     public let sha256DownloadURLs: [URL]
     public let expectedSize: Int?
     public let inlineSHA256Hex: String?
+    public let isPrerelease: Bool
 
     public init(
         version: String,
@@ -76,7 +77,8 @@ public struct AvailableRelease: Equatable, Sendable {
         zipDownloadURLs: [URL],
         sha256DownloadURLs: [URL] = [],
         expectedSize: Int? = nil,
-        inlineSHA256Hex: String? = nil
+        inlineSHA256Hex: String? = nil,
+        isPrerelease: Bool = false
     ) {
         self.version = version
         self.tagName = tagName
@@ -86,6 +88,7 @@ public struct AvailableRelease: Equatable, Sendable {
         self.sha256DownloadURLs = sha256DownloadURLs
         self.expectedSize = expectedSize
         self.inlineSHA256Hex = inlineSHA256Hex
+        self.isPrerelease = isPrerelease
     }
 }
 
@@ -157,17 +160,28 @@ public protocol UpdaterHTTPTransport: Sendable {
 
 public protocol UpdateFeedSource: Sendable {
     var name: String { get }
-    func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease
+    func fetchLatestRelease(
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease
 }
 
-/// Primary GitHub Releases source (`repos/<owner>/<repo>/releases/latest`).
+extension UpdateFeedSource {
+    public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
+        try await fetchLatestRelease(using: transport, includePrerelease: false)
+    }
+}
+
+/// Primary GitHub Releases source (`repos/<owner>/<repo>/releases/latest` for stable, `releases?per_page=10` for preview).
 public struct GitHubReleaseSource: UpdateFeedSource {
     public let name: String
     public let apiURL: URL
+    public let releasesListURL: URL
 
     public init(owner: String = "xxooioo", repo: String = "MiFiBar", name: String = "GitHub") {
         self.name = name
         self.apiURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest")!
+        self.releasesListURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10")!
     }
 
     private struct WireRelease: Decodable {
@@ -185,9 +199,13 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         let assets: [WireAsset]
     }
 
-    public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
+    public func fetchLatestRelease(
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease {
+        let targetURL = includePrerelease ? releasesListURL : apiURL
         let (data, response) = try await transport.getData(
-            from: apiURL,
+            from: targetURL,
             accept: "application/vnd.github+json"
         )
         guard (200...299).contains(response.statusCode) else {
@@ -197,16 +215,74 @@ public struct GitHubReleaseSource: UpdateFeedSource {
             throw AppUpdateError.networkFailed("检查更新失败（HTTP \(response.statusCode)）")
         }
 
-        guard let wire = try? JSONDecoder().decode(WireRelease.self, from: data),
-              wire.draft != true,
-              wire.prerelease != true,
-              let semver = SemanticVersion(wire.tag_name),
-              let pageURL = URL(string: wire.html_url) else {
+        if includePrerelease {
+            guard let list = try? JSONDecoder().decode([WireRelease].self, from: data) else {
+                throw AppUpdateError.invalidReleasePayload
+            }
+            var best: (semver: SemanticVersion, release: AvailableRelease)?
+            var sawValidTagWithoutMacAsset = false
+
+            for wire in list {
+                guard wire.draft != true,
+                      Self.isStandardVersionTag(wire.tag_name),
+                      let semver = SemanticVersion(wire.tag_name) else {
+                    continue
+                }
+                do {
+                    let candidate = try Self.makeAvailableRelease(
+                        from: wire,
+                        semver: semver,
+                        isPrerelease: wire.prerelease == true
+                    )
+                    if let currentBest = best {
+                        if semver > currentBest.semver
+                            || (semver == currentBest.semver && !candidate.isPrerelease && currentBest.release.isPrerelease) {
+                            best = (semver, candidate)
+                        }
+                    } else {
+                        best = (semver, candidate)
+                    }
+                } catch AppUpdateError.missingDownloadAsset {
+                    sawValidTagWithoutMacAsset = true
+                } catch {
+                    continue
+                }
+            }
+
+            if let resolved = best?.release {
+                return resolved
+            }
+            if sawValidTagWithoutMacAsset {
+                throw AppUpdateError.missingDownloadAsset
+            }
             throw AppUpdateError.invalidReleasePayload
         }
 
-        let zipCandidates = wire.assets.filter {
-            $0.name.lowercased().hasSuffix(".zip") && !$0.name.lowercased().hasSuffix(".sha256")
+        guard let wire = try? JSONDecoder().decode(WireRelease.self, from: data),
+              wire.draft != true,
+              wire.prerelease != true,
+              let semver = SemanticVersion(wire.tag_name) else {
+            throw AppUpdateError.invalidReleasePayload
+        }
+
+        return try Self.makeAvailableRelease(from: wire, semver: semver, isPrerelease: false)
+    }
+
+    private static func makeAvailableRelease(
+        from wire: WireRelease,
+        semver: SemanticVersion,
+        isPrerelease: Bool
+    ) throws -> AvailableRelease {
+        guard let pageURL = URL(string: wire.html_url) else {
+            throw AppUpdateError.invalidReleasePayload
+        }
+
+        let zipCandidates = wire.assets.filter { asset in
+            let lower = asset.name.lowercased()
+            return lower.hasSuffix(".zip")
+                && !lower.hasSuffix(".sha256")
+                && !lower.contains("windows")
+                && !lower.contains("-win")
         }
         guard let zipAsset = zipCandidates.first(where: { $0.name.localizedCaseInsensitiveContains("macos") })
             ?? zipCandidates.first,
@@ -219,8 +295,8 @@ public struct GitHubReleaseSource: UpdateFeedSource {
             ?? wire.assets.first(where: { $0.name.hasSuffix(".sha256") && !$0.name.hasSuffix(".dmg.sha256") })
         let shaAssetURL = shaAsset.flatMap { URL(string: $0.browser_download_url) }
 
-        let inlineSha = Self.extractInlineSHA256(from: zipAsset.digest)
-        let cleanedNotes = Self.cleanReleaseNotes(wire.body ?? "")
+        let inlineSha = extractInlineSHA256(from: zipAsset.digest)
+        let cleanedNotes = cleanReleaseNotes(wire.body ?? "")
 
         return AvailableRelease(
             version: semver.description,
@@ -230,8 +306,23 @@ public struct GitHubReleaseSource: UpdateFeedSource {
             zipDownloadURLs: [zipURL],
             sha256DownloadURLs: shaAssetURL.map { [$0] } ?? [],
             expectedSize: zipAsset.size,
-            inlineSHA256Hex: inlineSha
+            inlineSHA256Hex: inlineSha,
+            isPrerelease: isPrerelease
         )
+    }
+
+    static func isStandardVersionTag(_ rawTag: String) -> Bool {
+        let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("v") || trimmed.hasPrefix("V") else {
+            return false
+        }
+        let body = trimmed.dropFirst()
+        guard !body.contains("-"), !body.contains("+") else {
+            return false
+        }
+        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return false }
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) && Int($0) != nil }
     }
 
     static func extractInlineSHA256(from rawDigest: String?) -> String? {
@@ -259,9 +350,18 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         let lines = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
-            .filter { line in
+            .compactMap { line -> String? in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                return !trimmed.contains("Full Changelog:")
+                guard !trimmed.contains("Full Changelog:") else { return nil }
+                let cleaned = line.replacingOccurrences(
+                    of: #"\[(?:preview|prerelease)\]\s*"#,
+                    with: "",
+                    options: [.regularExpression, .caseInsensitive]
+                )
+                if !trimmed.isEmpty && cleaned.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return nil
+                }
+                return cleaned
             }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -271,14 +371,17 @@ public struct GitHubReleaseSource: UpdateFeedSource {
 public struct StaticManifestUpdateSource: UpdateFeedSource {
     public let name: String
     public let manifestURL: URL
+    public let previewManifestURL: URL?
 
-    public init(name: String, manifestURL: URL) {
+    public init(name: String, manifestURL: URL, previewManifestURL: URL? = nil) {
         self.name = name
         self.manifestURL = manifestURL
+        self.previewManifestURL = previewManifestURL
     }
 
     private struct ManifestPayload: Decodable {
         let tag_name: String
+        let prerelease: Bool?
         let release_notes: String?
         let html_url: String
         let zip_url: String
@@ -286,8 +389,57 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
         let size: Int?
     }
 
-    public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
-        let (data, response) = try await transport.getData(from: manifestURL, accept: "application/json")
+    public func fetchLatestRelease(
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease {
+        guard includePrerelease, let previewURL = previewManifestURL else {
+            return try await fetchManifest(from: manifestURL, using: transport, allowPrerelease: includePrerelease)
+        }
+
+        var previewCandidate: AvailableRelease?
+        var previewError: Error?
+        do {
+            previewCandidate = try await fetchManifest(from: previewURL, using: transport, allowPrerelease: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            previewError = error
+        }
+
+        var stableCandidate: AvailableRelease?
+        var stableError: Error?
+        do {
+            stableCandidate = try await fetchManifest(from: manifestURL, using: transport, allowPrerelease: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            stableError = error
+        }
+
+        if let preview = previewCandidate, let stable = stableCandidate,
+           let previewVer = SemanticVersion(preview.version),
+           let stableVer = SemanticVersion(stable.version) {
+            if stableVer > previewVer || (stableVer == previewVer && !stable.isPrerelease) {
+                return stable
+            }
+            return preview
+        }
+        if let preview = previewCandidate {
+            return preview
+        }
+        if let stable = stableCandidate {
+            return stable
+        }
+        throw stableError ?? previewError ?? AppUpdateError.invalidReleasePayload
+    }
+
+    private func fetchManifest(
+        from url: URL,
+        using transport: UpdaterHTTPTransport,
+        allowPrerelease: Bool
+    ) async throws -> AvailableRelease {
+        let (data, response) = try await transport.getData(from: url, accept: "application/json")
         guard (200...299).contains(response.statusCode) else {
             throw AppUpdateError.networkFailed("\(name) 检查更新失败（HTTP \(response.statusCode)）")
         }
@@ -298,6 +450,10 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
               let shaHex = GitHubReleaseSource.parseFirstSHA256Token(in: payload.sha256) else {
             throw AppUpdateError.invalidReleasePayload
         }
+        let isPre = (payload.prerelease == true)
+        guard allowPrerelease || !isPre else {
+            throw AppUpdateError.invalidReleasePayload
+        }
         return AvailableRelease(
             version: semver.description,
             tagName: payload.tag_name,
@@ -306,7 +462,8 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
             zipDownloadURLs: [zipURL],
             sha256DownloadURLs: [],
             expectedSize: payload.size,
-            inlineSHA256Hex: shaHex
+            inlineSHA256Hex: shaHex,
+            isPrerelease: isPre
         )
     }
 }
@@ -316,7 +473,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.0.9") {
+    public init(appVersion: String = "1.1.0") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -574,7 +731,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.0.9") {
+    public init(fallbackVersion: String = "1.1.0") {
         self.fallbackVersion = fallbackVersion
     }
 
@@ -674,10 +831,17 @@ public final class AppUpdater {
     nonisolated public static let cnbManifestURL = URL(
         string: "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/latest.json"
     )!
+    nonisolated public static let cnbPreviewManifestURL = URL(
+        string: "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/latest-preview.json"
+    )!
 
     nonisolated public static var defaultSources: [UpdateFeedSource] {
         [
-            StaticManifestUpdateSource(name: "CNB", manifestURL: cnbManifestURL),
+            StaticManifestUpdateSource(
+                name: "CNB",
+                manifestURL: cnbManifestURL,
+                previewManifestURL: cnbPreviewManifestURL
+            ),
             GitHubReleaseSource(owner: "xxooioo", repo: "MiFiBar", name: "GitHub")
         ]
     }
@@ -708,7 +872,7 @@ public final class AppUpdater {
     }
 
     /// Queries configured feed sources in priority order (falling back automatically if primary is unreachable).
-    public func checkForUpdates() async throws -> AvailableRelease? {
+    public func checkForUpdates(includePrerelease: Bool = false) async throws -> AvailableRelease? {
         guard let currentSemver = SemanticVersion(environment.currentVersion) else {
             throw AppUpdateError.invalidReleasePayload
         }
@@ -717,7 +881,11 @@ public final class AppUpdater {
         for source in sources {
             try Task.checkCancellation()
             do {
-                let candidate = try await source.fetchLatestRelease(using: transport)
+                let candidate = try await source.fetchLatestRelease(
+                    using: transport,
+                    includePrerelease: includePrerelease
+                )
+                guard includePrerelease || !candidate.isPrerelease else { continue }
                 guard let candidateSemver = SemanticVersion(candidate.version) else { continue }
                 return candidateSemver > currentSemver ? candidate : nil
             } catch is CancellationError {
@@ -869,7 +1037,10 @@ public final class AppUpdater {
                     queriedBackupSources = true
                     for source in sources.dropFirst() {
                         try Task.checkCancellation()
-                        if let mirror = try? await source.fetchLatestRelease(using: transport),
+                        if let mirror = try? await source.fetchLatestRelease(
+                            using: transport,
+                            includePrerelease: release.isPrerelease
+                        ),
                            mirror.version == release.version {
                             for extraURL in mirror.zipDownloadURLs where !candidateURLs.contains(extraURL) {
                                 candidateURLs.append(extraURL)
