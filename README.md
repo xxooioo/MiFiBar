@@ -14,7 +14,7 @@
   - **通用兼容模式**：其他采用中兴 `/goform/` 协议栈的随身 Wi-Fi 默认开启安全只读监控，支持在设置页按需开启实验性写权限或一键复制递归脱敏适配快照。
 - **系统要求**：
   - **macOS**：macOS 13.0 及以上，原生包含 Apple Silicon（`arm64`）与 Intel（`x86_64`）双架构。
-  - **Windows**（`v1.1.1` 预览版起提供）：Windows 10 / Windows 11，支持主流 `x64`（Intel / AMD）及 `ARM64` 电脑。
+  - **Windows**（`v1.1.1` 预览版起提供）：支持 Windows 10 / 11 `x64`（Intel / AMD），以及 Windows 11 `ARM64`（通过系统内置 x64 转译运行，不支持 Windows 10 ARM64）。
 
 ## 主要功能
 
