@@ -167,6 +167,34 @@ public final class TrafficLedgerStore {
     private let storageKey: String
     private var calendar: Calendar
     private var state: PersistedState
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
+
+    // Dirty-write coalescing for pure-idle (`delta == 0`) polls & O(1) read summary cache
+    private static let idlePersistIntervalSeconds: TimeInterval = 60.0
+    private var hasPendingDiskFlush: Bool = false
+    private var lastPersistedAt: Date?
+    public private(set) var stateRevision: UInt64 = 0
+
+    private struct CivilDayCache {
+        var tzIdentifier: String
+        var tzOffsetSeconds: Int
+        var dayStart: Date
+        var nextDayStart: Date
+        var dayKey: Int
+        var monthKey: Int
+    }
+
+    private struct ResolvedReadCache {
+        var revision: UInt64
+        var dayKey: Int
+        var tzIdentifier: String
+        var tzOffsetSeconds: Int
+        var resolvedByCardKey: [String: ResolvedCounters]
+    }
+
+    private var civilDayCache: CivilDayCache?
+    private var resolvedReadCache: ResolvedReadCache?
 
     public init(
         defaults: UserDefaults = .standard,
@@ -177,7 +205,7 @@ public final class TrafficLedgerStore {
         self.storageKey = storageKey
         self.calendar = calendar
         if let data = defaults.data(forKey: storageKey),
-           let loaded = try? JSONDecoder().decode(PersistedState.self, from: data) {
+           let loaded = try? self.jsonDecoder.decode(PersistedState.self, from: data) {
             self.state = loaded
         } else {
             self.state = PersistedState(
@@ -189,10 +217,86 @@ public final class TrafficLedgerStore {
         }
     }
 
-    private func persist() {
-        if let data = try? JSONEncoder().encode(state) {
+    private func markStateMutated() {
+        stateRevision &+= 1
+        resolvedReadCache = nil
+    }
+
+    private func persist(now: Date = Date()) {
+        if let data = try? jsonEncoder.encode(state) {
             defaults.set(data, forKey: storageKey)
+            hasPendingDiskFlush = false
+            lastPersistedAt = now
         }
+    }
+
+    /// Flushes any coalesced idle timestamp update to `UserDefaults` (called on popover close, sleep, or app quit).
+    public func flushIfNeeded(now: Date = Date()) {
+        guard hasPendingDiskFlush else { return }
+        persist(now: now)
+    }
+
+    /// Exposed for unit tests to verify idle dirty-write coalescing behavior.
+    internal var hasPendingCoalescedWrite: Bool {
+        hasPendingDiskFlush
+    }
+
+    private func civilDayInfo(for date: Date) -> CivilDayCache {
+        let tz = calendar.timeZone
+        let tzId = tz.identifier
+        let tzOffset = tz.secondsFromGMT(for: date)
+        if let cached = civilDayCache,
+           cached.tzIdentifier == tzId,
+           cached.tzOffsetSeconds == tzOffset,
+           date >= cached.dayStart,
+           date < cached.nextDayStart {
+            return cached
+        }
+        let start = calendar.startOfDay(for: date)
+        let next = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400.0)
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        let info = CivilDayCache(
+            tzIdentifier: tzId,
+            tzOffsetSeconds: tzOffset,
+            dayStart: start,
+            nextDayStart: next,
+            dayKey: y * 10_000 + m * 100 + d,
+            monthKey: y * 100 + m
+        )
+        civilDayCache = info
+        return info
+    }
+
+    private func cachedResolveCounters(for key: String, record: CardRecord, now: Date) -> ResolvedCounters {
+        let dayInfo = civilDayInfo(for: now)
+        if let cache = resolvedReadCache,
+           cache.revision == stateRevision,
+           cache.dayKey == dayInfo.dayKey,
+           cache.tzIdentifier == dayInfo.tzIdentifier,
+           cache.tzOffsetSeconds == dayInfo.tzOffsetSeconds,
+           let hit = cache.resolvedByCardKey[key] {
+            return hit
+        }
+        let resolved = resolveCounters(for: record, now: now)
+        if resolvedReadCache == nil
+            || resolvedReadCache?.revision != stateRevision
+            || resolvedReadCache?.dayKey != dayInfo.dayKey
+            || resolvedReadCache?.tzIdentifier != dayInfo.tzIdentifier
+            || resolvedReadCache?.tzOffsetSeconds != dayInfo.tzOffsetSeconds {
+            resolvedReadCache = ResolvedReadCache(
+                revision: stateRevision,
+                dayKey: dayInfo.dayKey,
+                tzIdentifier: dayInfo.tzIdentifier,
+                tzOffsetSeconds: dayInfo.tzOffsetSeconds,
+                resolvedByCardKey: [key: resolved]
+            )
+        } else {
+            resolvedReadCache?.resolvedByCardKey[key] = resolved
+        }
+        return resolved
     }
 
     // MARK: - Card Key & Civil Period Helpers
@@ -469,7 +573,9 @@ public final class TrafficLedgerStore {
         var migratedFromLiveFallbackSlot = false
 
         // Migrate or merge any offline pre-configured quota/calibration (or live pre-ICCID slot record) once real ICCID arrives
+        var structuralChange = false
         if fallbackSlotKey != cardKey, let preconfig = state.records.removeValue(forKey: fallbackSlotKey) {
+            structuralChange = true
             if var existing = state.records[cardKey] {
                 settlePeriodRollovers(&existing, now: now)
                 if preconfig.hasPendingQuotaEdit == true {
@@ -493,6 +599,53 @@ public final class TrafficLedgerStore {
                 existing.hasPendingUsageEdit = nil
                 if previousCardKey == fallbackSlotKey && preconfig.hasPendingUsageEdit != true && !existing.needsReanchor {
                     migratedFromLiveFallbackSlot = true
+                    // Preserve any confirmed net delta (e.g. reboot or cross-midnight usage) accumulated while ICCID was temporarily absent
+                    if let preSampleAt = preconfig.lastSampleAt {
+                        let preResolved = resolveCounters(for: preconfig, now: now)
+                        if preconfig.lastRawBytes < existing.lastRawBytes {
+                            existing.usedBytes = Self.saturatingAdd(existing.usedBytes, preResolved.cycleBytes)
+                            existing.monthlyUsedBytes = Self.saturatingAdd(existing.monthlyUsedBytes ?? 0, preResolved.monthBytes)
+                            existing.dailyUsedBytes = min(
+                                Self.saturatingAdd(existing.dailyUsedBytes ?? 0, preResolved.dayBytes),
+                                existing.monthlyUsedBytes ?? 0
+                            )
+                            existing.lastRawBytes = preconfig.lastRawBytes
+                            existing.lastRawTime = preconfig.lastRawTime
+                            existing.lastSampleAt = preSampleAt
+                            existing.firstDropSampleAt = preconfig.firstDropSampleAt
+                            existing.pendingDropCount = preconfig.pendingDropCount
+                            existing.pendingDropBytes = preconfig.pendingDropBytes
+                            existing.pendingDropTime = preconfig.pendingDropTime
+                        } else if preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 {
+                            let gap = preconfig.lastRawBytes - existing.lastRawBytes
+                            let existingCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
+                            let cycleCredit = max(
+                                Self.periodCreditForMonotonicDelta(delta: gap, periodStart: existingCycleStart, prevSampleAt: existing.lastSampleAt, now: preSampleAt),
+                                preResolved.cycleBytes
+                            )
+                            let monthCredit = max(
+                                Self.periodCreditForMonotonicDelta(delta: gap, periodStart: curMonthStart, prevSampleAt: existing.lastSampleAt, now: preSampleAt),
+                                preResolved.monthBytes
+                            )
+                            let dayCredit = max(
+                                Self.periodCreditForMonotonicDelta(delta: gap, periodStart: todayStart, prevSampleAt: existing.lastSampleAt, now: preSampleAt),
+                                preResolved.dayBytes
+                            )
+                            existing.usedBytes = Self.saturatingAdd(existing.usedBytes, cycleCredit)
+                            existing.monthlyUsedBytes = Self.saturatingAdd(existing.monthlyUsedBytes ?? 0, monthCredit)
+                            existing.dailyUsedBytes = min(
+                                Self.saturatingAdd(existing.dailyUsedBytes ?? 0, dayCredit),
+                                existing.monthlyUsedBytes ?? 0
+                            )
+                            existing.lastRawBytes = preconfig.lastRawBytes
+                            existing.lastRawTime = preconfig.lastRawTime
+                            existing.lastSampleAt = preSampleAt
+                            existing.firstDropSampleAt = preconfig.firstDropSampleAt
+                            existing.pendingDropCount = preconfig.pendingDropCount
+                            existing.pendingDropBytes = preconfig.pendingDropBytes
+                            existing.pendingDropTime = preconfig.pendingDropTime
+                        }
+                    }
                 }
                 state.records[cardKey] = existing
             } else {
@@ -538,10 +691,17 @@ public final class TrafficLedgerStore {
             }()
             if sameNamespace {
                 state.slotToCardKey.removeValue(forKey: slotKey)
+                structuralChange = true
             }
         }
-        state.slotToCardKey[bindingKey] = cardKey
-        state.lastActiveSimRaw = sim.rawValue
+        if state.slotToCardKey[bindingKey] != cardKey {
+            state.slotToCardKey[bindingKey] = cardKey
+            structuralChange = true
+        }
+        if state.lastActiveSimRaw != sim.rawValue {
+            state.lastActiveSimRaw = sim.rawValue
+            structuralChange = true
+        }
 
         guard var record = state.records[cardKey] else {
             let cycleStart = billingCycleStart(for: now, resetDay: 1)
@@ -568,10 +728,12 @@ public final class TrafficLedgerStore {
             )
             state.records[cardKey] = created
             state.lastObservedCardKey = cardKey
-            persist()
+            markStateMutated()
+            persist(now: now)
             return
         }
 
+        let recordBefore = record
         record.simOptionRaw = sim.rawValue
         let prevSampleAt = record.lastSampleAt
         let curCycleStart = billingCycleStart(for: now, resetDay: record.resetDay)
@@ -606,7 +768,8 @@ public final class TrafficLedgerStore {
             record.needsReanchor = false
             state.records[cardKey] = record
             state.lastObservedCardKey = cardKey
-            persist()
+            markStateMutated()
+            persist(now: now)
             return
         }
 
@@ -741,9 +904,38 @@ public final class TrafficLedgerStore {
             record.pendingDropTime = nil
         }
 
+        let meaningfulChange = structuralChange
+            || state.lastObservedCardKey != cardKey
+            || record.simOptionRaw != recordBefore.simOptionRaw
+            || record.usedBytes != recordBefore.usedBytes
+            || record.monthlyUsedBytes != recordBefore.monthlyUsedBytes
+            || record.dailyUsedBytes != recordBefore.dailyUsedBytes
+            || record.lastRawBytes != recordBefore.lastRawBytes
+            || record.storedCycleKey != recordBefore.storedCycleKey
+            || record.storedMonthKey != recordBefore.storedMonthKey
+            || record.storedDayKey != recordBefore.storedDayKey
+            || record.pendingDropCount != recordBefore.pendingDropCount
+            || record.pendingDropBytes != recordBefore.pendingDropBytes
+            || record.pendingDropTime != recordBefore.pendingDropTime
+            || record.needsReanchor != recordBefore.needsReanchor
+            || record.hasPendingQuotaEdit != recordBefore.hasPendingQuotaEdit
+            || record.hasPendingUsageEdit != recordBefore.hasPendingUsageEdit
+
         state.records[cardKey] = record
         state.lastObservedCardKey = cardKey
-        persist()
+        if meaningfulChange {
+            markStateMutated()
+            persist(now: now)
+        } else {
+            hasPendingDiskFlush = true
+            if let lastFlush = lastPersistedAt {
+                if abs(now.timeIntervalSince(lastFlush)) >= Self.idlePersistIntervalSeconds {
+                    persist(now: now)
+                }
+            } else {
+                persist(now: now)
+            }
+        }
     }
 
     // MARK: - Queries & Local Mutations
@@ -780,7 +972,7 @@ public final class TrafficLedgerStore {
         let target = card ?? defaultSimOption(for: scheme)
         let key = storageKeyForOption(target, scheme: scheme)
         if let rec = state.records[key] {
-            let resolved = resolveCounters(for: rec, now: now)
+            let resolved = cachedResolveCounters(for: key, record: rec, now: now)
             let devBytes = liveDeviceRawBytes ?? rec.lastRawBytes
             return SimTrafficSummary(
                 cardLabel: target.shortTitle(for: scheme),
@@ -857,7 +1049,8 @@ public final class TrafficLedgerStore {
                 hasPendingQuotaEdit: true
             )
         }
-        persist()
+        markStateMutated()
+        persist(now: now)
     }
 
     /// Updates `rec.usedBytes` (`cycle`) and `rec.monthlyUsedBytes` (`calendar month`) via interval conservation,
@@ -950,7 +1143,8 @@ public final class TrafficLedgerStore {
                 hasPendingUsageEdit: !hasLiveAnchor ? true : nil
             )
         }
-        persist()
+        markStateMutated()
+        persist(now: now)
     }
 
     /// Explicitly zeroes billing-cycle, natural-month, and natural-day counters for `card`.
@@ -1017,7 +1211,8 @@ public final class TrafficLedgerStore {
                 hasPendingUsageEdit: !hasLiveAnchor ? true : nil
             )
         }
-        persist()
+        markStateMutated()
+        persist(now: now)
     }
 
     public func lastOfflineHint(
@@ -1052,7 +1247,7 @@ public final class TrafficLedgerStore {
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
-            let resolved = resolveCounters(for: rec, now: now)
+            let resolved = cachedResolveCounters(for: key, record: rec, now: now)
             total = Self.saturatingAdd(total, resolved.cycleBytes)
         }
         return total
@@ -1077,7 +1272,7 @@ public final class TrafficLedgerStore {
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
-            let resolved = resolveCounters(for: rec, now: now)
+            let resolved = cachedResolveCounters(for: key, record: rec, now: now)
             total = Self.saturatingAdd(total, resolved.monthBytes)
         }
         return total
@@ -1102,7 +1297,7 @@ public final class TrafficLedgerStore {
         var total: UInt64 = 0
         for key in activeKeys {
             guard let rec = state.records[key] else { continue }
-            let resolved = resolveCounters(for: rec, now: now)
+            let resolved = cachedResolveCounters(for: key, record: rec, now: now)
             total = Self.saturatingAdd(total, resolved.dayBytes)
         }
         return total

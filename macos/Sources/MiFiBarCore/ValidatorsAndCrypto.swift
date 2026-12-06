@@ -109,9 +109,19 @@ public enum SmsComposerHelper {
     public static let concatPartSize = 67
     public static let maxParts = 5
     public static let maxCodeUnits = 335 // 5 * 67
+    private static let allowedRecipientCharacters = CharacterSet(charactersIn: "+*#0123456789")
+
+    /// Normalizes Windows `\r\n` and legacy `\r` line endings into `\n` for consistent cross-platform SMS counting and encoding.
+    public static func normalizeNewlines(_ text: String) -> String {
+        guard text.contains("\r") else { return text }
+        return text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
 
     public static func counterInfo(for text: String) -> SmsCounterInfo {
-        let units = text.utf16.count
+        let normalized = normalizeNewlines(text)
+        let units = normalized.utf16.count
         if units <= singlePartLimit {
             return SmsCounterInfo(
                 codeUnits: units,
@@ -136,16 +146,22 @@ public enum SmsComposerHelper {
     public static func isValidRecipient(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...20).contains(trimmed.count) else { return false }
-        let allowed = CharacterSet(charactersIn: "+*#0123456789")
-        let hasDigit = trimmed.unicodeScalars.contains { ("0"..."9").contains(String($0)) }
-        return hasDigit && trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+        var hasDigit = false
+        for scalar in trimmed.unicodeScalars {
+            guard allowedRecipientCharacters.contains(scalar) else { return false }
+            if scalar.value >= 0x30 && scalar.value <= 0x39 {
+                hasDigit = true
+            }
+        }
+        return hasDigit
     }
 
     /// Encodes SMS body directly from Swift `String.utf16` code units into 4-digit uppercase hex (fixes ZTE's 5-hex surrogate bug).
     public static func encodeUnicodeHex(_ text: String) -> String {
+        let normalized = normalizeNewlines(text)
         var out = String()
-        out.reserveCapacity(text.utf16.count * 4)
-        for unit in text.utf16 {
+        out.reserveCapacity(normalized.utf16.count * 4)
+        for unit in normalized.utf16 {
             out += String(format: "%04X", unit)
         }
         return out
@@ -282,12 +298,33 @@ public enum ZteCrypto {
 }
 
 public enum ZteDateFormatter {
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
+
+    internal struct DisplayTimeContext {
+        let calendar: Calendar
+        let todayStart: Date
+        let tomorrowStart: Date
+        let yesterdayStart: Date
+        let yearNow: Int
+
+        init(now: Date, calendar: Calendar = .current) {
+            self.calendar = calendar
+            let today = calendar.startOfDay(for: now)
+            self.todayStart = today
+            self.tomorrowStart = calendar.date(byAdding: .day, value: 1, to: today)
+                ?? today.addingTimeInterval(86_400.0)
+            self.yesterdayStart = calendar.date(byAdding: .day, value: -1, to: today)
+                ?? today.addingTimeInterval(-86_400.0)
+            self.yearNow = calendar.component(.year, from: now)
+        }
+    }
+
     /// Parses `"26,11,27,23,15,57,+0800"` or `"26;11;27;23;15;57;+8"` into `Date`.
     public static func parseSmsDate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let sep: Character = trimmed.contains(";") ? ";" : ","
-        let parts = trimmed.split(separator: sep, omittingEmptySubsequences: false).map(String.init)
+        let parts = trimmed.split(separator: sep, omittingEmptySubsequences: false)
         guard parts.count >= 6 else { return nil }
 
         guard var year = Int(parts[0]),
@@ -311,7 +348,7 @@ public enum ZteDateFormatter {
         }
 
         var comps = DateComponents()
-        comps.calendar = Calendar(identifier: .gregorian)
+        comps.calendar = gregorianCalendar
         comps.timeZone = TimeZone(secondsFromGMT: tzSeconds)
         comps.year = year
         comps.month = month
@@ -347,34 +384,37 @@ public enum ZteDateFormatter {
     }
 
     public static func formatDisplayTime(_ raw: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let ctx = DisplayTimeContext(now: now, calendar: calendar)
+        return formatDisplayTime(raw, context: ctx)
+    }
+
+    internal static func formatDisplayTime(_ raw: String, context ctx: DisplayTimeContext) -> String {
         guard let date = parseSmsDate(raw) else {
             return raw
         }
-        let hmFormatter = DateFormatter()
-        hmFormatter.locale = Locale(identifier: "en_US_POSIX")
-        hmFormatter.timeZone = calendar.timeZone
-        hmFormatter.dateFormat = "HH:mm"
-        let hm = hmFormatter.string(from: date)
+        let comps = ctx.calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let yearDate = comps.year ?? ctx.yearNow
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
 
-        if calendar.isDate(date, inSameDayAs: now) {
-            return hm
+        if date >= ctx.todayStart && date < ctx.tomorrowStart {
+            return String(format: "%02d:%02d", hour, minute)
         }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(date, inSameDayAs: yesterday) {
-            return "昨天 \(hm)"
+        if date >= ctx.yesterdayStart && date < ctx.todayStart {
+            return String(format: "昨天 %02d:%02d", hour, minute)
         }
-        let yearNow = calendar.component(.year, from: now)
-        let yearDate = calendar.component(.year, from: date)
-        let mdFormatter = DateFormatter()
-        mdFormatter.locale = Locale(identifier: "en_US_POSIX")
-        mdFormatter.timeZone = calendar.timeZone
-        mdFormatter.dateFormat = (yearDate == yearNow) ? "MM/dd HH:mm" : "yy/MM/dd HH:mm"
-        return mdFormatter.string(from: date)
+        if yearDate == ctx.yearNow {
+            return String(format: "%02d/%02d %02d:%02d", month, day, hour, minute)
+        }
+        let yy = ((yearDate % 100) + 100) % 100
+        return String(format: "%02d/%02d/%02d %02d:%02d", yy, month, day, hour, minute)
     }
 
     /// Formats current local time as `"YY;MM;DD;HH;mm;ss;+8"` matching ZTE `getCurrentTimeString()`.
     public static func makeSendSmsTimeString(date: Date = Date(), timeZone: TimeZone = .current) -> String {
-        var cal = Calendar(identifier: .gregorian)
+        var cal = gregorianCalendar
         cal.timeZone = timeZone
         let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         let yy = (c.year ?? 2026) % 100

@@ -31,9 +31,17 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
     private let serviceName: String
     private let lock = NSLock()
     private var memoryCache: [String: String] = [:]
+    private var existenceCache: [String: Bool] = [:]
 
     public init(serviceName: String = "com.mifibar.router") {
         self.serviceName = serviceName
+    }
+
+    /// Invalidates cached Keychain existence metadata (e.g. if user modified Keychain Access externally).
+    public func invalidateExistenceCache() {
+        lock.lock()
+        existenceCache.removeAll()
+        lock.unlock()
     }
 
     private func accountKey(for ip: String) -> String {
@@ -50,13 +58,19 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
     }
 
     /// Queries item metadata ONLY (`kSecReturnData = false`), which never triggers a Keychain data-access prompt.
+    /// Caches existence in memory so SwiftUI rendering & typing never block the main thread on `securityd` IPC.
     public func hasPassword(for gatewayIP: String) -> Bool {
         let ip = gatewayIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else { return false }
         lock.lock()
         if let cached = memoryCache[ip], !cached.isEmpty {
+            existenceCache[ip] = true
             lock.unlock()
             return true
+        }
+        if let cachedExists = existenceCache[ip] {
+            lock.unlock()
+            return cachedExists
         }
         lock.unlock()
 
@@ -64,7 +78,11 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnAttributes as String] = true
         let status = SecItemCopyMatching(query as CFDictionary, nil)
-        return status == errSecSuccess
+        let exists = (status == errSecSuccess)
+        lock.lock()
+        existenceCache[ip] = exists
+        lock.unlock()
+        return exists
     }
 
     /// Lazily reads password data only when a write operation or explicit connection test requires authentication.
@@ -84,6 +102,12 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            lock.lock()
+            existenceCache[ip] = false
+            lock.unlock()
+            return nil
+        }
         guard status == errSecSuccess,
               let data = item as? Data,
               let password = String(data: data, encoding: .utf8),
@@ -93,6 +117,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
 
         lock.lock()
         memoryCache[ip] = password
+        existenceCache[ip] = true
         lock.unlock()
         return password
     }
@@ -120,6 +145,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
 
         lock.lock()
         memoryCache[ip] = password
+        existenceCache[ip] = !password.isEmpty
         lock.unlock()
     }
 
@@ -129,6 +155,7 @@ public final class ClassicKeychainStore: CredentialStoring, @unchecked Sendable 
         SecItemDelete(query as CFDictionary)
         lock.lock()
         memoryCache.removeValue(forKey: ip)
+        existenceCache[ip] = false
         lock.unlock()
     }
 }
@@ -283,11 +310,16 @@ public enum LocalNetworkInspector {
 
     /// Zero-packet check: returns true if any non-`utun`/non-`bridge` interface has `Router == gatewayIP` in `SCDynamicStore`
     /// OR shares a direct IPv4 subnet with `gatewayIP` via `getifaddrs()`.
-    public static func isGatewayOnActiveNetwork(gatewayIP: String, dynamicStore: SCDynamicStore? = nil) -> Bool {
+    public static func isGatewayOnActiveNetwork(
+        gatewayIP: String,
+        dynamicStore: SCDynamicStore? = nil,
+        knownActiveRouters: [String]? = nil
+    ) -> Bool {
         guard GatewayIPValidator.isValidRFC1918(gatewayIP) else { return false }
 
         // 1. Check per-service SCDynamicStore IPv4 Router (immune to `utun` global route override)
-        if activeRouterIPs(dynamicStore: dynamicStore).contains(gatewayIP) {
+        let routers = knownActiveRouters ?? activeRouterIPs(dynamicStore: dynamicStore)
+        if routers.contains(gatewayIP) {
             return true
         }
 
@@ -343,7 +375,11 @@ public final class GatewayRouteMonitor {
     }
 
     private let queue = DispatchQueue(label: "com.mifibar.routemonitor", qos: .utility)
+    private let storeLock = NSLock()
+    /// Scheduled exclusively on `queue` for network change notifications (never accessed concurrently from other threads).
     private var dynamicStore: SCDynamicStore?
+    /// Dedicated unscheduled `SCDynamicStore` for synchronous route queries, synchronized by `storeLock`.
+    private var queryStore: SCDynamicStore?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     public var onNetworkChange: (@Sendable () -> Void)?
@@ -360,8 +396,22 @@ public final class GatewayRouteMonitor {
         self.reachableOverride = reachableOverride
     }
 
+    private func withQueryStore<T>(_ body: (SCDynamicStore?) -> T) -> T {
+        storeLock.lock()
+        defer { storeLock.unlock() }
+        if queryStore == nil {
+            queryStore = SCDynamicStoreCreate(nil, "com.mifibar.routequery" as CFString, nil, nil)
+        }
+        return body(queryStore)
+    }
+
     public func start() {
-        guard dynamicStore == nil else { return }
+        storeLock.lock()
+        if dynamicStore != nil {
+            storeLock.unlock()
+            return
+        }
+        storeLock.unlock()
 
         let box = WeakMonitorBox(self)
         let boxPtr = Unmanaged.passRetained(box).toOpaque()
@@ -409,7 +459,9 @@ public final class GatewayRouteMonitor {
             ] as CFArray
             SCDynamicStoreSetNotificationKeys(store, nil, patterns)
             SCDynamicStoreSetDispatchQueue(store, queue)
+            storeLock.lock()
             self.dynamicStore = store
+            storeLock.unlock()
         }
 
         let nc = NSWorkspace.shared.notificationCenter
@@ -426,27 +478,40 @@ public final class GatewayRouteMonitor {
     }
 
     public func stop() {
-        if let store = dynamicStore {
+        storeLock.lock()
+        let store = dynamicStore
+        dynamicStore = nil
+        queryStore = nil
+        storeLock.unlock()
+
+        if let store {
             SCDynamicStoreSetDispatchQueue(store, nil)
-            dynamicStore = nil
         }
         let nc = NSWorkspace.shared.notificationCenter
         if let s = sleepObserver { nc.removeObserver(s); sleepObserver = nil }
         if let w = wakeObserver { nc.removeObserver(w); wakeObserver = nil }
     }
 
-    public func checkReachable(gatewayIP: String) -> Bool {
+    public func checkReachable(gatewayIP: String, knownActiveRouters: [String]? = nil) -> Bool {
         if let reachableOverride {
             return reachableOverride(gatewayIP)
         }
-        return LocalNetworkInspector.isGatewayOnActiveNetwork(gatewayIP: gatewayIP, dynamicStore: dynamicStore)
+        return withQueryStore { store in
+            LocalNetworkInspector.isGatewayOnActiveNetwork(
+                gatewayIP: gatewayIP,
+                dynamicStore: store,
+                knownActiveRouters: knownActiveRouters
+            )
+        }
     }
 
     public func activeRouterIPs() -> [String] {
         if let routerIPsOverride {
             return routerIPsOverride()
         }
-        return LocalNetworkInspector.activeRouterIPs(dynamicStore: dynamicStore)
+        return withQueryStore { store in
+            LocalNetworkInspector.activeRouterIPs(dynamicStore: store)
+        }
     }
 
     deinit {

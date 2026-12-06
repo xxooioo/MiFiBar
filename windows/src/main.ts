@@ -7,13 +7,20 @@ import {
   renderToastOverlay,
   renderTopHeaderBar,
 } from "./components/chrome";
-import { installGlobalInputGuards, isElementComposing } from "./components/inputs";
+import { morphElement } from "./components/domMorph";
+import {
+  installGlobalInputGuards,
+  isElementComposing,
+  syncAsciiImeWithActiveElement,
+} from "./components/inputs";
 import {
   installOverlayScrollbarGuards,
   isScrollbarDragging,
   isWheelScrolling,
   syncOverlayScrollbars,
 } from "./components/scrollbar";
+import { SmsDraftSyncController } from "./components/smsDraftSync";
+import { DeferredStateQueue } from "./components/stateQueue";
 import { HostIpc } from "./ipc";
 import type {
   AppAppearance,
@@ -37,19 +44,29 @@ import {
   type SimSwitchUiState,
 } from "./views/SimSwitchView";
 import {
+  computeSmsCounterLocal,
   normalizeSmsRecipient,
   renderSmsView,
+  resolveEffectiveSmsDraft,
   type SmsUiState,
 } from "./views/SmsView";
 
 const appRoot = document.getElementById("app") as HTMLElement;
 
+const deferredQueue = new DeferredStateQueue<AppViewStateDto>();
+const smsDraftSync = new SmsDraftSyncController();
 let currentState: AppViewStateDto | null = null;
-let deferredStateWhileComposing: AppViewStateDto | null = null;
-let deferredStateWhilePressed: AppViewStateDto | null = null;
 let isPointerDownOnAction = false;
 let isManualRefreshing = false;
 let copyOtpGeneration = 0;
+let prevSettingsOpen = false;
+let lastThemeKey = "";
+let lastRenderedHtml = "";
+let gatewayIpCheckSeq = 0;
+let isSendingSms = false;
+let smsDraftDebounceTimer: number | null = null;
+
+const SMS_DRAFT_DEBOUNCE_MS = 120;
 
 const devicesUi: DevicesUiState = {
   filterMode: "online",
@@ -67,6 +84,9 @@ const smsUi: SmsUiState = {
   pendingCleanupMode: null,
   confirmDeleteId: null,
   copiedSmsId: null,
+  draftRecipient: "",
+  draftBody: "",
+  isDraftDirty: false,
 };
 
 const simUi: SimSwitchUiState = {
@@ -93,7 +113,17 @@ const settingsUi: SettingsUiState = {
   isConfirmingClearCred: false,
 };
 
-function openSettingsWithFreshDrafts(): void {
+function setLiveInputValue(id: string, value: string): void {
+  const el = document.getElementById(id);
+  if (
+    (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) &&
+    el.value !== value
+  ) {
+    el.value = value;
+  }
+}
+
+function resetSettingsDraftsForOpen(state: AppViewStateDto): void {
   settingsUi.isGatewayDraftInitialized = false;
   settingsUi.selectedQuotaSim = null;
   settingsUi.isQuotaDraftInitializedForSim = null;
@@ -104,13 +134,66 @@ function openSettingsWithFreshDrafts(): void {
   settingsUi.customHexInvalid = false;
   settingsUi.isCalibrateOpen = false;
   settingsUi.isConfirmingZeroReset = false;
-  void HostIpc.clearConnectionFeedback();
+  gatewayIpCheckSeq += 1;
+  setLiveInputValue("router-cred-input", "");
+  if (state.connectionFeedbackText) {
+    state.connectionFeedbackText = null;
+    void HostIpc.clearConnectionFeedback();
+  }
+}
+
+function clearSensitiveSettingsDraftsOnClose(): void {
+  settingsUi.credDraft = "";
+  settingsUi.isCredVisible = false;
+  settingsUi.isConfirmingClearCred = false;
+  settingsUi.isConfirmingZeroReset = false;
+  setLiveInputValue("router-cred-input", "");
+}
+
+function openSettingsWithFreshDrafts(): void {
+  deferredQueue.invalidatePendingForOptimisticClick();
+  // Dispatch `setSettingsOpen(true)` BEFORE `flushSmsDraftSyncNow()` / `renderApp()`
+  // (which may call `clearConnectionFeedback()`), so backend `is_settings_open` is already `true`
+  // when subsequent IPCs emit state updates (prevents settings bounce-back).
+  void HostIpc.setSettingsOpen(true);
+  void flushSmsDraftSyncNow();
   if (currentState) {
-    currentState.connectionFeedbackText = null;
     currentState.isSettingsOpen = true;
     renderApp();
   }
-  void HostIpc.setSettingsOpen(true);
+}
+
+function flushSmsDraftSyncNow(): Promise<void> {
+  if (smsDraftDebounceTimer !== null) {
+    window.clearTimeout(smsDraftDebounceTimer);
+    smsDraftDebounceTimer = null;
+  }
+  return smsDraftSync.flushNow(
+    () => ({
+      isDirty: smsUi.isDraftDirty,
+      recipient: smsUi.draftRecipient,
+      body: smsUi.draftBody,
+    }),
+    (rcpt, body) => HostIpc.updateSmsDraft(rcpt, body),
+    (rcpt, body, counter) => {
+      smsUi.isDraftDirty = false;
+      if (currentState) {
+        currentState.smsDraftRecipient = rcpt;
+        currentState.smsDraftBody = body;
+        currentState.smsCounter = counter;
+      }
+    },
+  );
+}
+
+function scheduleSmsDraftSync(): void {
+  if (smsDraftDebounceTimer !== null) {
+    window.clearTimeout(smsDraftDebounceTimer);
+  }
+  smsDraftDebounceTimer = window.setTimeout(() => {
+    smsDraftDebounceTimer = null;
+    void flushSmsDraftSyncNow();
+  }, SMS_DRAFT_DEBOUNCE_MS);
 }
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -132,6 +215,12 @@ function computeOnAccentHex(r: number, g: number, b: number): string {
 }
 
 function applyThemeVariables(state: AppViewStateDto): void {
+  const themeKey = `${state.effectiveDark ? "1" : "0"}:${state.resolvedAccentHex}`;
+  if (themeKey === lastThemeKey) {
+    return;
+  }
+  lastThemeKey = themeKey;
+
   const root = document.documentElement;
   const theme = state.effectiveDark ? "dark" : "light";
   root.dataset.theme = theme;
@@ -192,7 +281,9 @@ function renderMainShell(state: AppViewStateDto): string {
         bodyHtml = renderSmsView(state, smsUi);
         break;
       case "sim":
-        bodyHtml = renderSimSwitchView(state, simUi);
+        bodyHtml = state.supportsSimSwitching
+          ? renderSimSwitchView(state, simUi)
+          : renderOverviewView(state);
         break;
       default:
         bodyHtml = renderOverviewView(state);
@@ -201,10 +292,10 @@ function renderMainShell(state: AppViewStateDto): string {
   }
 
   return `
-    <div class="shell-root">
+    <div class="shell-root" data-key="main-shell">
       ${renderTopHeaderBar(state, isManualRefreshing)}
       ${showTabs ? renderSegmentedTabBar(state) : ""}
-      <main class="shell-body">
+      <main class="shell-body" data-key="shell-body">
         ${bodyHtml}
         ${toastHtml}
       </main>
@@ -213,27 +304,38 @@ function renderMainShell(state: AppViewStateDto): string {
   `;
 }
 
-function renderApp(nextState?: AppViewStateDto): void {
+function isActiveElementComposing(): boolean {
+  const activeEl = document.activeElement;
+  return activeEl instanceof HTMLElement && isElementComposing(activeEl);
+}
+
+function renderApp(nextState?: AppViewStateDto, incomingSeq?: number): void {
   if (nextState) {
+    const seq = incomingSeq ?? deferredQueue.allocateSeq();
+    // Never mutate DOM mid-Pinyin composition or between pointerdown/pointerup/scroll drag/wheel.
+    if (
+      isActiveElementComposing() ||
+      isPointerDownOnAction ||
+      isScrollbarDragging() ||
+      isWheelScrolling()
+    ) {
+      deferredQueue.defer(seq, nextState);
+      return;
+    }
     currentState = nextState;
+    deferredQueue.markApplied(seq);
   }
+
   const state = currentState;
   if (!state) return;
 
-  // Never tear down an input currently mid-Pinyin composition,
-  // and never replace DOM nodes between pointerdown and pointerup on a button or scrollbar!
-  const activeEl = document.activeElement;
-  if (activeEl instanceof HTMLElement && isElementComposing(activeEl)) {
-    deferredStateWhileComposing = state;
-    return;
+  // Detect Settings open/close edges (covers BOTH in-panel gear button AND tray menu "打开设置…").
+  if (!prevSettingsOpen && state.isSettingsOpen) {
+    resetSettingsDraftsForOpen(state);
+  } else if (prevSettingsOpen && !state.isSettingsOpen) {
+    clearSensitiveSettingsDraftsOnClose();
   }
-  if (
-    (isPointerDownOnAction || isScrollbarDragging() || isWheelScrolling()) &&
-    nextState
-  ) {
-    deferredStateWhilePressed = state;
-    return;
-  }
+  prevSettingsOpen = state.isSettingsOpen;
 
   // Reconcile transient UI guards with latest backend state.
   if (state.switchingTargetSim !== null) {
@@ -259,60 +361,51 @@ function renderApp(nextState?: AppViewStateDto): void {
   if (state.deletableSmsCount === 0) {
     smsUi.pendingCleanupMode = null;
   }
+  if (
+    smsUi.confirmDeleteId &&
+    !state.smsItems.some((it) => it.id === smsUi.confirmDeleteId)
+  ) {
+    smsUi.confirmDeleteId = null;
+  }
+  if (
+    devicesUi.editingDeviceId &&
+    !state.onlineDevices.some((d) => d.id === devicesUi.editingDeviceId)
+  ) {
+    devicesUi.editingDeviceId = null;
+    devicesUi.renameError = null;
+  }
+  if (
+    devicesUi.confirmBlockId &&
+    !state.onlineDevices.some((d) => d.id === devicesUi.confirmBlockId)
+  ) {
+    devicesUi.confirmBlockId = null;
+  }
+  if (
+    devicesUi.confirmUnblockId &&
+    !state.blockedDevices.some((d) => d.id === devicesUi.confirmUnblockId)
+  ) {
+    devicesUi.confirmUnblockId = null;
+  }
 
   applyThemeVariables(state);
-
-  let focusId: string | null = null;
-  let selStart: number | null = null;
-  let selEnd: number | null = null;
-  let activeDraftVal: string | null = null;
-  if (
-    (activeEl instanceof HTMLInputElement ||
-      activeEl instanceof HTMLTextAreaElement) &&
-    activeEl.id
-  ) {
-    focusId = activeEl.id;
-    activeDraftVal = activeEl.value;
-    try {
-      selStart = activeEl.selectionStart;
-      selEnd = activeEl.selectionEnd;
-    } catch {
-      selStart = null;
-      selEnd = null;
-    }
-  }
 
   const nextHtml = state.isSettingsOpen
     ? renderSettingsView(state, settingsUi)
     : renderMainShell(state);
 
-  patchAppDomPreservingScroll(appRoot, nextHtml);
-  syncOverlayScrollbars(appRoot);
-
-  if (focusId) {
-    const restored = document.getElementById(focusId);
-    if (
-      restored instanceof HTMLInputElement ||
-      restored instanceof HTMLTextAreaElement
-    ) {
-      if (activeDraftVal !== null && restored.value !== activeDraftVal) {
-        restored.value = activeDraftVal;
-      }
-      restored.focus({ preventScroll: true });
-      if (selStart !== null && selEnd !== null) {
-        try {
-          restored.setSelectionRange(selStart, selEnd);
-        } catch {
-          // Ignore non-selectable input types.
-        }
-      }
-    }
+  if (nextHtml !== lastRenderedHtml) {
+    patchAppDomPreservingScroll(appRoot, nextHtml);
+    lastRenderedHtml = nextHtml;
+    syncOverlayScrollbars(appRoot);
   }
+
+  // Re-sync ASCII IME in case a focused `[data-ascii="true"]` input disappeared from the DOM.
+  syncAsciiImeWithActiveElement();
 }
 
-async function handleCommittedInput(
+function handleCommittedInput(
   el: HTMLInputElement | HTMLTextAreaElement,
-): Promise<void> {
+): void {
   const field = el.dataset.field;
   if (!field) return;
 
@@ -334,17 +427,40 @@ async function handleCommittedInput(
       settingsUi.calibrateGbDraft = el.value;
       break;
     case "gateway-ip": {
-      settingsUi.gatewayIpDraft = el.value;
-      settingsUi.isConfirmingClearCred = false;
-      void HostIpc.clearConnectionFeedback();
-      const hasSaved = await HostIpc.checkHasSavedPassword(el.value.trim());
-      settingsUi.hasSavedCredForDraftIp = hasSaved;
-      renderApp();
+      const typed = el.value;
+      settingsUi.gatewayIpDraft = typed;
+      if (settingsUi.isConfirmingClearCred) {
+        settingsUi.isConfirmingClearCred = false;
+        renderApp();
+      }
+      if (currentState?.connectionFeedbackText) {
+        currentState.connectionFeedbackText = null;
+        void HostIpc.clearConnectionFeedback();
+        renderApp();
+      }
+      const seq = ++gatewayIpCheckSeq;
+      const trimmed = typed.trim();
+      void HostIpc.checkHasSavedPassword(trimmed).then((hasSaved) => {
+        if (
+          seq !== gatewayIpCheckSeq ||
+          settingsUi.gatewayIpDraft.trim() !== trimmed
+        ) {
+          return;
+        }
+        if (settingsUi.hasSavedCredForDraftIp !== hasSaved) {
+          settingsUi.hasSavedCredForDraftIp = hasSaved;
+          renderApp();
+        }
+      });
       break;
     }
     case "router-cred":
       settingsUi.credDraft = el.value;
-      void HostIpc.clearConnectionFeedback();
+      if (currentState?.connectionFeedbackText) {
+        currentState.connectionFeedbackText = null;
+        void HostIpc.clearConnectionFeedback();
+        renderApp();
+      }
       break;
     case "device-rename":
       devicesUi.renameDraft = el.value;
@@ -355,38 +471,47 @@ async function handleCommittedInput(
       break;
     case "sms-recipient":
     case "sms-body": {
+      const fallbackDraft = currentState
+        ? resolveEffectiveSmsDraft(currentState, smsUi)
+        : { recipient: "", body: "", counter: computeSmsCounterLocal("") };
       const rcpt =
         (document.getElementById("sms-recipient-input") as HTMLInputElement | null)
-          ?.value ??
-        currentState?.smsDraftRecipient ??
-        "";
+          ?.value ?? fallbackDraft.recipient;
       const body =
         (document.getElementById("sms-body-textarea") as HTMLTextAreaElement | null)
-          ?.value ??
-        currentState?.smsDraftBody ??
-        "";
-      smsUi.isConfirmingSend = false;
-      const counter = await HostIpc.updateSmsDraft(rcpt, body);
+          ?.value ?? fallbackDraft.body;
+      smsDraftSync.noteEdit();
+      smsUi.draftRecipient = rcpt;
+      smsUi.draftBody = body;
+      smsUi.isDraftDirty = true;
+
+      const counter = computeSmsCounterLocal(body);
       if (currentState) {
         currentState.smsDraftRecipient = rcpt;
         currentState.smsDraftBody = body;
         currentState.smsCounter = counter;
       }
+
       const label = document.getElementById("sms-counter-label");
       if (label) {
         label.textContent = `${counter.codeUnits} / ${counter.currentCap} 字符 (${counter.parts} 条)`;
         label.style.color = counter.isOverLimit ? "var(--red)" : "var(--muted)";
       }
+      const sendBtn = document.getElementById(
+        "sms-send-btn",
+      ) as HTMLButtonElement | null;
+      if (sendBtn) {
+        sendBtn.disabled = Boolean(currentState?.isWriteBusy) || counter.isOverLimit;
+      }
+      if (smsUi.isConfirmingSend) {
+        smsUi.isConfirmingSend = false;
+        renderApp();
+      }
+      scheduleSmsDraftSync();
       break;
     }
     default:
       break;
-  }
-
-  if (deferredStateWhileComposing) {
-    const pending = deferredStateWhileComposing;
-    deferredStateWhileComposing = null;
-    renderApp(pending);
   }
 }
 
@@ -414,6 +539,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       openSettingsWithFreshDrafts();
       break;
     case "close-settings":
+      deferredQueue.invalidatePendingForOptimisticClick();
       if (currentState) {
         currentState.isSettingsOpen = false;
         renderApp();
@@ -423,6 +549,10 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     case "select-tab": {
       const tab = dataset.tab as MainTab | undefined;
       if (tab) {
+        if (currentState?.selectedTab === "sms" && tab !== "sms") {
+          void flushSmsDraftSyncNow();
+        }
+        deferredQueue.invalidatePendingForOptimisticClick();
         if (currentState) {
           currentState.selectedTab = tab;
           renderApp();
@@ -446,6 +576,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       if (accent) {
         settingsUi.isCustomColorOpen = false;
         settingsUi.customHexInvalid = false;
+        renderApp();
         void HostIpc.selectPresetAccent(accent);
       }
       break;
@@ -464,6 +595,8 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       if (hex) {
         settingsUi.customHexDraft = hex;
         settingsUi.customHexInvalid = false;
+        setLiveInputValue("custom-hex-input", hex);
+        renderApp();
         void HostIpc.selectCustomAccent(hex);
       }
       break;
@@ -478,6 +611,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         settingsUi.customHexDraft = normalized;
         settingsUi.customHexInvalid = false;
         settingsUi.isCustomColorOpen = false;
+        renderApp();
         void HostIpc.selectCustomAccent(normalized);
       }
       break;
@@ -491,6 +625,8 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         settingsUi.isQuotaDraftInitializedForSim = null;
         settingsUi.isCalibrateOpen = false;
         renderApp();
+        setLiveInputValue("quota-gb-input", settingsUi.quotaGbDraft);
+        setLiveInputValue("reset-day-input", settingsUi.resetDayDraft);
       }
       break;
     }
@@ -511,8 +647,20 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         void HostIpc.showValidationToast("清零日需为 1 至 28 之间的整数");
         return;
       }
-      settingsUi.isQuotaDraftInitializedForSim = null;
-      void HostIpc.saveLocalQuota(card, q, d);
+      const roundedQ = Math.round(q * 10) / 10;
+      const formattedQ =
+        roundedQ <= 0
+          ? "0"
+          : Math.abs(Math.round(roundedQ) - roundedQ) < 0.001
+            ? roundedQ.toFixed(0)
+            : roundedQ.toFixed(1);
+      settingsUi.quotaGbDraft = formattedQ;
+      settingsUi.resetDayDraft = String(d);
+      settingsUi.isQuotaDraftInitializedForSim = card;
+      setLiveInputValue("quota-gb-input", formattedQ);
+      setLiveInputValue("reset-day-input", String(d));
+      renderApp();
+      void HostIpc.saveLocalQuota(card, roundedQ, d);
       break;
     }
     case "toggle-calibrate": {
@@ -539,6 +687,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       }
       settingsUi.isCalibrateOpen = false;
       settingsUi.isConfirmingZeroReset = false;
+      renderApp();
       void HostIpc.calibrateLocalUsage(card, val);
       break;
     }
@@ -551,16 +700,46 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
           settingsUi.selectedQuotaSim ?? currentState?.preferredQuotaSim ?? "11";
         settingsUi.isConfirmingZeroReset = false;
         settingsUi.isCalibrateOpen = false;
+        settingsUi.calibrateGbDraft = "0.00";
+        renderApp();
         void HostIpc.resetLocalUsage(card);
       }
       break;
     }
 
     // Connection & Credentials
-    case "toggle-cred-visible":
+    case "toggle-cred-visible": {
+      const credEl = document.getElementById(
+        "router-cred-input",
+      ) as HTMLInputElement | null;
+      const hadFocus = Boolean(credEl && document.activeElement === credEl);
+      let selStart: number | null = null;
+      let selEnd: number | null = null;
+      if (hadFocus && credEl) {
+        try {
+          selStart = credEl.selectionStart;
+          selEnd = credEl.selectionEnd;
+        } catch {
+          selStart = null;
+          selEnd = null;
+        }
+      }
       settingsUi.isCredVisible = !settingsUi.isCredVisible;
       renderApp();
+      if (hadFocus && credEl && credEl.isConnected) {
+        if (document.activeElement !== credEl) {
+          credEl.focus({ preventScroll: true });
+        }
+        if (selStart !== null && selEnd !== null) {
+          try {
+            credEl.setSelectionRange(selStart, selEnd);
+          } catch {
+            // Ignore selection range errors on type flip.
+          }
+        }
+      }
       break;
+    }
     case "toggle-experimental-writes":
       if (currentState) {
         void HostIpc.setAllowUnverifiedWrites(
@@ -577,14 +756,18 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       renderApp();
       break;
     case "confirm-clear-cred":
+      if (settingsUi.isTestingConnection || currentState?.isWriteBusy) return;
       settingsUi.isConfirmingClearCred = false;
       settingsUi.hasSavedCredForDraftIp = false;
       settingsUi.credDraft = "";
+      setLiveInputValue("router-cred-input", "");
+      renderApp();
       void HostIpc.clearSavedPassword(settingsUi.gatewayIpDraft.trim());
       break;
     case "save-and-test-connection": {
       if (settingsUi.isTestingConnection || currentState?.isWriteBusy) return;
       const ip = settingsUi.gatewayIpDraft;
+      const ipTrimmed = ip.trim();
       const cred = settingsUi.credDraft.length > 0 ? settingsUi.credDraft : null;
       settingsUi.isTestingConnection = true;
       renderApp();
@@ -593,8 +776,11 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
           if (ok) {
             settingsUi.credDraft = "";
             settingsUi.isCredVisible = false;
-            settingsUi.hasSavedCredForDraftIp =
-              await HostIpc.checkHasSavedPassword(ip.trim());
+            setLiveInputValue("router-cred-input", "");
+            const hasSaved = await HostIpc.checkHasSavedPassword(ipTrimmed);
+            if (settingsUi.gatewayIpDraft.trim() === ipTrimmed) {
+              settingsUi.hasSavedCredForDraftIp = hasSaved;
+            }
           }
         })
         .finally(() => {
@@ -679,6 +865,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     case "confirm-sim-switch": {
       const card = dataset.card;
       simUi.pendingCardRaw = null;
+      renderApp();
       if (card) void HostIpc.switchSim(card);
       break;
     }
@@ -707,6 +894,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         renderApp();
         const input = document.getElementById(`rename-input-${id}`);
         if (input instanceof HTMLInputElement) {
+          input.value = name;
           input.focus();
           input.select();
         }
@@ -785,6 +973,9 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
 
     // SMS
     case "toggle-sms-cleanup":
+      if (smsUi.isComposeOpen) {
+        void flushSmsDraftSyncNow();
+      }
       smsUi.isComposeOpen = false;
       smsUi.isConfirmingSend = false;
       smsUi.pendingCleanupMode = null;
@@ -793,6 +984,9 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       renderApp();
       break;
     case "open-sms-cleanup":
+      if (smsUi.isComposeOpen) {
+        void flushSmsDraftSyncNow();
+      }
       smsUi.isComposeOpen = false;
       smsUi.isConfirmingSend = false;
       smsUi.pendingCleanupMode = null;
@@ -800,6 +994,9 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       renderApp();
       break;
     case "toggle-sms-compose":
+      if (smsUi.isComposeOpen) {
+        void flushSmsDraftSyncNow();
+      }
       smsUi.isCleanupOpen = false;
       smsUi.pendingCleanupMode = null;
       smsUi.confirmDeleteId = null;
@@ -832,6 +1029,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     }
     case "mark-all-sms-read":
       smsUi.pendingCleanupMode = null;
+      renderApp();
       void HostIpc.markAllSmsRead();
       break;
     case "prompt-sms-cleanup": {
@@ -893,8 +1091,10 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     }
     case "prompt-send-sms": {
       if (!currentState) return;
-      const to = normalizeSmsRecipient(currentState.smsDraftRecipient);
-      const bodyTrimmed = currentState.smsDraftBody.trim();
+      void flushSmsDraftSyncNow();
+      const draft = resolveEffectiveSmsDraft(currentState, smsUi);
+      const to = normalizeSmsRecipient(draft.recipient);
+      const bodyTrimmed = draft.body.trim();
       if (!to || !bodyTrimmed) {
         void HostIpc.showValidationToast("请先填写收件人号码和短信内容");
         return;
@@ -905,7 +1105,7 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         );
         return;
       }
-      if (currentState.smsCounter.isOverLimit) {
+      if (draft.counter.isOverLimit) {
         void HostIpc.showValidationToast(
           "短信长度超出上限（最多 5 条 / 335 字符）",
         );
@@ -920,21 +1120,101 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       renderApp();
       break;
     case "confirm-send-sms": {
-      if (!currentState) return;
-      const rcpt = normalizeSmsRecipient(currentState.smsDraftRecipient);
-      const body = currentState.smsDraftBody;
-      void HostIpc.sendSms(rcpt, body).then((ok) => {
-        if (ok) {
-          smsUi.isConfirmingSend = false;
-          smsUi.isComposeOpen = false;
-          renderApp();
+      if (!currentState || currentState.isWriteBusy || isSendingSms) return;
+      const draft = resolveEffectiveSmsDraft(currentState, smsUi);
+      const rcpt = normalizeSmsRecipient(draft.recipient);
+      const body = draft.body;
+      isSendingSms = true;
+      void (async () => {
+        try {
+          await flushSmsDraftSyncNow();
+          const ok = await HostIpc.sendSms(rcpt, body);
+          if (ok) {
+            smsUi.isConfirmingSend = false;
+            smsUi.isComposeOpen = false;
+            smsUi.draftRecipient = "";
+            smsUi.draftBody = "";
+            smsUi.isDraftDirty = false;
+            smsDraftSync.invalidate();
+            if (currentState) {
+              currentState.smsDraftRecipient = "";
+              currentState.smsDraftBody = "";
+              currentState.smsCounter = computeSmsCounterLocal("");
+            }
+            renderApp();
+          }
+        } finally {
+          isSendingSms = false;
         }
-      });
+      })();
       break;
     }
     default:
       break;
   }
+}
+
+function handleEscapeKey(): boolean {
+  if (!currentState) return false;
+  if (currentState.isSettingsOpen) {
+    if (settingsUi.isConfirmingClearCred) {
+      settingsUi.isConfirmingClearCred = false;
+      renderApp();
+      return true;
+    }
+    if (settingsUi.isConfirmingZeroReset) {
+      settingsUi.isConfirmingZeroReset = false;
+      renderApp();
+      return true;
+    }
+    if (settingsUi.isCustomColorOpen) {
+      settingsUi.isCustomColorOpen = false;
+      settingsUi.customHexInvalid = false;
+      renderApp();
+      return true;
+    }
+    if (settingsUi.isCalibrateOpen) {
+      settingsUi.isCalibrateOpen = false;
+      renderApp();
+      return true;
+    }
+    dispatchAction("close-settings", {});
+    return true;
+  }
+
+  if (
+    devicesUi.editingDeviceId ||
+    devicesUi.confirmBlockId ||
+    devicesUi.confirmUnblockId
+  ) {
+    devicesUi.editingDeviceId = null;
+    devicesUi.renameError = null;
+    devicesUi.confirmBlockId = null;
+    devicesUi.confirmUnblockId = null;
+    renderApp();
+    return true;
+  }
+  if (smsUi.isConfirmingSend) {
+    smsUi.isConfirmingSend = false;
+    renderApp();
+    return true;
+  }
+  if (smsUi.pendingCleanupMode) {
+    smsUi.pendingCleanupMode = null;
+    renderApp();
+    return true;
+  }
+  if (smsUi.confirmDeleteId) {
+    smsUi.confirmDeleteId = null;
+    renderApp();
+    return true;
+  }
+  if (simUi.pendingCardRaw) {
+    simUi.pendingCardRaw = null;
+    renderApp();
+    return true;
+  }
+  return false;
 }
 
 function handleActionClick(ev: MouseEvent): void {
@@ -949,154 +1229,67 @@ function handleActionClick(ev: MouseEvent): void {
   dispatchAction(action, target.dataset);
 }
 
-function stripSpinDelayAttr(html: string): string {
-  return html.replace(/\s*style="animation-delay:\s*-[0-9.]+ms"/g, "");
-}
-
-function syncNonSpineChildren(
-  liveParent: Element,
-  anchor: Node | null,
-  curSlice: Element[],
-  nxtSlice: Element[],
-): void {
-  if (curSlice.length === nxtSlice.length) {
-    for (let i = 0; i < curSlice.length; i++) {
-      const cur = curSlice[i];
-      const nxt = nxtSlice[i];
-      if (stripSpinDelayAttr(cur.outerHTML) !== stripSpinDelayAttr(nxt.outerHTML)) {
-        cur.replaceWith(nxt);
-      }
-    }
-    return;
-  }
-  for (const cur of curSlice) {
-    cur.remove();
-  }
-  for (const nxt of nxtSlice) {
-    liveParent.insertBefore(nxt, anchor);
-  }
-}
-
 /**
- * Updates `liveRoot` while keeping `.magpie-scroll-wrap` (`.magpie-scroll` + `.magpie-scrollbar-rail`)
- * mounted in-place whenever `data-scroll-key` is unchanged, preventing Chromium compositor wheel-latch
- * resets and scrollbar mount flashes during background 2s/3s telemetry polls.
+ * Updates `liveRoot` via in-place keyed DOM morphing while keeping `.magpie-scroll-wrap`
+ * (`.magpie-scroll` + `.magpie-scrollbar-rail`) mounted in-place whenever `data-scroll-key`
+ * is unchanged — preserving Chromium compositor wheel-latch, `<input>`/`<textarea>` undo stack,
+ * `<textarea>.scrollTop`, hover states, text selection, and smooth CSS transitions.
  */
 function patchAppDomPreservingScroll(
   liveRoot: HTMLElement,
   nextHtml: string,
 ): void {
-  const liveScroller = liveRoot.querySelector<HTMLElement>(
-    ".magpie-scroll[data-scroll-key]",
-  );
-  if (!liveScroller || !liveScroller.parentElement) {
-    liveRoot.innerHTML = nextHtml;
-    return;
-  }
-
   const tpl = document.createElement("template");
   tpl.innerHTML = nextHtml;
-  const nextScroller = tpl.content.querySelector<HTMLElement>(
-    ".magpie-scroll[data-scroll-key]",
-  );
+
+  const liveShell = liveRoot.firstElementChild;
+  const nextShell = tpl.content.firstElementChild;
   if (
-    !nextScroller ||
-    !nextScroller.parentElement ||
-    liveScroller.dataset.scrollKey !== nextScroller.dataset.scrollKey
+    !liveShell ||
+    !nextShell ||
+    liveShell.getAttribute("data-key") !== nextShell.getAttribute("data-key")
   ) {
-    liveRoot.innerHTML = nextHtml;
+    liveRoot.replaceChildren(tpl.content);
     return;
   }
 
-  const liveWrap = liveScroller.parentElement;
-  const nextWrap = nextScroller.parentElement;
-
-  const liveChain: Element[] = [];
-  for (let cur: Element | null = liveWrap; cur; cur = cur.parentElement) {
-    liveChain.push(cur);
-    if (cur === liveRoot) break;
-  }
-  liveChain.reverse();
-
-  const nextChain: Array<Element | DocumentFragment> = [];
-  for (let cur: Node | null = nextWrap; cur; cur = cur.parentNode) {
-    if (cur instanceof Element || cur instanceof DocumentFragment) {
-      nextChain.push(cur);
-    }
-  }
-  nextChain.reverse();
-
-  if (
-    liveChain[0] !== liveRoot ||
-    liveChain.length !== nextChain.length ||
-    liveChain.length < 2
-  ) {
-    liveRoot.innerHTML = nextHtml;
-    return;
-  }
-
-  for (let d = 0; d < liveChain.length - 1; d++) {
-    const liveParent = liveChain[d];
-    const liveSpine = liveChain[d + 1];
-    const nextParent = nextChain[d];
-    const nextSpine = nextChain[d + 1];
-    if (!(nextSpine instanceof Element)) {
-      liveRoot.innerHTML = nextHtml;
-      return;
-    }
-
-    const liveKids = Array.from(liveParent.children);
-    const liveIdx = liveKids.indexOf(liveSpine);
-    const nextKids = Array.from(nextParent.children);
-    const nextIdx = nextKids.indexOf(nextSpine);
-    if (liveIdx < 0 || nextIdx < 0) {
-      liveRoot.innerHTML = nextHtml;
-      return;
-    }
-
-    syncNonSpineChildren(
-      liveParent,
-      liveSpine,
-      liveKids.slice(0, liveIdx),
-      nextKids.slice(0, nextIdx),
-    );
-    syncNonSpineChildren(
-      liveParent,
-      null,
-      liveKids.slice(liveIdx + 1),
-      nextKids.slice(nextIdx + 1),
-    );
-  }
-
-  const liveStack = liveScroller.firstElementChild;
-  const nextStack = nextScroller.firstElementChild;
-  if (
-    liveStack instanceof HTMLElement &&
-    nextStack instanceof HTMLElement &&
-    liveStack.innerHTML !== nextStack.innerHTML
-  ) {
-    liveStack.innerHTML = nextStack.innerHTML;
-  }
+  morphElement(liveShell, nextShell);
 }
 
 async function bootstrap(): Promise<void> {
   const flushDeferredIfIdle = () => {
     if (
-      !isPointerDownOnAction &&
-      !isScrollbarDragging() &&
-      !isWheelScrolling() &&
-      deferredStateWhilePressed
+      isActiveElementComposing() ||
+      isPointerDownOnAction ||
+      isScrollbarDragging() ||
+      isWheelScrolling()
     ) {
-      const pending = deferredStateWhilePressed;
-      deferredStateWhilePressed = null;
-      renderApp(pending);
+      return;
+    }
+    const fresh = deferredQueue.consumeIfFresh();
+    if (fresh) {
+      renderApp(fresh.state, fresh.seq);
     }
   };
 
-  installGlobalInputGuards(appRoot, (el) => {
-    void handleCommittedInput(el);
-  });
+  installGlobalInputGuards(
+    appRoot,
+    (el) => {
+      handleCommittedInput(el);
+    },
+    flushDeferredIfIdle,
+  );
   installOverlayScrollbarGuards(appRoot, flushDeferredIfIdle);
+
+  appRoot.addEventListener("focusout", (ev) => {
+    const t = ev.target;
+    if (
+      (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) &&
+      (t.dataset.field === "sms-recipient" || t.dataset.field === "sms-body")
+    ) {
+      void flushSmsDraftSyncNow();
+    }
+  });
 
   const releasePressedGuard = () => {
     if (!isPointerDownOnAction) return;
@@ -1105,22 +1298,44 @@ async function bootstrap(): Promise<void> {
   };
 
   appRoot.addEventListener("pointerdown", (ev) => {
-    if (ev.target instanceof Element && ev.target.closest("[data-action]")) {
+    const actionBtn =
+      ev.target instanceof Element
+        ? ev.target.closest<HTMLElement>("[data-action]")
+        : null;
+    if (actionBtn) {
       isPointerDownOnAction = true;
+      // Prevent clicking the password visibility toggle from stealing focus out of `#router-cred-input`.
+      if (
+        actionBtn.dataset.action === "toggle-cred-visible" &&
+        document.activeElement?.id === "router-cred-input"
+      ) {
+        ev.preventDefault();
+      }
     }
   });
   window.addEventListener("pointerup", releasePressedGuard);
   window.addEventListener("pointercancel", releasePressedGuard);
-  window.addEventListener("blur", releasePressedGuard);
+  window.addEventListener("blur", () => {
+    void flushSmsDraftSyncNow();
+    releasePressedGuard();
+  });
 
   appRoot.addEventListener("click", handleActionClick);
 
-  // Submit single-line `<input data-submit-action="...">` on Enter when not composing Pinyin.
-  appRoot.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Enter") return;
+  // Keyboard shortcuts: Enter submits `[data-submit-action]` inputs; Escape cancels inline states / closes Settings.
+  window.addEventListener("keydown", (ev) => {
     const t = ev.target;
+    if (ev.isComposing || (t instanceof HTMLElement && isElementComposing(t))) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      if (handleEscapeKey()) {
+        ev.preventDefault();
+      }
+      return;
+    }
+    if (ev.key !== "Enter") return;
     if (!(t instanceof HTMLInputElement)) return;
-    if (ev.isComposing || isElementComposing(t)) return;
     const submitAction = t.dataset.submitAction;
     if (!submitAction) return;
     ev.preventDefault();
@@ -1143,11 +1358,13 @@ async function bootstrap(): Promise<void> {
   });
 
   await HostIpc.onStateChanged((next) => {
-    renderApp(next);
+    const seq = deferredQueue.allocateSeq();
+    renderApp(next, seq);
   });
 
   const initial = await HostIpc.webviewReady();
-  renderApp(initial);
+  const initialSeq = deferredQueue.allocateSeq();
+  renderApp(initial, initialSeq);
 }
 
 void bootstrap();

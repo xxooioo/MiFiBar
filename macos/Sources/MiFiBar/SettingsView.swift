@@ -600,7 +600,7 @@ struct SettingsView: View {
                         horizontalInset: 9,
                         verticalInset: 6,
                         onSubmit: {
-                            if !isTestingConnection {
+                            if !isTestingConnection && !viewModel.isWriteLocked {
                                 submitSaveAndTestConnection()
                             }
                         }
@@ -634,7 +634,7 @@ struct SettingsView: View {
                             trailingInset: 0,
                             verticalInset: 6,
                             onSubmit: {
-                                if !isTestingConnection {
+                                if !isTestingConnection && !viewModel.isWriteLocked {
                                     submitSaveAndTestConnection()
                                 }
                             }

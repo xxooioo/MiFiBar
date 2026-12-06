@@ -1,11 +1,15 @@
+use std::sync::Arc;
 use tauri::WebviewWindow;
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
 use std::sync::{Mutex, OnceLock};
 
 /// Applies initial WebView2 anti-flash solid background color (`#F4F5F7` / `#16171B`),
-/// disables browser accelerator keys (`F5`, `Ctrl+F`, `Ctrl+P`) and disables zoom controls.
+/// disables browser accelerator keys (`F5`, `Ctrl+F`, `Ctrl+P`), zoom controls,
+/// and native form autofill / password autosave popups (`Chrome_WidgetWin_1`).
 pub fn apply_initial_webview_tuning(window: &WebviewWindow, is_dark: bool) {
     let bg = canvas_bg_color(is_dark);
     let _ = window.set_background_color(Some(tauri::window::Color(bg.0, bg.1, bg.2, 255)));
@@ -14,7 +18,8 @@ pub fn apply_initial_webview_tuning(window: &WebviewWindow, is_dark: bool) {
     {
         let _ = window.with_webview(move |wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
-                ICoreWebView2Controller2, ICoreWebView2Settings3, COREWEBVIEW2_COLOR,
+                ICoreWebView2Controller2, ICoreWebView2Settings3, ICoreWebView2Settings4,
+                COREWEBVIEW2_COLOR,
             };
             use windows_core::Interface;
 
@@ -33,6 +38,10 @@ pub fn apply_initial_webview_tuning(window: &WebviewWindow, is_dark: bool) {
                     let _ = settings.SetIsStatusBarEnabled(false);
                     if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
                         let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                    if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                        let _ = settings4.SetIsGeneralAutofillEnabled(false);
+                        let _ = settings4.SetIsPasswordAutosaveEnabled(false);
                     }
                 }
             }
@@ -66,14 +75,22 @@ pub fn sync_webview_background_color(window: &WebviewWindow, is_dark: bool) {
 }
 
 /// Suspends WebView2 after 30s of continuous closed-flyout idle (`~100 MB` -> `~20 MB` working set).
-pub fn suspend_webview_for_idle(window: &WebviewWindow) {
+/// Re-checks `should_suspend` on the WebView2 UI thread right before `SetIsVisible(false)` + `TrySuspend`
+/// to eliminate the race where the user clicks open while the suspend closure is still queued.
+pub fn suspend_webview_for_idle(
+    window: &WebviewWindow,
+    should_suspend: Arc<dyn Fn() -> bool + Send + Sync>,
+) {
     #[cfg(target_os = "windows")]
     {
-        let _ = window.with_webview(|wv| unsafe {
+        let _ = window.with_webview(move |wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
             use webview2_com::TrySuspendCompletedHandler;
             use windows_core::Interface;
 
+            if !should_suspend() {
+                return;
+            }
             let controller = wv.controller();
             let _ = controller.SetIsVisible(false);
             if let Ok(core) = controller.CoreWebView2() {
@@ -86,7 +103,7 @@ pub fn suspend_webview_for_idle(window: &WebviewWindow) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = window;
+        let _ = (window, should_suspend);
     }
 }
 
@@ -137,6 +154,9 @@ fn canvas_bg_color(is_dark: bool) -> (u8, u8, u8) {
 }
 
 #[cfg(target_os = "windows")]
+static IME_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
 fn saved_himc_map() -> &'static Mutex<HashMap<usize, usize>> {
     static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -150,7 +170,12 @@ fn win32_set_ime_suspended(root_hwnd: *mut core::ffi::c_void, suspended: bool) {
     use windows_sys::Win32::UI::Input::Ime::{
         ImmAssociateContext, ImmAssociateContextEx, HIMC, IACE_DEFAULT,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, IsWindow};
+
+    let mut map = saved_himc_map().lock().unwrap();
+    if !suspended && !IME_SUSPENDED.swap(false, Ordering::SeqCst) && map.is_empty() {
+        return;
+    }
 
     unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let vec = &mut *(lparam as *mut Vec<usize>);
@@ -160,17 +185,22 @@ fn win32_set_ime_suspended(root_hwnd: *mut core::ffi::c_void, suspended: bool) {
 
     let mut targets = vec![root_hwnd as usize];
     unsafe {
-        let _ = EnumChildWindows(
-            root_hwnd,
-            Some(collect_child),
-            (&mut targets as *mut Vec<usize>) as LPARAM,
-        );
+        if IsWindow(root_hwnd) != 0 {
+            let _ = EnumChildWindows(
+                root_hwnd,
+                Some(collect_child),
+                (&mut targets as *mut Vec<usize>) as LPARAM,
+            );
+        }
     }
 
-    let mut map = saved_himc_map().lock().unwrap();
     if suspended {
+        IME_SUSPENDED.store(true, Ordering::SeqCst);
         for raw_hwnd in targets {
             let hwnd = raw_hwnd as HWND;
+            if unsafe { IsWindow(hwnd) } == 0 {
+                continue;
+            }
             let prev = unsafe { ImmAssociateContext(hwnd, ptr::null_mut()) };
             if !prev.is_null() {
                 map.entry(raw_hwnd).or_insert(prev as usize);
@@ -179,6 +209,10 @@ fn win32_set_ime_suspended(root_hwnd: *mut core::ffi::c_void, suspended: bool) {
     } else {
         for raw_hwnd in targets {
             let hwnd = raw_hwnd as HWND;
+            if unsafe { IsWindow(hwnd) } == 0 {
+                map.remove(&raw_hwnd);
+                continue;
+            }
             if let Some(saved) = map.remove(&raw_hwnd) {
                 unsafe {
                     let _ = ImmAssociateContext(hwnd, saved as HIMC);
@@ -189,10 +223,13 @@ fn win32_set_ime_suspended(root_hwnd: *mut core::ffi::c_void, suspended: bool) {
                 }
             }
         }
-        // Also restore any stale child HWND entries if hierarchy changed.
+        // Also restore any remaining valid child HWND entries if hierarchy changed.
         for (raw_hwnd, saved) in map.drain() {
-            unsafe {
-                let _ = ImmAssociateContext(raw_hwnd as HWND, saved as HIMC);
+            let hwnd = raw_hwnd as HWND;
+            if unsafe { IsWindow(hwnd) } != 0 {
+                unsafe {
+                    let _ = ImmAssociateContext(hwnd, saved as HIMC);
+                }
             }
         }
     }

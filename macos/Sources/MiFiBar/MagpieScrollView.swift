@@ -155,7 +155,10 @@ private struct ScrollViewIntrospector: NSViewRepresentable {
 
     func updateNSView(_ nsView: IntrospectorProbeView, context: Context) {
         nsView.bridge = bridge
-        nsView.resolveScrollView()
+        if let sv = nsView.enclosingScrollView,
+           (bridge.scrollView !== sv || bridge.observedDocumentView !== sv.documentView) {
+            bridge.attach(scrollView: sv)
+        }
     }
 
     final class IntrospectorProbeView: NSView {
@@ -198,7 +201,9 @@ private struct MagpieOverlayBarRepresentable: NSViewRepresentable {
             nsView.isDark = isDark
             nsView.needsDisplay = true
         }
-        bridge.attach(bar: nsView)
+        if bridge.barView !== nsView || nsView.scrollView !== bridge.scrollView {
+            bridge.attach(bar: nsView)
+        }
     }
 }
 

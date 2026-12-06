@@ -1,4 +1,3 @@
-use crate::crypto_validate::ZteCrypto;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::Deserialize;
@@ -6,7 +5,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 // MARK: - SemanticVersion
@@ -215,6 +214,16 @@ pub trait UpdateFeedSource: Send + Sync {
         transport: &dyn UpdaterHttpTransport,
         include_prerelease: bool,
     ) -> Result<AvailableRelease, AppUpdateError>;
+
+    /// Optional version-targeted lookup for single-platform hotfix mirrors (e.g. `win-v*` with `--latest=false`).
+    async fn fetch_release_by_version(
+        &self,
+        _transport: &dyn UpdaterHttpTransport,
+        _version: &str,
+        _is_prerelease: bool,
+    ) -> Result<Option<AvailableRelease>, AppUpdateError> {
+        Ok(None)
+    }
 }
 
 // MARK: - Target Platform & GitHub / CNB Sources
@@ -327,8 +336,12 @@ impl GitHubReleaseSource {
         if raw.is_empty() {
             return None;
         }
-        let hex_part = if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("sha256:") {
-            &raw[7..]
+        let hex_part = if raw
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"sha256:"))
+        {
+            raw.get(7..).unwrap_or("")
         } else {
             raw
         };
@@ -415,21 +428,39 @@ impl GitHubReleaseSource {
                     .ok_or(AppUpdateError::MissingDownloadAsset)?
             }
             UpdaterPlatform::WindowsArm64 => {
-                let candidates: Vec<&WireAsset> = wire
+                // Prefer native ARM64 Windows installer when published; otherwise fall back smoothly
+                // to the single x64 (or generic Windows) `.exe` installer which runs natively under
+                // Win11 ARM64 emulation, while still strictly excluding macOS `.zip`/`.dmg` assets.
+                let exe_candidates: Vec<&WireAsset> = wire
                     .assets
                     .iter()
                     .filter(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         lower.ends_with(".exe")
                             && !lower.ends_with(".sha256")
-                            && lower.contains("arm64")
+                            && !lower.contains("macos")
                     })
                     .collect();
-                candidates
+                exe_candidates
                     .iter()
                     .copied()
-                    .find(|a| a.name.to_ascii_lowercase().contains("windows"))
-                    .or_else(|| candidates.first().copied())
+                    .find(|a| {
+                        let l = a.name.to_ascii_lowercase();
+                        l.contains("windows") && l.contains("arm64")
+                    })
+                    .or_else(|| {
+                        exe_candidates
+                            .iter()
+                            .copied()
+                            .find(|a| a.name.to_ascii_lowercase().contains("arm64"))
+                    })
+                    .or_else(|| {
+                        exe_candidates.iter().copied().find(|a| {
+                            let l = a.name.to_ascii_lowercase();
+                            l.contains("windows") && (l.contains("x64") || l.contains("x86_64"))
+                        })
+                    })
+                    .or_else(|| exe_candidates.first().copied())
                     .ok_or(AppUpdateError::MissingDownloadAsset)?
             }
             UpdaterPlatform::MacOSUniversal => {
@@ -458,6 +489,7 @@ impl GitHubReleaseSource {
         }
 
         let exact_sha_name = format!("{}.sha256", chosen_asset.name);
+        let chosen_is_arm64 = chosen_asset.name.to_ascii_lowercase().contains("arm64");
         let sha_asset = wire
             .assets
             .iter()
@@ -469,7 +501,7 @@ impl GitHubReleaseSource {
                 }),
                 UpdaterPlatform::WindowsArm64 => wire.assets.iter().find(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    l.ends_with(".exe.sha256") && l.contains("arm64")
+                    l.ends_with(".exe.sha256") && (l.contains("arm64") == chosen_is_arm64)
                 }),
                 UpdaterPlatform::MacOSUniversal => {
                     wire.assets.iter().find(|a| a.name.ends_with(".zip.sha256"))
@@ -477,7 +509,25 @@ impl GitHubReleaseSource {
             })
             .or_else(|| {
                 wire.assets.iter().find(|a| {
-                    a.name.ends_with(".sha256") && !a.name.ends_with(".dmg.sha256")
+                    let l = a.name.to_ascii_lowercase();
+                    if !l.ends_with(".sha256") || l.ends_with(".dmg.sha256") {
+                        return false;
+                    }
+                    match self.platform {
+                        UpdaterPlatform::WindowsX64 => {
+                            !l.ends_with(".zip.sha256")
+                                && !l.contains("macos")
+                                && !l.contains("arm64")
+                        }
+                        UpdaterPlatform::WindowsArm64 => {
+                            !l.ends_with(".zip.sha256")
+                                && !l.contains("macos")
+                                && (l.contains("arm64") == chosen_is_arm64)
+                        }
+                        UpdaterPlatform::MacOSUniversal => {
+                            !l.ends_with(".exe.sha256") && !l.contains("windows")
+                        }
+                    }
                 })
             });
 
@@ -605,6 +655,44 @@ impl UpdateFeedSource for GitHubReleaseSource {
             Err(err) => Err(err),
         }
     }
+
+    async fn fetch_release_by_version(
+        &self,
+        transport: &dyn UpdaterHttpTransport,
+        version: &str,
+        is_prerelease: bool,
+    ) -> Result<Option<AvailableRelease>, AppUpdateError> {
+        let Some(target_ver) = SemanticVersion::parse(version) else {
+            return Ok(None);
+        };
+        let resp = transport
+            .get_data(&self.releases_list_url, Some("application/vnd.github+json"))
+            .await?;
+        if !(200..300).contains(&resp.status_code) {
+            return Ok(None);
+        }
+        let list: Vec<WireRelease> = serde_json::from_slice(&resp.body)
+            .map_err(|_| AppUpdateError::InvalidReleasePayload)?;
+        for wire in list {
+            if wire.draft == Some(true) {
+                continue;
+            }
+            let wire_pre = wire.prerelease == Some(true);
+            if wire_pre != is_prerelease {
+                continue;
+            }
+            let Some(semver) = Self::parse_tag_for_platform(&wire.tag_name, self.platform) else {
+                continue;
+            };
+            if semver != target_ver {
+                continue;
+            }
+            if let Ok(rel) = self.make_available_release(wire, semver, wire_pre) {
+                return Ok(Some(rel));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub struct StaticManifestUpdateSource {
@@ -655,8 +743,12 @@ impl StaticManifestUpdateSource {
         let payload: ManifestPayload = serde_json::from_slice(&resp.body)
             .map_err(|_| AppUpdateError::InvalidReleasePayload)?;
         let raw_tag = payload.tag_name.trim();
-        let tag_for_semver = if raw_tag.len() > 4 && raw_tag[..4].eq_ignore_ascii_case("win-") {
-            &raw_tag[4..]
+        let tag_for_semver = if raw_tag
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"win-"))
+        {
+            raw_tag.get(4..).unwrap_or("")
         } else {
             raw_tag
         };
@@ -706,14 +798,13 @@ impl UpdateFeedSource for StaticManifestUpdateSource {
                 .await;
         };
 
-        let preview_res = self.fetch_manifest(preview_url, transport, true).await;
-        if matches!(preview_res, Err(AppUpdateError::Cancelled)) {
-            return Err(AppUpdateError::Cancelled);
-        }
-        let stable_res = self
-            .fetch_manifest(&self.manifest_url, transport, true)
-            .await;
-        if matches!(stable_res, Err(AppUpdateError::Cancelled)) {
+        let (preview_res, stable_res) = tokio::join!(
+            self.fetch_manifest(preview_url, transport, true),
+            self.fetch_manifest(&self.manifest_url, transport, true),
+        );
+        if matches!(preview_res, Err(AppUpdateError::Cancelled))
+            || matches!(stable_res, Err(AppUpdateError::Cancelled))
+        {
             return Err(AppUpdateError::Cancelled);
         }
 
@@ -805,8 +896,13 @@ impl UpdaterHttpTransport for ReqwestUpdaterHttpTransport {
             )
         })?;
         let status_code = resp.status().as_u16();
+        if !(200..300).contains(&status_code) {
+            return Ok(status_code);
+        }
         let total_len = resp.content_length().unwrap_or(0);
         let mut written = 0u64;
+        let mut last_reported_ratio = -1.0f64;
+        let mut last_report_at = Instant::now();
 
         let mut file = tokio::fs::File::create(destination_path)
             .await
@@ -823,7 +919,16 @@ impl UpdaterHttpTransport for ReqwestUpdaterHttpTransport {
             written += chunk.len() as u64;
             if total_len > 0 {
                 let ratio = ((written as f64) / (total_len as f64)).clamp(0.0, 1.0);
-                on_progress(ratio);
+                let now = Instant::now();
+                let should_emit = last_reported_ratio < 0.0
+                    || ratio >= 1.0
+                    || (ratio - last_reported_ratio).abs() >= 0.01
+                    || now.duration_since(last_report_at) >= Duration::from_millis(80);
+                if should_emit {
+                    last_reported_ratio = ratio;
+                    last_report_at = now;
+                    on_progress(ratio);
+                }
             }
         }
         file.flush().await.map_err(|_| AppUpdateError::UnpackFailed)?;
@@ -854,8 +959,10 @@ impl PackageVerifying for WindowsPePackageVerifier {
         _expected_app_id: &str,
         _expected_version: &str,
     ) -> Result<PathBuf, AppUpdateError> {
-        let header = std::fs::read(installer_path).map_err(|_| AppUpdateError::UnpackFailed)?;
-        if header.len() < 2 || &header[..2] != b"MZ" {
+        use std::io::Read;
+        let mut file = std::fs::File::open(installer_path).map_err(|_| AppUpdateError::UnpackFailed)?;
+        let mut magic = [0u8; 2];
+        if file.read_exact(&mut magic).is_err() || &magic != b"MZ" {
             return Err(AppUpdateError::InvalidAppBundle(
                 "安装包不是有效的 Windows 可执行安装程序".to_string(),
             ));
@@ -1054,6 +1161,16 @@ impl AppUpdater {
         release: &AvailableRelease,
         on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
     ) -> Result<(), AppUpdateError> {
+        self.download_verify_and_install_with_guard(release, None, on_stage_change)
+            .await
+    }
+
+    pub async fn download_verify_and_install_with_guard(
+        &self,
+        release: &AvailableRelease,
+        can_proceed_before_terminate: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        on_stage_change: &(dyn Fn(AppUpdateState) + Send + Sync),
+    ) -> Result<(), AppUpdateError> {
         if !self.environment.can_update_in_place() {
             return Err(AppUpdateError::BundleNotWritable);
         }
@@ -1096,28 +1213,66 @@ impl AppUpdater {
 
         on_stage_change(AppUpdateState::Verifying(release.clone()));
 
-        let pkg_bytes = std::fs::read(&pkg_path).map_err(|_| AppUpdateError::UnpackFailed)?;
-        if let Some(expected_size) = release.expected_size {
-            if expected_size > 0 && (pkg_bytes.len() as u64) != expected_size {
-                return Err(AppUpdateError::SizeMismatch {
-                    expected: expected_size,
-                    actual: pkg_bytes.len() as u64,
-                });
+        let pkg_path_verify = pkg_path.clone();
+        let staging_dir_verify = staging_dir.clone();
+        let expected_size = release.expected_size;
+        let expected_sha_lower = expected_sha_hex.to_ascii_lowercase();
+        let expected_app_id = self.environment.current_app_id().to_string();
+        let expected_version = release.version.clone();
+        let verifier = self.verifier.clone();
+
+        let staged_target = tokio::task::spawn_blocking(move || -> Result<PathBuf, AppUpdateError> {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let meta = std::fs::metadata(&pkg_path_verify)
+                .map_err(|_| AppUpdateError::UnpackFailed)?;
+            let actual_size = meta.len();
+            if let Some(exp) = expected_size {
+                if exp > 0 && actual_size != exp {
+                    return Err(AppUpdateError::SizeMismatch {
+                        expected: exp,
+                        actual: actual_size,
+                    });
+                }
+            }
+
+            let mut file = std::fs::File::open(&pkg_path_verify)
+                .map_err(|_| AppUpdateError::UnpackFailed)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).map_err(|_| AppUpdateError::UnpackFailed)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let digest = hasher.finalize();
+            let mut actual_digest = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut actual_digest, "{b:02x}");
+            }
+            if actual_digest != expected_sha_lower {
+                return Err(AppUpdateError::ChecksumMismatch);
+            }
+
+            verifier.verify_package(
+                &pkg_path_verify,
+                &staging_dir_verify,
+                &expected_app_id,
+                &expected_version,
+            )
+        })
+        .await
+        .map_err(|_| AppUpdateError::Cancelled)??;
+
+        if let Some(guard) = can_proceed_before_terminate {
+            if !guard() {
+                return Err(AppUpdateError::WriteOperationInProgress);
             }
         }
-
-        let actual_digest = ZteCrypto::sha256_lower_hex_bytes(&pkg_bytes);
-        if actual_digest != expected_sha_hex.to_ascii_lowercase() {
-            return Err(AppUpdateError::ChecksumMismatch);
-        }
-
-        let staged_target = self.verifier.verify_package(
-            &pkg_path,
-            &staging_dir,
-            self.environment.current_app_id(),
-            &release.version,
-        )?;
-
         on_stage_change(AppUpdateState::Installing(release.clone()));
 
         self.environment.launch_detached_installer_and_relaunch(
@@ -1192,15 +1347,33 @@ impl AppUpdater {
             if idx == candidate_urls.len() && !queried_backup_sources && self.sources.len() > 1 {
                 queried_backup_sources = true;
                 for source in self.sources.iter().skip(1) {
+                    let mut matched_mirror: Option<AvailableRelease> = None;
                     if let Ok(mirror) = source
                         .fetch_latest_release(self.transport.as_ref(), release.is_prerelease)
                         .await
                     {
                         if mirror.version == release.version {
-                            for extra_url in mirror.download_urls {
-                                if !candidate_urls.contains(&extra_url) {
-                                    candidate_urls.push(extra_url);
-                                }
+                            matched_mirror = Some(mirror);
+                        }
+                    }
+                    // For single-platform stable hotfixes (`win-v*` with `--latest=false`),
+                    // `/releases/latest` may lag behind `release.version`; fall back to targeted list scan.
+                    if matched_mirror.is_none() {
+                        if let Ok(Some(targeted)) = source
+                            .fetch_release_by_version(
+                                self.transport.as_ref(),
+                                &release.version,
+                                release.is_prerelease,
+                            )
+                            .await
+                        {
+                            matched_mirror = Some(targeted);
+                        }
+                    }
+                    if let Some(mirror) = matched_mirror {
+                        for extra_url in mirror.download_urls {
+                            if !candidate_urls.contains(&extra_url) {
+                                candidate_urls.push(extra_url);
                             }
                         }
                     }
@@ -1210,5 +1383,37 @@ impl AppUpdater {
 
         Err(last_error
             .unwrap_or_else(|| AppUpdateError::NetworkFailed("下载安装包失败，请重试".to_string())))
+    }
+
+    /// Removes stale `mifibar-update-*` staging directories left in `%TEMP%` after previous self-updates.
+    pub fn cleanup_stale_staging_dirs(max_age: Duration) {
+        let temp_root = std::env::temp_dir();
+        let Ok(entries) = std::fs::read_dir(&temp_root) else {
+            return;
+        };
+        let now = SystemTime::now();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("mifibar-update-") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let age_ok = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age);
+            if age_ok {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 }

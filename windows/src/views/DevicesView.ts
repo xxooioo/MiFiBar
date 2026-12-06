@@ -35,35 +35,38 @@ function renderOnlineCard(
   const isWhitelist = state.aclMode === "1";
   const isEditing = ui.editingDeviceId === dev.id;
   const isConfirmingBlock = ui.confirmBlockId === dev.id;
+  const safeId = escapeHtml(dev.id);
+  const safeName = escapeHtml(dev.name);
 
   const selfBadge = dev.isSelf
-    ? `<span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:var(--green-soft);color:var(--green);flex-shrink:0">本机</span>`
+    ? `<span class="badge-self" data-key="self-badge">本机</span>`
     : "";
 
   const blockBtnHtml = dev.isSelf
-    ? `<button type="button" class="btn btn-canvas" style="padding:2.5px 8px;border-radius:6px;font-size:11.5px;font-weight:400;color:var(--muted)" disabled title="禁止拉黑当前本机，防止断开管理连接">拉黑</button>`
+    ? `<button type="button" class="btn btn-canvas btn-chip" style="color:var(--muted)" disabled title="禁止拉黑当前本机，防止断开管理连接">拉黑</button>`
     : `<button
          type="button"
-         class="btn btn-danger-soft"
+         class="btn btn-danger-soft btn-chip"
          data-action="prompt-block-device"
-         data-id="${escapeHtml(dev.id)}"
-         style="padding:2.5px 8px;border-radius:6px;font-size:11.5px;font-weight:400"
+         data-id="${safeId}"
          ${locked || isWhitelist ? "disabled" : ""}
        >拉黑</button>`;
 
   const editRowHtml = isEditing
     ? `
-      <div style="display:flex;flex-direction:column;gap:4px;padding-top:2px">
+      <div data-key="rename-row" style="display:flex;flex-direction:column;gap:4px;padding-top:2px">
         <div style="display:flex;gap:6px">
           <div class="input-box compact" style="flex:1">
             <input
-              id="rename-input-${escapeHtml(dev.id)}"
+              id="rename-input-${safeId}"
               type="text"
               class="magpie-input"
               data-pinyin-safe="true"
               data-field="device-rename"
               data-submit-action="submit-rename-device"
-              data-id="${escapeHtml(dev.id)}"
+              data-id="${safeId}"
+              autocomplete="off"
+              spellcheck="false"
               maxlength="32"
               placeholder="输入设备备注名（1~32 字符）"
               value="${escapeHtml(ui.renameDraft)}"
@@ -73,7 +76,7 @@ function renderOnlineCard(
             type="button"
             class="btn btn-primary"
             data-action="submit-rename-device"
-            data-id="${escapeHtml(dev.id)}"
+            data-id="${safeId}"
             style="padding:5px 9px;border-radius:6px;font-size:11.5px"
             ${locked ? "disabled" : ""}
           >${locked ? "保存中…" : "保存"}</button>
@@ -92,16 +95,15 @@ function renderOnlineCard(
   const confirmBlockHtml =
     isConfirmingBlock && !dev.isSelf
       ? `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px;margin-top:2px;border-radius:8px;background:var(--red-soft);border:1px solid var(--red-border)">
-          <span style="font-size:11.5px;color:var(--text)">拉黑后将立即断开其网络</span>
-          <div style="display:flex;gap:5px;flex-shrink:0">
-            <button type="button" class="btn btn-card" data-action="cancel-device-inline" style="padding:3px 8px;border-radius:5px;font-size:11.5px;font-weight:400">取消</button>
+        <div class="confirm-box confirm-box-danger" data-key="confirm-block" style="margin-top:2px">
+          <span class="confirm-text">拉黑后将立即断开其网络</span>
+          <div class="row-actions-sm">
+            <button type="button" class="btn btn-card btn-confirm-xs" data-action="cancel-device-inline" style="font-weight:400">取消</button>
             <button
               type="button"
-              class="btn btn-danger-solid"
+              class="btn btn-danger-solid btn-confirm-xs"
               data-action="confirm-block-device"
-              data-id="${escapeHtml(dev.id)}"
-              style="padding:3px 8px;border-radius:5px;font-size:11.5px"
+              data-id="${safeId}"
               ${locked ? "disabled" : ""}
             >${locked ? "处理中…" : "确认拉黑"}</button>
           </div>
@@ -110,20 +112,19 @@ function renderOnlineCard(
       : "";
 
   return `
-    <div class="magpie-card" style="padding:10px;display:flex;flex-direction:column;gap:6px">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <div style="display:flex;align-items:center;gap:6px;min-width:0">
-          <span style="font-size:12px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(dev.name)}</span>
+    <div class="magpie-card list-card" data-key="online:${safeId}">
+      <div class="row-between">
+        <div class="row-inline">
+          <span class="item-title">${safeName}</span>
           ${selfBadge}
         </div>
-        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
+        <div class="row-actions-sm">
           <button
             type="button"
-            class="btn btn-canvas"
+            class="btn btn-canvas btn-chip"
             data-action="start-rename-device"
-            data-id="${escapeHtml(dev.id)}"
-            data-name="${escapeHtml(dev.name)}"
-            style="padding:2.5px 8px;border-radius:6px;font-size:11.5px;font-weight:400"
+            data-id="${safeId}"
+            data-name="${safeName}"
             ${locked ? "disabled" : ""}
           >改名</button>
           ${blockBtnHtml}
@@ -146,18 +147,18 @@ function renderBlockedCard(
 ): string {
   const locked = state.isWriteBusy || state.aclMode === "1";
   const isConfirming = ui.confirmUnblockId === dev.id;
+  const safeId = escapeHtml(dev.id);
 
   const confirmUnblockHtml = isConfirming
-    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px;margin-top:2px;border-radius:8px;background:var(--accent-soft);border:1px solid var(--accent-border)">
-         <span style="font-size:11.5px;color:var(--text)">确认移出黑名单并允许重连？</span>
-         <div style="display:flex;gap:5px;flex-shrink:0">
-           <button type="button" class="btn btn-card" data-action="cancel-device-inline" style="padding:3px 8px;border-radius:5px;font-size:11.5px;font-weight:400">取消</button>
+    ? `<div class="confirm-box confirm-box-accent" data-key="confirm-unblock" style="margin-top:2px">
+         <span class="confirm-text">确认移出黑名单并允许重连？</span>
+         <div class="row-actions-sm">
+           <button type="button" class="btn btn-card btn-confirm-xs" data-action="cancel-device-inline" style="font-weight:400">取消</button>
            <button
              type="button"
-             class="btn btn-primary"
+             class="btn btn-primary btn-confirm-xs"
              data-action="confirm-unblock-device"
-             data-id="${escapeHtml(dev.id)}"
-             style="padding:3px 8px;border-radius:5px;font-size:11.5px"
+             data-id="${safeId}"
              ${locked ? "disabled" : ""}
            >${state.isWriteBusy ? "处理中…" : "确认移出"}</button>
          </div>
@@ -165,14 +166,14 @@ function renderBlockedCard(
     : "";
 
   return `
-    <div class="magpie-card" style="padding:10px;display:flex;flex-direction:column;gap:6px">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span style="font-size:12px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(dev.name)}</span>
+    <div class="magpie-card list-card" data-key="blocked:${safeId}">
+      <div class="row-between">
+        <span class="item-title">${escapeHtml(dev.name)}</span>
         <button
           type="button"
           class="btn btn-accent-soft"
           data-action="prompt-unblock-device"
-          data-id="${escapeHtml(dev.id)}"
+          data-id="${safeId}"
           style="padding:2.5px 8px;border-radius:6px;font-size:11.5px;flex-shrink:0"
           ${locked ? "disabled" : ""}
         >移出黑名单</button>
@@ -196,14 +197,14 @@ export function renderDevicesView(
   let listHtml: string;
   if (onlineActive) {
     if (state.onlineDevices.length === 0) {
-      listHtml = `<div style="text-align:center;color:var(--muted);padding:44px 0;font-size:12px">暂无已接入设备</div>`;
+      listHtml = `<div class="empty-state" data-key="empty-online">暂无已接入设备</div>`;
     } else {
       listHtml = state.onlineDevices
         .map((d) => renderOnlineCard(d, state, ui))
         .join("");
     }
   } else if (state.blockedDevices.length === 0) {
-    listHtml = `<div style="text-align:center;color:var(--muted);padding:44px 0;font-size:12px">黑名单为空</div>`;
+    listHtml = `<div class="empty-state" data-key="empty-blocked">黑名单为空</div>`;
   } else {
     listHtml = state.blockedDevices
       .map((d) => renderBlockedCard(d, state, ui))
@@ -217,8 +218,8 @@ export function renderDevicesView(
   `;
 
   return `
-    <div style="display:flex;flex-direction:column;flex:1;min-height:0">
-      <div style="display:flex;align-items:center;gap:6px;padding:0 16px 8px 16px;flex-shrink:0">
+    <div class="view-col" data-key="view:devices">
+      <div class="toolbar-pad" data-key="dev-filters" style="display:flex;align-items:center;gap:6px">
         <button
           type="button"
           class="btn tabular"
@@ -237,7 +238,7 @@ export function renderDevicesView(
 
       ${
         isWhitelist
-          ? `<div style="padding:0 16px 8px 16px;flex-shrink:0">
+          ? `<div class="toolbar-pad" data-key="dev-whitelist">
                <div class="inline-banner warn" style="border-radius:9px;padding:6px 10px">
                  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" style="color:var(--orange);flex-shrink:0" aria-hidden="true">
                    <path d="M7.13 2.3a1 1 0 0 1 1.74 0l5.4 9.5A1 1 0 0 1 13.4 13.3H2.6a1 1 0 0 1-.87-1.5l5.4-9.5ZM8 5.8a.65.65 0 0 0-.65.65v2.6a.65.65 0 0 0 1.3 0v-2.6A.65.65 0 0 0 8 5.8Zm0 5.6a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z"/>

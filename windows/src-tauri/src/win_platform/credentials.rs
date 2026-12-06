@@ -1,12 +1,16 @@
 use mifibar_core::CredentialStoring;
 #[cfg(not(target_os = "windows"))]
 use mifibar_core::InMemoryCredentialStore;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 /// Windows Credential Manager (`CredWriteW` / `CredReadW` / `CredDeleteW`) adapter.
 /// Stores UTF-16LE router admin credentials under `com.mifibar.router:admin@<ip>` (`CRED_TYPE_GENERIC`).
 /// Strips only newline characters (`\r`, `\n`), strictly preserving leading/trailing spaces.
+/// Maintains an in-memory `has_password` presence cache to eliminate per-tick LSASS RPCs.
 #[derive(Clone, Default)]
 pub struct WinCredentialStore {
+    presence_cache: Arc<RwLock<HashMap<String, bool>>>,
     #[cfg(not(target_os = "windows"))]
     fallback: InMemoryCredentialStore,
 }
@@ -22,6 +26,14 @@ impl WinCredentialStore {
         format!("{}{}", Self::TARGET_PREFIX, ip.trim())
     }
 
+    /// Invalidates the in-memory presence cache (e.g., on flyout open) so manual edits in
+    /// Windows Control Panel Credential Manager are picked up without polling LSASS every tick.
+    pub fn invalidate_presence_cache(&self) {
+        if let Ok(mut guard) = self.presence_cache.write() {
+            guard.clear();
+        }
+    }
+
     fn strip_newlines(raw: &str) -> &str {
         raw.trim_matches(|c: char| {
             matches!(
@@ -34,19 +46,37 @@ impl WinCredentialStore {
 
 impl CredentialStoring for WinCredentialStore {
     fn has_password(&self, ip: &str) -> bool {
-        self.read_password(ip).is_some()
+        let key = ip.trim();
+        if let Ok(guard) = self.presence_cache.read() {
+            if let Some(&present) = guard.get(key) {
+                return present;
+            }
+        }
+        let present = self.read_password(key).is_some();
+        if let Ok(mut guard) = self.presence_cache.write() {
+            guard.insert(key.to_string(), present);
+        }
+        present
     }
 
     fn read_password(&self, ip: &str) -> Option<String> {
-        let _ = (Self::strip_newlines, Self::target_name(ip));
-        #[cfg(target_os = "windows")]
-        {
-            win32_read_password(&Self::target_name(ip))
+        let key = ip.trim();
+        let res = {
+            #[cfg(target_os = "windows")]
+            {
+                let target = Self::target_name(key);
+                win32_read_password(&target)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (Self::strip_newlines, Self::target_name(key));
+                self.fallback.read_password(key)
+            }
+        };
+        if let Ok(mut guard) = self.presence_cache.write() {
+            guard.insert(key.to_string(), res.is_some());
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.fallback.read_password(ip)
-        }
+        res
     }
 
     fn save_password(&self, password: &str, ip: &str) -> Result<(), String> {
@@ -54,24 +84,37 @@ impl CredentialStoring for WinCredentialStore {
         if clean.is_empty() {
             return Err("密码不能为空".to_string());
         }
-        #[cfg(target_os = "windows")]
-        {
-            win32_save_password(&Self::target_name(ip), ip.trim(), clean)
+        let key = ip.trim();
+        let res = {
+            #[cfg(target_os = "windows")]
+            {
+                win32_save_password(&Self::target_name(key), key, clean)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.fallback.save_password(clean, key)
+            }
+        };
+        if res.is_ok() {
+            if let Ok(mut guard) = self.presence_cache.write() {
+                guard.insert(key.to_string(), true);
+            }
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.fallback.save_password(clean, ip)
-        }
+        res
     }
 
     fn delete_password(&self, ip: &str) {
+        let key = ip.trim();
         #[cfg(target_os = "windows")]
         {
-            win32_delete_password(&Self::target_name(ip));
+            win32_delete_password(&Self::target_name(key));
         }
         #[cfg(not(target_os = "windows"))]
         {
-            self.fallback.delete_password(ip);
+            self.fallback.delete_password(key);
+        }
+        if let Ok(mut guard) = self.presence_cache.write() {
+            guard.insert(key.to_string(), false);
         }
     }
 }
@@ -178,7 +221,13 @@ mod tests {
         let spaced = ["  alpha beta  ", "\r\n"].concat();
         store.save_password(&spaced, test_ip).unwrap();
         assert!(store.has_password(test_ip));
-        assert_eq!(store.read_password(test_ip).as_deref(), Some("  alpha beta  "));
+        assert_eq!(
+            store.read_password(test_ip).as_deref(),
+            Some("  alpha beta  ")
+        );
+
+        store.invalidate_presence_cache();
+        assert!(store.has_password(test_ip));
 
         store.delete_password(test_ip);
         assert!(!store.has_password(test_ip));

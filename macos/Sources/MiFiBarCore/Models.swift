@@ -125,6 +125,7 @@ public struct ZteDeviceProfile: Equatable, Sendable {
     public var requiresAuthForRead: Bool
     public var defaultSupportedCards: [SimCardOption]?
     public var probedModelName: String?
+    public var hardwareVersion: String?
 
     public init(
         family: ZteDeviceFamily,
@@ -133,7 +134,8 @@ public struct ZteDeviceProfile: Equatable, Sendable {
         writeSupportTier: WriteSupportTier,
         requiresAuthForRead: Bool = false,
         defaultSupportedCards: [SimCardOption]? = nil,
-        probedModelName: String? = nil
+        probedModelName: String? = nil,
+        hardwareVersion: String? = nil
     ) {
         self.family = family
         self.displayName = displayName
@@ -142,6 +144,7 @@ public struct ZteDeviceProfile: Equatable, Sendable {
         self.requiresAuthForRead = requiresAuthForRead
         self.defaultSupportedCards = defaultSupportedCards
         self.probedModelName = probedModelName
+        self.hardwareVersion = hardwareVersion
     }
 
     public static let f50ProDefault = ZteDeviceProfile(
@@ -151,7 +154,8 @@ public struct ZteDeviceProfile: Equatable, Sendable {
         writeSupportTier: .verified,
         requiresAuthForRead: false,
         defaultSupportedCards: nil,
-        probedModelName: "MU3356"
+        probedModelName: "MU3356",
+        hardwareVersion: nil
     )
 }
 

@@ -3,10 +3,14 @@ import Foundation
 import MiFiBarCore
 import SwiftUI
 
-struct MagpieTheme {
+struct MagpieTheme: Equatable {
     let isDark: Bool
     let accent: Color
     let accentHex: String
+
+    static func == (lhs: MagpieTheme, rhs: MagpieTheme) -> Bool {
+        lhs.isDark == rhs.isDark && lhs.accentHex == rhs.accentHex
+    }
 
     var canvas: Color { isDark ? Color(hex: 0x16171B) : Color(hex: 0xF4F5F7) }
     var card: Color { isDark ? Color(hex: 0x202228) : Color(hex: 0xFFFFFF) }
@@ -168,10 +172,19 @@ private struct MagpieButtonHoveredKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct MagpieHoverResetTokenKey: EnvironmentKey {
+    static let defaultValue: UInt64 = 0
+}
+
 extension EnvironmentValues {
     var isMagpieButtonHovered: Bool {
         get { self[MagpieButtonHoveredKey.self] }
         set { self[MagpieButtonHoveredKey.self] = newValue }
+    }
+
+    var magpieHoverResetToken: UInt64 {
+        get { self[MagpieHoverResetTokenKey.self] }
+        set { self[MagpieHoverResetTokenKey.self] = newValue }
     }
 }
 
@@ -189,6 +202,7 @@ private struct MagpieButtonStyleBody: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.magpieHoverResetToken) private var hoverResetToken
     @State private var isHovered: Bool = false
 
     var body: some View {
@@ -207,7 +221,7 @@ private struct MagpieButtonStyleBody: View {
                     isHovered = false
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            .onChange(of: hoverResetToken) { _ in
                 if isHovered {
                     isHovered = false
                 }

@@ -1,5 +1,9 @@
 import { escapeHtml, renderBottomStatusBar, renderToastOverlay } from "../components/chrome";
 import { renderMagpieScroll } from "../components/scrollbar";
+import {
+  formatModelFirmwareText,
+  sanitizeStrictHex,
+} from "../components/settingsFormat";
 import type {
   AppAppearance,
   AppViewStateDto,
@@ -63,8 +67,7 @@ function formatDraftQuota(gb: number): string {
 }
 
 function normalizeHexPreview(raw: string, fallback: string): string {
-  const cleaned = raw.trim().replace(/^#/, "");
-  return /^[0-9A-Fa-f]{6}$/.test(cleaned) ? `#${cleaned.toUpperCase()}` : fallback;
+  return sanitizeStrictHex(raw) ?? sanitizeStrictHex(fallback) ?? "#4F46E5";
 }
 
 function renderEyeSvg(visible: boolean): string {
@@ -231,7 +234,7 @@ function renderUpdateCard(state: AppViewStateDto): string {
   }
 
   return `
-    <section class="magpie-card card-pad" style="display:flex;flex-direction:column;gap:9px">
+    <section class="magpie-card card-pad settings-card-col" data-key="set-update">
       ${topHtml}
       <div class="hairline-divider"></div>
       <div style="display:flex;flex-direction:column;gap:3px">
@@ -244,7 +247,7 @@ function renderUpdateCard(state: AppViewStateDto): string {
             aria-pressed="${state.autoCheckUpdates}"
           ></button>
         </div>
-        <div style="font-size:11px;color:var(--muted)">开启后在每次启动应用时及每 24 小时静默检查新版本</div>
+        <div class="settings-sub-hint">开启后在每次启动应用时及每 24 小时静默检查新版本</div>
       </div>
       <div class="hairline-divider"></div>
       <div style="display:flex;flex-direction:column;gap:3px">
@@ -257,7 +260,7 @@ function renderUpdateCard(state: AppViewStateDto): string {
             aria-pressed="${state.includePrereleaseUpdates}"
           ></button>
         </div>
-        <div style="font-size:11px;color:var(--muted)">开启后可提前接收新功能与新机型适配的预发布版本</div>
+        <div class="settings-sub-hint">开启后可提前接收新功能与新机型适配的预发布版本</div>
       </div>
     </section>
   `;
@@ -305,13 +308,7 @@ export function renderSettingsView(
     state.allowUnverifiedZteWrites;
   const isConnBusy = state.isWriteBusy || ui.isTestingConnection;
 
-  let modelFwText = "未连接";
-  if (snap) {
-    const m = (snap.modelName || snap.deviceDisplayName || "").trim();
-    if (m) {
-      modelFwText = snap.firmwareVersion ? `${m} · ${snap.firmwareVersion}` : m;
-    }
-  }
+  const modelFwText = formatModelFirmwareText(snap);
 
   let profileDotColor = "var(--subtle)";
   let profileTextColor = "var(--muted)";
@@ -334,6 +331,7 @@ export function renderSettingsView(
     }
   }
 
+  const safeCustomHex = sanitizeStrictHex(state.customAccentHex);
   const previewCustomHex = normalizeHexPreview(
     ui.customHexDraft,
     state.resolvedAccentHex,
@@ -342,7 +340,7 @@ export function renderSettingsView(
   const settingsStackHtml = `
     <div class="settings-stack">
       <!-- Card 1: Appearance & Accent -->
-      <section class="magpie-card">
+      <section class="magpie-card" data-key="set-appearance">
         <div style="padding:10px 14px" class="card-header-row">
           <span class="card-title-medium">外观</span>
           <div class="mini-segmented">
@@ -370,21 +368,21 @@ export function renderSettingsView(
             }).join("")}
             <button
               type="button"
-              class="swatch-btn ${state.customAccentHex ? "selected" : ""}"
-              style="--swatch-ring:${state.customAccentHex || "var(--accent)"}"
+              class="swatch-btn ${safeCustomHex ? "selected" : ""}"
+              style="--swatch-ring:${safeCustomHex || "var(--accent)"}"
               data-action="toggle-custom-color"
               title="自定义强调色"
             >
               <span
                 class="swatch-dot"
-                style="background:${state.customAccentHex || "var(--canvas)"};border:${state.customAccentHex ? "none" : "1px solid var(--border)"};color:${state.customAccentHex ? "var(--on-accent)" : "var(--muted)"}"
+                style="background:${safeCustomHex || "var(--canvas)"};border:1px solid var(--border);color:${safeCustomHex ? "var(--on-accent)" : "var(--muted)"}"
               >+</span>
             </button>
           </div>
 
           ${
             ui.isCustomColorOpen
-              ? `<div class="sub-panel" style="margin-top:8px">
+              ? `<div class="sub-panel" data-key="set-custom-color" style="margin-top:8px">
                    <div style="display:flex;justify-content:space-between;align-items:center">
                      ${INLINE_PALETTE_HEXES.map((hex) => {
                        const isPicked = previewCustomHex.toUpperCase() === hex.toUpperCase();
@@ -403,6 +401,8 @@ export function renderSettingsView(
                          data-ascii="true"
                          data-field="custom-hex"
                          data-submit-action="apply-custom-hex"
+                         autocomplete="off"
+                         spellcheck="false"
                          maxlength="9"
                          placeholder="#4F46E5"
                          value="${escapeHtml(ui.customHexDraft)}"
@@ -422,7 +422,7 @@ export function renderSettingsView(
       </section>
 
       <!-- Card 2: Local Quota & Traffic Calibration -->
-      <section class="magpie-card card-pad" style="display:flex;flex-direction:column;gap:9px">
+      <section class="magpie-card card-pad settings-card-col" data-key="set-quota">
         <div class="card-header-row">
           <span class="card-title-medium">${state.cardDetails.length > 1 ? "本地套餐与流量（按卡独立保存）" : "本地套餐与流量"}</span>
           <span class="tabular" style="font-size:11.5px;color:var(--muted)">已用 ${slotSummary.usedGB.toFixed(2)} GB</span>
@@ -430,20 +430,20 @@ export function renderSettingsView(
 
         ${
           state.cardDetails.length > 1
-            ? `<div class="mini-segmented" style="display:flex;width:100%">
+            ? `<div class="mini-segmented" data-key="set-quota-sims" style="display:flex;width:100%">
                  ${state.cardDetails
                    .map(
                      (c) =>
-                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" style="flex:1;padding:3.5px 4px;font-size:11px" data-action="select-quota-sim" data-card="${c.rawValue}">${escapeHtml(c.shortTitle)}</button>`,
+                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" data-key="qsim:${c.rawValue}" style="flex:1;padding:3.5px 4px;font-size:11px" data-action="select-quota-sim" data-card="${c.rawValue}">${escapeHtml(c.shortTitle)}</button>`,
                    )
                    .join("")}
                </div>`
             : ""
         }
 
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-          <div style="display:flex;flex-direction:column;gap:4px">
-            <label style="font-size:11.5px;color:var(--muted)" for="quota-gb-input">月套餐总额 (GB)</label>
+        <div data-key="set-quota-inputs" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div class="settings-field-col">
+            <label class="settings-field-label" for="quota-gb-input">月套餐总额 (GB)</label>
             <div class="input-box">
               <input
                 id="quota-gb-input"
@@ -452,13 +452,15 @@ export function renderSettingsView(
                 data-ascii="true"
                 data-field="quota-gb"
                 data-submit-action="save-quota"
+                autocomplete="off"
+                spellcheck="false"
                 placeholder="0 为不限"
                 value="${escapeHtml(ui.quotaGbDraft)}"
               />
             </div>
           </div>
-          <div style="display:flex;flex-direction:column;gap:4px">
-            <label style="font-size:11.5px;color:var(--muted)" for="reset-day-input">每月清零日 (1~28)</label>
+          <div class="settings-field-col">
+            <label class="settings-field-label" for="reset-day-input">每月清零日 (1~28)</label>
             <div class="input-box">
               <input
                 id="reset-day-input"
@@ -467,6 +469,8 @@ export function renderSettingsView(
                 data-ascii="true"
                 data-field="reset-day"
                 data-submit-action="save-quota"
+                autocomplete="off"
+                spellcheck="false"
                 placeholder="默认 1 (1~28)"
                 value="${escapeHtml(ui.resetDayDraft)}"
               />
@@ -486,7 +490,7 @@ export function renderSettingsView(
 
         ${
           ui.isCalibrateOpen
-            ? `<div class="sub-panel">
+            ? `<div class="sub-panel" data-key="set-calibrate">
                  <div style="display:flex;gap:6px;align-items:center">
                    <div class="input-box compact" style="flex:1">
                      <input
@@ -496,6 +500,8 @@ export function renderSettingsView(
                        data-ascii="true"
                        data-field="calibrate-gb"
                        data-submit-action="confirm-calibrate"
+                       autocomplete="off"
+                       spellcheck="false"
                        placeholder="校准${activeSlot?.cycleUsedLabel || "本月已用"} (GB)"
                        value="${escapeHtml(ui.calibrateGbDraft)}"
                      />
@@ -508,18 +514,18 @@ export function renderSettingsView(
                      style="padding:5px 9px;border-radius:6px;font-size:11.5px"
                    >${ui.isConfirmingZeroReset ? "确认归零" : "归零"}</button>
                  </div>
-                 <div style="font-size:11px;color:var(--muted)">按运营商 1 GB = 1024 MB 换算，仅修改本地统计，不影响网页后台。</div>
+                 <div class="settings-sub-hint">按运营商 1 GB = 1024 MB 换算，仅修改本地统计，不影响网页后台。</div>
                </div>`
             : ""
         }
       </section>
 
       <!-- Card 3: Router Connection & Credentials -->
-      <section class="magpie-card card-pad" style="display:flex;flex-direction:column;gap:8px">
+      <section class="magpie-card card-pad" data-key="set-conn" style="display:flex;flex-direction:column;gap:8px">
         <div class="card-title-medium">设备连接</div>
 
-        <div style="display:flex;flex-direction:column;gap:4px">
-          <label style="font-size:11.5px;color:var(--muted)" for="gateway-ip-input">局域网网关 IP（仅限私有网段）</label>
+        <div class="settings-field-col">
+          <label class="settings-field-label" for="gateway-ip-input">局域网网关 IP（仅限私有网段）</label>
           <div class="input-box">
             <input
               id="gateway-ip-input"
@@ -528,14 +534,16 @@ export function renderSettingsView(
               data-ascii="true"
               data-field="gateway-ip"
               data-submit-action="save-and-test-connection"
+              autocomplete="off"
+              spellcheck="false"
               placeholder="192.168.0.1"
               value="${escapeHtml(ui.gatewayIpDraft)}"
             />
           </div>
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:4px">
-          <label style="font-size:11.5px;color:var(--muted)" for="router-cred-input">${credLabel}</label>
+        <div class="settings-field-col">
+          <label class="settings-field-label" for="router-cred-input">${credLabel}</label>
           <div class="input-box">
             <input
               id="router-cred-input"
@@ -543,10 +551,11 @@ export function renderSettingsView(
               class="magpie-input ${ui.isCredVisible ? "mono" : ""}"
               data-ascii="true"
               data-field="router-cred"
+              data-no-attr-value="true"
               data-submit-action="save-and-test-connection"
               autocomplete="off"
+              spellcheck="false"
               placeholder="${credPlaceholder}"
-              value="${escapeHtml(ui.credDraft)}"
             />
             <button
               type="button"
@@ -559,7 +568,7 @@ export function renderSettingsView(
 
         ${
           showExperimentalRow
-            ? `<div class="sub-panel" style="gap:3px">
+            ? `<div class="sub-panel" data-key="set-experimental" style="gap:3px">
                  <div class="card-header-row">
                    <span style="font-size:11.5px;font-weight:500;color:var(--text)">允许未认证中兴机型执行写操作（实验性）</span>
                    <button
@@ -576,7 +585,7 @@ export function renderSettingsView(
 
         ${
           state.connectionFeedbackText
-            ? `<div class="inline-banner ${state.connectionFeedbackIsError ? "error" : "success"}" style="align-items:flex-start">
+            ? `<div class="inline-banner ${state.connectionFeedbackIsError ? "error" : "success"}" data-key="set-conn-feedback" style="align-items:flex-start">
                  ${
                    state.connectionFeedbackIsError
                      ? `<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" style="flex-shrink:0;margin-top:2px" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm0 3.2a.7.7 0 0 1 .7.7v3.1a.7.7 0 0 1-1.4 0V5.4a.7.7 0 0 1 .7-.7Zm0 6.8a.8.8 0 1 1 0-1.6.8.8 0 0 1 0 1.6Z"/></svg>`
@@ -593,7 +602,7 @@ export function renderSettingsView(
               ui.isConfirmingClearCred
                 ? `<div style="display:flex;gap:4px">
                      <button type="button" class="btn btn-ghost" data-action="cancel-clear-cred">取消</button>
-                     <button type="button" class="btn btn-ghost-danger" data-action="confirm-clear-cred" style="font-weight:600">确认清除</button>
+                     <button type="button" class="btn btn-ghost-danger" data-action="confirm-clear-cred" style="font-weight:600" ${isConnBusy ? "disabled" : ""}>确认清除</button>
                    </div>`
                 : `<button
                      type="button"
@@ -615,7 +624,7 @@ export function renderSettingsView(
       </section>
 
       <!-- Card 4: System Preferences -->
-      <section class="magpie-card card-pad" style="display:flex;flex-direction:column;gap:10px">
+      <section class="magpie-card card-pad" data-key="set-sys" style="display:flex;flex-direction:column;gap:10px">
         <div class="card-header-row">
           <span class="card-title-medium">登录时自动启动</span>
           <button
@@ -627,8 +636,8 @@ export function renderSettingsView(
         </div>
         ${
           state.needsLoginItemApproval
-            ? `<div class="inline-banner warn" style="justify-content:space-between">
-                 <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            ? `<div class="inline-banner warn" data-key="set-login-banner" style="justify-content:space-between">
+                 <div class="row-inline">
                    <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" style="color:var(--orange);flex-shrink:0" aria-hidden="true">
                      <path d="M7.13 2.3a1 1 0 0 1 1.74 0l5.4 9.5A1 1 0 0 1 13.4 13.3H2.6a1 1 0 0 1-.87-1.5l5.4-9.5ZM8 5.8a.65.65 0 0 0-.65.65v2.6a.65.65 0 0 0 1.3 0v-2.6A.65.65 0 0 0 8 5.8Zm0 5.6a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z"/>
                    </svg>
@@ -657,7 +666,7 @@ export function renderSettingsView(
               aria-pressed="${state.autoHideWhenDisconnected}"
             ></button>
           </div>
-          <div style="font-size:11px;color:var(--muted)">当连接上随身 WiFi 设备时自动显示，断开后自动隐藏</div>
+          <div class="settings-sub-hint">当连接上随身 WiFi 设备时自动显示，断开后自动隐藏</div>
         </div>
       </section>
 
@@ -665,10 +674,10 @@ export function renderSettingsView(
       ${renderUpdateCard(state)}
 
       <!-- Card 6: Device Info, Adaptation Profile & Open-Source Mirrors -->
-      <section class="magpie-card">
+      <section class="magpie-card" data-key="set-info">
         <div style="padding:10px 14px" class="card-header-row">
           <span style="font-size:12px;color:var(--muted);flex-shrink:0">型号 / 固件</span>
-          <span class="mono" style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px" title="${escapeHtml(modelFwText)}">${escapeHtml(modelFwText)}</span>
+          <span class="mono text-ellipsis" style="font-size:11.5px;color:var(--muted);max-width:210px" title="${escapeHtml(modelFwText)}">${escapeHtml(modelFwText)}</span>
         </div>
         <div class="hairline-divider"></div>
         <div style="padding:8.5px 14px" class="card-header-row">
@@ -680,10 +689,9 @@ export function renderSettingsView(
             </span>
             <button
               type="button"
-              class="btn btn-canvas btn-canvas-accent"
+              class="btn btn-canvas btn-canvas-accent btn-repo-chip"
               data-action="copy-diagnostic"
               title="复制已自动脱敏的设备字段快照，用于反馈新机型适配"
-              style="padding:3.5px 8px;border-radius:6px;font-size:11px;font-weight:400"
               ${!state.isOnTargetNetwork || state.isExportingDiagnostic ? "disabled" : ""}
             >${state.isExportingDiagnostic ? "读取中…" : "复制快照"}</button>
           </div>
@@ -694,19 +702,17 @@ export function renderSettingsView(
           <div style="display:flex;gap:6px">
             <button
               type="button"
-              class="btn btn-canvas btn-canvas-accent"
+              class="btn btn-canvas btn-canvas-accent btn-repo-chip"
               data-action="open-external"
               data-url="https://cnb.cool/xxooioo/MiFiBar"
               title="访问腾讯云 CNB 国内高速镜像仓库"
-              style="padding:3.5px 8px;border-radius:6px;font-size:11px;font-weight:400"
             >CNB 镜像 ↗</button>
             <button
               type="button"
-              class="btn btn-canvas btn-canvas-accent"
+              class="btn btn-canvas btn-canvas-accent btn-repo-chip"
               data-action="open-external"
               data-url="https://github.com/xxooioo/MiFiBar"
               title="访问 GitHub 开源主仓库"
-              style="padding:3.5px 8px;border-radius:6px;font-size:11px;font-weight:400"
             >GitHub ↗</button>
           </div>
         </div>
@@ -715,14 +721,14 @@ export function renderSettingsView(
   `;
 
   return `
-    <div class="shell-root">
-      <header class="settings-header">
+    <div class="shell-root" data-key="settings-shell">
+      <header class="settings-header" data-key="settings-header">
         <button type="button" class="link-btn" data-action="close-settings" style="font-size:12px">‹ 返回</button>
         <span class="settings-title">设置</span>
         <span style="width:40px"></span>
       </header>
 
-      <div class="shell-body">
+      <div class="shell-body" data-key="shell-body">
         ${renderMagpieScroll("settings", settingsStackHtml)}
         ${renderToastOverlay(state, false)}
       </div>

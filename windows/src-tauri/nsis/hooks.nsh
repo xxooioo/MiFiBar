@@ -17,8 +17,9 @@
   ; Silently stop any running tray instance before uninstalling (no confusing "点击确定以终止运行" popup)
   !insertmacro _MIFIBAR_STOP_RUNNING_INSTANCE
 
-  ; Clean up HKCU Run autostart entry on full uninstall (skip during in-place `/UPDATE`)
+  ; Clean up HKCU Run & StartupApproved autostart entries on full uninstall (skip during in-place `/UPDATE`)
   ${If} $UpdateMode <> 1
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "MiFiBar"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "MiFiBar"
   ${EndIf}
 !macroend

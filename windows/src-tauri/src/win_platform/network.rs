@@ -1,7 +1,8 @@
 use mifibar_core::{GatewayIPValidator, GatewayRouteMonitor, LocalNetworkIdentity};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct PhysicalAdapterSnapshot {
@@ -10,6 +11,25 @@ pub struct PhysicalAdapterSnapshot {
     pub unicast_subnets: Vec<(u32, u32)>,
     pub unicast_ips: Vec<String>,
     pub mac_lower: Option<String>,
+}
+
+const ADAPTER_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct AdapterCacheEntry {
+    captured_at: Instant,
+    snapshots: Vec<PhysicalAdapterSnapshot>,
+}
+
+fn adapter_cache() -> &'static Mutex<Option<AdapterCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<AdapterCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn invalidate_adapter_cache() {
+    if let Ok(mut g) = adapter_cache().lock() {
+        *g = None;
+    }
 }
 
 const EXCLUDED_VIRTUAL_ADAPTER_TOKENS: [&str; 16] = [
@@ -31,7 +51,11 @@ const EXCLUDED_VIRTUAL_ADAPTER_TOKENS: [&str; 16] = [
     "teredo",
 ];
 
-pub fn is_physical_or_usb_mifi_adapter(if_type: u32, oper_status_up: bool, label_lower: &str) -> (bool, bool) {
+pub fn is_physical_or_usb_mifi_adapter(
+    if_type: u32,
+    oper_status_up: bool,
+    label_lower: &str,
+) -> (bool, bool) {
     // Keep only UP Wi-Fi (71) and Ethernet / USB RNDIS (6) adapters.
     if !oper_status_up || (if_type != 71 && if_type != 6) {
         return (false, false);
@@ -51,7 +75,8 @@ pub fn is_physical_or_usb_mifi_adapter(if_type: u32, oper_status_up: bool, label
     (true, false)
 }
 
-pub fn query_active_adapters() -> Vec<PhysicalAdapterSnapshot> {
+/// Uncached direct OS query (`GetAdaptersAddresses`) used by self-block guard and cache refresh.
+pub fn query_active_adapters_fresh() -> Vec<PhysicalAdapterSnapshot> {
     let _ = is_physical_or_usb_mifi_adapter;
     #[cfg(target_os = "windows")]
     {
@@ -61,6 +86,25 @@ pub fn query_active_adapters() -> Vec<PhysicalAdapterSnapshot> {
     {
         Vec::new()
     }
+}
+
+/// Returns active adapters using a short-TTL cache (invalidated immediately on OS network change).
+pub fn query_active_adapters() -> Vec<PhysicalAdapterSnapshot> {
+    if let Ok(g) = adapter_cache().lock() {
+        if let Some(entry) = g.as_ref() {
+            if entry.captured_at.elapsed() < ADAPTER_CACHE_TTL {
+                return entry.snapshots.clone();
+            }
+        }
+    }
+    let fresh = query_active_adapters_fresh();
+    if let Ok(mut g) = adapter_cache().lock() {
+        *g = Some(AdapterCacheEntry {
+            captured_at: Instant::now(),
+            snapshots: fresh.clone(),
+        });
+    }
+    fresh
 }
 
 pub fn active_router_ips() -> Vec<String> {
@@ -109,13 +153,12 @@ pub fn is_gateway_reachable(gateway_ip: &str) -> bool {
     false
 }
 
-pub fn active_local_identity() -> LocalNetworkIdentity {
-    let adapters = query_active_adapters();
+fn identity_from_adapters(adapters: &[PhysicalAdapterSnapshot]) -> LocalNetworkIdentity {
     let mut ipv4_addresses = HashSet::new();
     let mut active_macs = HashSet::new();
     let mut fallback_macs = HashSet::new();
 
-    for adapter in &adapters {
+    for adapter in adapters {
         if let Some(mac) = &adapter.mac_lower {
             fallback_macs.insert(mac.clone());
         }
@@ -137,23 +180,39 @@ pub fn active_local_identity() -> LocalNetworkIdentity {
     LocalNetworkIdentity::new(ipv4_addresses, mac_addresses_lower)
 }
 
+pub fn active_local_identity() -> LocalNetworkIdentity {
+    let adapters = query_active_adapters();
+    identity_from_adapters(&adapters)
+}
+
+/// Uncached direct OS query for active local IPs & randomized MACs before `block_device`.
+pub fn fresh_local_identity() -> LocalNetworkIdentity {
+    let adapters = query_active_adapters_fresh();
+    identity_from_adapters(&adapters)
+}
+
 pub fn build_native_route_monitor() -> GatewayRouteMonitor {
     GatewayRouteMonitor::new(
         Some(Arc::new(active_router_ips)),
         Some(Arc::new(is_gateway_reachable)),
     )
     .with_local_identity_override(Arc::new(active_local_identity))
+    .with_fresh_local_identity_override(Arc::new(fresh_local_identity))
 }
 
 /// Starts debounced (`300ms`) OS route & IPv4 interface change notifications on Windows.
-pub fn spawn_network_change_watcher(route_monitor: GatewayRouteMonitor) {
+/// Enters `rt_handle` on the watcher thread so `trigger_network_change()` can spawn Tokio tasks safely.
+pub fn spawn_network_change_watcher(
+    route_monitor: GatewayRouteMonitor,
+    rt_handle: tokio::runtime::Handle,
+) {
     #[cfg(target_os = "windows")]
     {
-        win32_spawn_iphelper_watcher(route_monitor);
+        win32_spawn_iphelper_watcher(route_monitor, rt_handle);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = route_monitor;
+        let _ = (route_monitor, rt_handle);
     }
 }
 
@@ -165,13 +224,15 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
         IP_ADAPTER_ADDRESSES_LH,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     const IF_OPER_STATUS_UP: i32 = 1;
 
     let flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut buf_len: u32 = 32 * 1024;
-    let mut buffer = vec![0u8; buf_len as usize];
+    // Use `Vec<u64>` so the buffer is strictly 8-byte aligned for `IP_ADAPTER_ADDRESSES_LH`.
+    let mut buffer = vec![0u64; (buf_len as usize).div_ceil(8)];
+    let mut succeeded = false;
 
     for _ in 0..3 {
         let rc = unsafe {
@@ -184,12 +245,24 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
             )
         };
         if rc == NO_ERROR {
+            succeeded = true;
             break;
         }
         if rc == ERROR_BUFFER_OVERFLOW {
-            buffer.resize(buf_len as usize, 0);
+            const MAX_ADAPTER_BUF_BYTES: u32 = 16 * 1024 * 1024;
+            if buf_len == 0 || buf_len > MAX_ADAPTER_BUF_BYTES {
+                return Vec::new();
+            }
+            buffer.resize((buf_len as usize).div_ceil(8), 0);
             continue;
         }
+        return Vec::new();
+    }
+
+    if !succeeded
+        || (buf_len as usize) < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
+        || buffer.len() * std::mem::size_of::<u64>() < std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
+    {
         return Vec::new();
     }
 
@@ -222,7 +295,9 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
             let mut gw_ptr = adapter.FirstGatewayAddress;
             while !gw_ptr.is_null() {
                 let gw = unsafe { &*gw_ptr };
-                if let Some(ip) = unsafe { sockaddr_to_ipv4(gw.Address.lpSockaddr as *const SOCKADDR_IN) } {
+                if let Some(ip) = unsafe {
+                    sockaddr_to_ipv4(gw.Address.lpSockaddr, gw.Address.iSockaddrLength)
+                } {
                     if !ip.is_unspecified() && !gateways.contains(&ip) {
                         gateways.push(ip);
                     }
@@ -235,18 +310,16 @@ fn win32_collect_adapters() -> Vec<PhysicalAdapterSnapshot> {
             let mut uni_ptr = adapter.FirstUnicastAddress;
             while !uni_ptr.is_null() {
                 let uni = unsafe { &*uni_ptr };
-                if let Some(ip) = unsafe { sockaddr_to_ipv4(uni.Address.lpSockaddr as *const SOCKADDR_IN) } {
+                if let Some(ip) = unsafe {
+                    sockaddr_to_ipv4(uni.Address.lpSockaddr, uni.Address.iSockaddrLength)
+                } {
                     let octets = ip.octets();
                     let is_link_local = octets[0] == 169 && octets[1] == 254;
                     if !ip.is_loopback() && !ip.is_unspecified() && !is_link_local {
                         unicast_ips.push(ip.to_string());
                         let prefix = uni.OnLinkPrefixLength.min(32);
                         if prefix >= 8 {
-                            let mask = if prefix == 0 {
-                                0
-                            } else {
-                                !0u32 << (32 - prefix)
-                            };
+                            let mask = !0u32 << (32 - prefix);
                             unicast_subnets.push((u32::from(ip), mask));
                         }
                     }
@@ -284,12 +357,15 @@ unsafe fn pwstr_to_string(ptr: *const u16) -> String {
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn sockaddr_to_ipv4(sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR_IN) -> Option<Ipv4Addr> {
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
-    if sa.is_null() {
+unsafe fn sockaddr_to_ipv4(
+    sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
+    sockaddr_len: i32,
+) -> Option<Ipv4Addr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    if sa.is_null() || sockaddr_len < (std::mem::size_of::<SOCKADDR_IN>() as i32) {
         return None;
     }
-    let sin = &*sa;
+    let sin = std::ptr::read_unaligned(sa as *const SOCKADDR_IN);
     if sin.sin_family != AF_INET {
         return None;
     }
@@ -298,15 +374,17 @@ unsafe fn sockaddr_to_ipv4(sa: *const windows_sys::Win32::Networking::WinSock::S
 }
 
 #[cfg(target_os = "windows")]
-fn win32_spawn_iphelper_watcher(route_monitor: GatewayRouteMonitor) {
+fn win32_spawn_iphelper_watcher(
+    route_monitor: GatewayRouteMonitor,
+    rt_handle: tokio::runtime::Handle,
+) {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-         MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
-        NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+        NotifyIpInterfaceChange, NotifyUnicastIpAddressChange, MIB_IPINTERFACE_ROW,
+        MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
@@ -360,6 +438,7 @@ fn win32_spawn_iphelper_watcher(route_monitor: GatewayRouteMonitor) {
         .name("mifibar-net-watch".to_string())
         .spawn(move || {
             let _handles = _keep_handles;
+            let _rt_guard = rt_handle.enter();
             while rx.recv().is_ok() {
                 loop {
                     match rx.recv_timeout(Duration::from_millis(300)) {
@@ -368,6 +447,7 @@ fn win32_spawn_iphelper_watcher(route_monitor: GatewayRouteMonitor) {
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
+                invalidate_adapter_cache();
                 route_monitor.trigger_network_change();
             }
         })
@@ -395,7 +475,11 @@ mod tests {
         );
         // ZTE USB RNDIS is kept and marked high priority
         assert_eq!(
-            is_physical_or_usb_mifi_adapter(6, true, "remote ndis based internet sharing device (zte)"),
+            is_physical_or_usb_mifi_adapter(
+                6,
+                true,
+                "remote ndis based internet sharing device (zte)"
+            ),
             (true, true)
         );
         // Physical Wi-Fi (71) and Parallels VirtIO Ethernet (6) are kept
@@ -414,8 +498,10 @@ mod tests {
         );
 
         // Zero-packet live OS query must never panic
+        invalidate_adapter_cache();
         let _ = active_router_ips();
         let _ = active_local_identity();
+        let _ = fresh_local_identity();
         assert!(!is_gateway_reachable("8.8.8.8"));
     }
 }

@@ -384,8 +384,25 @@ impl RouterHttpTransport for ReqwestRouterHttpTransport {
         };
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .unwrap_or(reqwest::Method::GET);
+        let is_get = method == reqwest::Method::GET;
+
+        // Avoid emitting duplicate `Cookie:` headers when `cookie_jar` already supplies the exact `zsidn=` cookie.
+        let jar_cookie_str = reqwest::Url::parse(&request.url).ok().and_then(|u| {
+            use reqwest::cookie::CookieStore;
+            self.cookie_jar
+                .cookies(&u)
+                .and_then(|hv| hv.to_str().ok().map(str::to_string))
+        });
+
         let mut builder = client.request(method, &request.url);
         for (k, v) in &request.headers {
+            if k.eq_ignore_ascii_case("cookie") {
+                if let Some(jar_val) = jar_cookie_str.as_deref() {
+                    if jar_val.contains(v.as_str()) {
+                        continue;
+                    }
+                }
+            }
             builder = builder.header(k.as_str(), v.as_str());
         }
         if let Some(body) = request.body {
@@ -396,6 +413,10 @@ impl RouterHttpTransport for ReqwestRouterHttpTransport {
         let status_code = resp.status().as_u16();
         let mut headers = Vec::new();
         for (k, v) in resp.headers() {
+            // GET responses never inspect non-Set-Cookie headers; skip allocating them on the 2.5s hot path.
+            if is_get && !k.as_str().eq_ignore_ascii_case("set-cookie") {
+                continue;
+            }
             if let Ok(val_str) = v.to_str() {
                 headers.push((k.as_str().to_string(), val_str.to_string()));
             }
@@ -472,6 +493,7 @@ struct ClientState {
     cached_profile_by_ip: HashMap<String, ZteDeviceProfile>,
     session_cookie_header_by_ip: HashMap<String, String>,
     has_active_read_session_by_ip: HashMap<String, bool>,
+    read_auth_error_latch_by_ip: HashMap<String, String>,
     rejected_password_digest_by_ip: HashMap<String, String>,
     in_flight_auth_by_ip: HashMap<String, InFlightAuthEntry>,
     ip_auth_serial_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -490,7 +512,7 @@ pub struct RouterClient {
 }
 
 impl RouterClient {
-    pub const DEFAULT_POLL_SLEEP_NS: u64 = 450_000_000; // 450ms
+    pub const DEFAULT_POLL_SLEEP_NS: u64 = 1_000_000_000; // 1.0s (matches macOS)
 
     pub fn new(
         transport: Arc<dyn RouterHttpTransport>,
@@ -517,12 +539,18 @@ impl RouterClient {
 
     pub fn clear_rejected_latch(&self, ip: &str) {
         let trimmed = ip.trim();
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .rejected_password_digest_by_ip
-            .remove(trimmed);
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.rejected_password_digest_by_ip.remove(trimmed);
+        guard.read_auth_error_latch_by_ip.remove(trimmed);
+    }
+
+    pub fn clear_read_auth_latch(&self, ip: Option<&str>) {
+        let mut guard = self.inner.state.lock().unwrap();
+        if let Some(target) = ip {
+            guard.read_auth_error_latch_by_ip.remove(target.trim());
+        } else {
+            guard.read_auth_error_latch_by_ip.clear();
+        }
     }
 
     pub fn reset_session(&self) {
@@ -539,15 +567,23 @@ impl RouterClient {
             guard
                 .has_active_read_session_by_ip
                 .retain(|k, _| k == keep_ip);
-            let mut to_cancel = Vec::new();
-            guard.in_flight_auth_by_ip.retain(|k, _| {
-                if k != keep_ip {
-                    to_cancel.push(k.clone());
-                    false
-                } else {
-                    true
+            guard
+                .read_auth_error_latch_by_ip
+                .retain(|k, _| k == keep_ip);
+            let removed_keys: Vec<String> = guard
+                .in_flight_auth_by_ip
+                .keys()
+                .filter(|k| k.as_str() != keep_ip)
+                .cloned()
+                .collect();
+            for k in removed_keys {
+                if let Some(entry) = guard.in_flight_auth_by_ip.remove(&k) {
+                    if let Some(ah) = entry.abort_handle {
+                        ah.abort();
+                    }
+                    let _ = entry.tx.send(Some(Err(RouterClientError::Cancelled)));
                 }
-            });
+            }
             return;
         }
 
@@ -561,6 +597,7 @@ impl RouterClient {
         guard.cached_profile_by_ip.clear();
         guard.session_cookie_header_by_ip.clear();
         guard.has_active_read_session_by_ip.clear();
+        guard.read_auth_error_latch_by_ip.clear();
         drop(guard);
 
         self.inner.transport.reset_cookies();
@@ -709,8 +746,12 @@ impl RouterClient {
             }
             for seg in val.split([';', ',']) {
                 let trimmed = seg.trim();
-                if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("zsidn=") {
-                    let tok = trimmed[6..].trim();
+                if trimmed
+                    .as_bytes()
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"zsidn="))
+                {
+                    let tok = trimmed.get(6..).map(str::trim).unwrap_or("");
                     if !tok.is_empty() {
                         return Some(format!("zsidn={tok}"));
                     }
@@ -728,6 +769,14 @@ impl RouterClient {
     ) {
         let mut guard = self.inner.state.lock().unwrap();
         let snap = &parsed.snapshot;
+        let cached_hw = if !snap.hardware_version.trim().is_empty() {
+            Some(snap.hardware_version.clone())
+        } else {
+            guard
+                .cached_profile_by_ip
+                .get(ip)
+                .and_then(|p| p.cached_hardware_version.clone())
+        };
         guard.cached_profile_by_ip.insert(
             ip.to_string(),
             ZteDeviceProfile::new(
@@ -738,7 +787,8 @@ impl RouterClient {
                 snap.requires_auth_for_read,
                 Some(snap.supported_cards.clone()),
                 probed_model_name,
-            ),
+            )
+            .with_cached_hardware_version(cached_hw),
         );
     }
 
@@ -844,7 +894,7 @@ impl RouterClient {
             Err(e) => return Err(RouterClientError::NetworkFailure(e.to_string())),
         };
 
-        // MU3356 1-RTT immediate return
+        // MU3356 1-RTT immediate return (zero regression)
         if initial_profile.family == ZteDeviceFamily::F50Pro {
             if let Ok(fast_parsed) =
                 TelemetryParser::parse_overview(&first_data, Some(&initial_profile))
@@ -891,6 +941,20 @@ impl RouterClient {
                 .await;
         }
 
+        // Reuse `first_data` in 1-RTT when resolved profile uses the exact same `OVERVIEW_CMD_LIST` (e.g. MU3353).
+        if Self::cmd_list_for_profile(&resolved_profile) == TelemetryParser::OVERVIEW_CMD_LIST {
+            if let Ok(fast_parsed) =
+                TelemetryParser::parse_overview(&first_data, Some(&resolved_profile))
+            {
+                self.update_cached_profile_from_snapshot(
+                    ip,
+                    &fast_parsed,
+                    resolved_profile.probed_model_name.clone(),
+                );
+                return Ok(fast_parsed);
+            }
+        }
+
         let second_query = format!(
             "isTest=false&cmd={}&multi_data=1",
             Self::cmd_list_for_profile(&resolved_profile)
@@ -912,6 +976,9 @@ impl RouterClient {
         allow_session_auth: bool,
         initial_raw_data: Option<Vec<u8>>,
     ) -> Result<ParsedOverviewResult, RouterClientError> {
+        const F40_STILL_LOCKED_ERR: &str =
+            "后台登录验证后仍未能解锁状态，请点击刷新或在设置中重新验证密码";
+
         let f40_query = format!(
             "isTest=false&cmd={}&multi_data=1",
             TelemetryParser::F40_REDCAP_CMD_LIST
@@ -945,15 +1012,46 @@ impl RouterClient {
             return Ok(parsed);
         }
 
-        let has_active_session = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .has_active_read_session_by_ip
-            .get(ip)
-            .copied()
-            .unwrap_or(false);
+        let (has_active_session, latched_read_err) = {
+            let guard = self.inner.state.lock().unwrap();
+            (
+                guard
+                    .has_active_read_session_by_ip
+                    .get(ip)
+                    .copied()
+                    .unwrap_or(false),
+                guard.read_auth_error_latch_by_ip.get(ip).cloned(),
+            )
+        };
+
+        // If a previous foreground auth attempt failed (e.g. DuplicateUser / LcdBusy / still-locked),
+        // avoid hammering `POST LOGIN` every 2.5s until manual refresh / credential update / reopen.
+        if let Some(latched_msg) = latched_read_err {
+            let gen_at_start = self.inner.state.lock().unwrap().session_generation;
+            let data = match initial_raw_data {
+                Some(raw) => raw,
+                None => self.send_get(ip, &f40_query, false).await?,
+            };
+            let mut parsed = self.parse_overview_or_evict(ip, &data, Some(&profile))?;
+            if parsed.snapshot.is_locked_awaiting_read_password {
+                parsed.snapshot.read_auth_error_message = Some(latched_msg);
+            } else {
+                let mut guard = self.inner.state.lock().unwrap();
+                if guard.session_generation == gen_at_start {
+                    guard.read_auth_error_latch_by_ip.remove(ip);
+                    guard
+                        .has_active_read_session_by_ip
+                        .insert(ip.to_string(), true);
+                }
+                drop(guard);
+                self.update_cached_profile_from_snapshot(
+                    ip,
+                    &parsed,
+                    profile.probed_model_name.clone(),
+                );
+            }
+            return Ok(parsed);
+        }
 
         if has_active_session {
             let data = self.send_get(ip, &f40_query, false).await?;
@@ -967,7 +1065,7 @@ impl RouterClient {
                 return Ok(parsed);
             }
 
-            // Reactive cookie expiry re-login
+            // Reactive cookie expiry re-login: clear both manual zsidn header AND underlying cookie jar first.
             let gen_before_reauth = {
                 let mut guard = self.inner.state.lock().unwrap();
                 guard
@@ -976,6 +1074,7 @@ impl RouterClient {
                 guard.session_cookie_header_by_ip.remove(ip);
                 guard.session_generation
             };
+            self.inner.transport.reset_cookies();
 
             if !self
                 .inner
@@ -996,14 +1095,23 @@ impl RouterClient {
                     }
                 }
                 Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
-                    parsed.snapshot.read_auth_error_message = Some(auth_err.to_string());
+                    let msg = auth_err.to_string();
+                    {
+                        let mut guard = self.inner.state.lock().unwrap();
+                        if guard.session_generation == gen_before_reauth {
+                            guard
+                                .read_auth_error_latch_by_ip
+                                .insert(ip.to_string(), msg.clone());
+                        }
+                    }
+                    parsed.snapshot.read_auth_error_message = Some(msg);
                     return Ok(parsed);
                 }
                 Err(e) => return Err(e),
             }
 
             let retry_data = self.send_get(ip, &f40_query, false).await?;
-            let retry_parsed = self.parse_overview_or_evict(ip, &retry_data, Some(&profile))?;
+            let mut retry_parsed = self.parse_overview_or_evict(ip, &retry_data, Some(&profile))?;
             if !retry_parsed.snapshot.is_locked_awaiting_read_password {
                 let same_gen =
                     self.inner.state.lock().unwrap().session_generation == gen_before_reauth;
@@ -1014,6 +1122,20 @@ impl RouterClient {
                         profile.probed_model_name.clone(),
                     );
                 }
+            } else {
+                // Login returned ok but read remained locked -> reset active flag & latch to block 2.5s LOGIN loop.
+                let mut guard = self.inner.state.lock().unwrap();
+                if guard.session_generation == gen_before_reauth {
+                    guard
+                        .has_active_read_session_by_ip
+                        .insert(ip.to_string(), false);
+                    guard.session_cookie_header_by_ip.remove(ip);
+                    guard
+                        .read_auth_error_latch_by_ip
+                        .insert(ip.to_string(), F40_STILL_LOCKED_ERR.to_string());
+                }
+                retry_parsed.snapshot.read_auth_error_message =
+                    Some(F40_STILL_LOCKED_ERR.to_string());
             }
             return Ok(retry_parsed);
         }
@@ -1028,7 +1150,11 @@ impl RouterClient {
         if !has_saved_pwd {
             let gen_at_start = self.inner.state.lock().unwrap().session_generation;
             let data = if let Some(raw) = initial_raw_data {
-                self.send_get(ip, &f40_query, false).await.unwrap_or(raw)
+                match self.send_get(ip, &f40_query, false).await {
+                    Ok(d) => d,
+                    Err(RouterClientError::Cancelled) => return Err(RouterClientError::Cancelled),
+                    Err(_) => raw,
+                }
             } else {
                 self.send_get(ip, &f40_query, false).await?
             };
@@ -1055,26 +1181,47 @@ impl RouterClient {
                 }
             }
             Err(auth_err) if auth_err.is_non_fatal_read_auth_error() => {
+                let msg = auth_err.to_string();
+                {
+                    let mut guard = self.inner.state.lock().unwrap();
+                    if guard.session_generation == gen_before_auth {
+                        guard
+                            .read_auth_error_latch_by_ip
+                            .insert(ip.to_string(), msg.clone());
+                    }
+                }
                 let fallback_data = match initial_raw_data {
                     Some(d) => d,
                     None => self.send_get(ip, &f40_query, false).await?,
                 };
                 let mut locked = self.parse_overview_or_evict(ip, &fallback_data, Some(&profile))?;
                 locked.snapshot.is_locked_awaiting_read_password = true;
-                locked.snapshot.read_auth_error_message = Some(auth_err.to_string());
+                locked.snapshot.read_auth_error_message = Some(msg);
                 return Ok(locked);
             }
             Err(e) => return Err(e),
         }
 
         let data = self.send_get(ip, &f40_query, false).await?;
-        let parsed = self.parse_overview_or_evict(ip, &data, Some(&profile))?;
+        let mut parsed = self.parse_overview_or_evict(ip, &data, Some(&profile))?;
         if !parsed.snapshot.is_locked_awaiting_read_password {
             self.update_cached_profile_from_snapshot(
                 ip,
                 &parsed,
                 profile.probed_model_name.clone(),
             );
+        } else {
+            let mut guard = self.inner.state.lock().unwrap();
+            if guard.session_generation == gen_before_auth {
+                guard
+                    .has_active_read_session_by_ip
+                    .insert(ip.to_string(), false);
+                guard.session_cookie_header_by_ip.remove(ip);
+                guard
+                    .read_auth_error_latch_by_ip
+                    .insert(ip.to_string(), F40_STILL_LOCKED_ERR.to_string());
+            }
+            parsed.snapshot.read_auth_error_message = Some(F40_STILL_LOCKED_ERR.to_string());
         }
         Ok(parsed)
     }
@@ -1085,10 +1232,13 @@ impl RouterClient {
         explicit_password: Option<&str>,
         allow_unverified_writes: bool,
     ) -> Result<ParsedOverviewResult, RouterClientError> {
-        let overview = self.fetch_overview(ip, true).await?;
+        self.clear_read_auth_latch(Some(ip));
+        let has_explicit = explicit_password.is_some_and(|p| !p.is_empty());
+        let overview = self.fetch_overview(ip, !has_explicit).await?;
         if let Some(pwd) = explicit_password.filter(|p| !p.is_empty()) {
             self.ensure_authenticated(ip, Some(pwd), allow_unverified_writes)
                 .await?;
+            self.clear_read_auth_latch(Some(ip));
             if overview.snapshot.is_locked_awaiting_read_password {
                 return self.fetch_overview(ip, true).await;
             }
@@ -1329,10 +1479,15 @@ impl RouterClient {
                 });
                 {
                     let mut guard = self.inner.state.lock().unwrap();
+                    let same_gen = guard.session_generation == expected_gen;
                     if let Some(entry) = guard.in_flight_auth_by_ip.get_mut(ip) {
-                        if entry.id == id {
+                        if entry.id == id && same_gen {
                             entry.abort_handle = Some(handle.abort_handle());
+                        } else {
+                            handle.abort();
                         }
+                    } else if rx.borrow().is_none() {
+                        handle.abort();
                     }
                 }
                 rx
@@ -1767,6 +1922,19 @@ impl RouterClient {
             return Err(RouterClientError::SelfBlockForbidden);
         }
 
+        let needs_read_auth = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .cached_profile_by_ip
+            .get(ip)
+            .is_some_and(|p| p.requires_auth_for_read);
+        if needs_read_auth {
+            self.ensure_authenticated(ip, None, allow_unverified_writes)
+                .await?;
+        }
+
         let acl_data = self
             .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)
             .await?;
@@ -1821,6 +1989,19 @@ impl RouterClient {
     ) -> Result<(), RouterClientError> {
         let norm = MacAddressHelper::normalize(wire_mac)
             .ok_or_else(|| RouterClientError::WriteRejected("无效的设备 MAC 地址".to_string()))?;
+
+        let needs_read_auth = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .cached_profile_by_ip
+            .get(ip)
+            .is_some_and(|p| p.requires_auth_for_read);
+        if needs_read_auth {
+            self.ensure_authenticated(ip, None, allow_unverified_writes)
+                .await?;
+        }
 
         let acl_data = self
             .send_get(ip, "isTest=false&cmd=queryDeviceAccessControlList", true)

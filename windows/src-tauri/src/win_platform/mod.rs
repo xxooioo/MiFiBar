@@ -35,9 +35,11 @@ impl PlatformHooks for WinPlatformHooks {
 
     fn open_external_url(&self, url: &str) {
         let trimmed = url.trim();
-        let allowed = trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("ms-settings:");
+        let has_ctrl = trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0'));
+        let allowed = !has_ctrl
+            && (trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("ms-settings:"));
         if allowed {
             #[cfg(target_os = "windows")]
             {
@@ -75,7 +77,17 @@ fn copy_text_to_windows_clipboard(text: &str) {
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !opened {
             return;
         }
         let _ = EmptyClipboard();

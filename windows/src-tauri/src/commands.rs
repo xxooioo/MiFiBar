@@ -4,21 +4,72 @@ use mifibar_core::{
     SimTrafficSummary, SmsComposerHelper, SmsCounterInfo, SmsItem,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use crate::win_platform::tray_flyout::{
-    apply_dwm_flyout_style, resolve_effective_dark, FlyoutController,
-};
-use crate::win_platform::webview_tune::{set_ascii_ime_suspended, sync_webview_background_color};
+use crate::storage::JsonFilePreferencesStore;
+use crate::win_platform::tray_flyout::{resolve_effective_dark, FlyoutController};
+use crate::win_platform::webview_tune::set_ascii_ime_suspended;
 use crate::win_platform::WinPlatformHooks;
+
+pub const TRAY_ID: &str = "mifibar-tray";
+
+/// Deduplicates `state-changed` IPC emissions so identical snapshots skip JSON serialization and WebView2 work.
+#[derive(Clone, Default)]
+pub struct StateChangeDispatcher {
+    last_emitted: Arc<Mutex<Option<AppViewStateDto>>>,
+}
+
+impl StateChangeDispatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_sent(&self, dto: &AppViewStateDto) {
+        *self.last_emitted.lock().unwrap() = Some(dto.clone());
+    }
+
+    pub fn clear(&self) {
+        *self.last_emitted.lock().unwrap() = None;
+    }
+
+    pub fn emit_if_changed(&self, app: &AppHandle, vm: &MiFiViewModel) {
+        let dto = build_view_state_dto(vm);
+        {
+            let mut guard = self.last_emitted.lock().unwrap();
+            if guard.as_ref() == Some(&dto) {
+                return;
+            }
+            *guard = Some(dto.clone());
+        }
+        let _ = app.emit("state-changed", dto);
+    }
+
+    pub fn emit_forced(&self, app: &AppHandle, vm: &MiFiViewModel) {
+        let dto = build_view_state_dto(vm);
+        *self.last_emitted.lock().unwrap() = Some(dto.clone());
+        let _ = app.emit("state-changed", dto);
+    }
+}
+
+pub fn graceful_shutdown(app: &AppHandle, prefs: &JsonFilePreferencesStore) {
+    if let Some(state) = app.try_state::<ManagedAppState>() {
+        state.vm.flush_pending_persistence();
+    }
+    prefs.flush_sync();
+    let _ = app.remove_tray_by_id(TRAY_ID);
+    app.exit(0);
+}
 
 pub struct ManagedAppState {
     pub vm: MiFiViewModel,
     pub flyout: FlyoutController,
     pub hooks: WinPlatformHooks,
+    pub prefs: Arc<JsonFilePreferencesStore>,
+    pub dispatcher: StateChangeDispatcher,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimCardSlotDto {
     pub raw_value: String,
@@ -30,7 +81,7 @@ pub struct SimCardSlotDto {
     pub traffic: SimTrafficSummary,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseDto {
     pub version: String,
@@ -52,7 +103,7 @@ impl From<&AvailableRelease> for ReleaseDto {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStateDto {
     pub kind: &'static str,
@@ -128,7 +179,7 @@ impl From<&AppUpdateState> for UpdateStateDto {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppViewStateDto {
     pub appearance: AppAppearance,
@@ -195,29 +246,20 @@ pub struct AppViewStateDto {
 }
 
 pub fn build_view_state_dto(vm: &MiFiViewModel) -> AppViewStateDto {
-    let appearance = vm.appearance();
-    let effective_dark = resolve_effective_dark(appearance);
-    let preset_accent = vm.preset_accent();
-    let custom_accent_hex = vm.custom_accent_hex();
-    let resolved_accent_hex = custom_accent_hex.clone().unwrap_or_else(|| {
+    let snap = vm.export_view_state_snapshot();
+    let effective_dark = resolve_effective_dark(snap.appearance);
+    let resolved_accent_hex = snap.custom_accent_hex.clone().unwrap_or_else(|| {
         if effective_dark {
-            preset_accent.dark_hex().to_string()
+            snap.preset_accent.dark_hex().to_string()
         } else {
-            preset_accent.light_hex().to_string()
+            snap.preset_accent.light_hex().to_string()
         }
     });
+    let has_saved_password = vm.has_saved_password(&snap.gateway_ip);
+    let scheme = snap.current_sim_slot_scheme;
 
-    let gateway_ip = vm.gateway_ip();
-    let has_saved_password = vm.has_saved_password(&gateway_ip);
-    let snapshot = vm.snapshot();
-    let scheme = vm.current_sim_slot_scheme();
-    let supported_cards = vm.supported_cards();
-    let supports_sim_switching = vm.supports_sim_switching();
-    let preferred_quota_sim = vm.preferred_quota_sim();
-
-    let mut card_details = Vec::with_capacity(supported_cards.len());
-    for card in &supported_cards {
-        let traffic = vm.traffic_summary(Some(*card));
+    let mut card_details = Vec::with_capacity(snap.ledger.card_summaries.len());
+    for (card, traffic) in snap.ledger.card_summaries {
         let cycle_used_label = traffic.cycle_used_label().to_string();
         card_details.push(SimCardSlotDto {
             raw_value: card.raw_value().to_string(),
@@ -229,87 +271,85 @@ pub fn build_view_state_dto(vm: &MiFiViewModel) -> AppViewStateDto {
         });
     }
 
-    let active_sim = snapshot.as_ref().and_then(|s| s.active_sim);
-    let active_traffic = vm.traffic_summary(active_sim);
-    let sms_draft_recipient = vm.sms_draft_recipient();
-    let sms_draft_body = vm.sms_draft_body();
-    let sms_counter = SmsComposerHelper::counter_info(&sms_draft_body);
-    let unread_sms_list_count = vm.unread_sms_items().len();
-    let deletable_sms_count = vm.non_unread_sms_items().len();
-    let oldest_20_deletable_count = vm.oldest_non_unread_sms_items(20).len();
-    let update_state_raw = vm.update_state();
+    let sms_counter = SmsComposerHelper::counter_info(&snap.sms_draft_body);
+    let update_state = UpdateStateDto::from(&snap.update_state);
 
     AppViewStateDto {
-        appearance,
+        appearance: snap.appearance,
         effective_dark,
-        preset_accent,
-        custom_accent_hex,
+        preset_accent: snap.preset_accent,
+        custom_accent_hex: snap.custom_accent_hex,
         resolved_accent_hex,
-        gateway_ip,
+        gateway_ip: snap.gateway_ip,
         has_saved_password,
-        launch_at_login: vm.launch_at_login(),
-        needs_login_item_approval: vm.needs_login_item_approval(),
-        auto_hide_when_disconnected: vm.auto_hide_when_disconnected(),
-        auto_check_updates: vm.auto_check_updates(),
-        include_prerelease_updates: vm.include_prerelease_updates(),
-        allow_unverified_zte_writes: vm.allow_unverified_zte_writes(),
-        is_exporting_diagnostic: vm.is_exporting_diagnostic(),
+        launch_at_login: snap.launch_at_login,
+        needs_login_item_approval: snap.needs_login_item_approval,
+        auto_hide_when_disconnected: snap.auto_hide_when_disconnected,
+        auto_check_updates: snap.auto_check_updates,
+        include_prerelease_updates: snap.include_prerelease_updates,
+        allow_unverified_zte_writes: snap.allow_unverified_zte_writes,
+        is_exporting_diagnostic: snap.is_exporting_diagnostic,
 
-        selected_tab: vm.selected_tab(),
-        is_settings_open: vm.is_settings_open(),
-        is_online: vm.is_online(),
-        is_connecting: vm.is_connecting(),
-        is_on_target_network: vm.is_on_target_network(),
-        is_initial_bootstrap_pending: vm.is_initial_bootstrap_pending(),
-        is_write_busy: vm.is_write_busy(),
-        switching_target_sim: vm.switching_target_sim(),
+        selected_tab: snap.selected_tab,
+        is_settings_open: snap.is_settings_open,
+        is_online: snap.is_online,
+        is_connecting: snap.is_connecting,
+        is_on_target_network: snap.is_on_target_network,
+        is_initial_bootstrap_pending: snap.is_initial_bootstrap_pending,
+        is_write_busy: snap.is_write_busy,
+        switching_target_sim: snap.switching_target_sim,
 
-        snapshot,
+        snapshot: snap.snapshot,
         current_sim_slot_scheme: scheme,
-        supports_sim_switching,
-        preferred_quota_sim,
+        supports_sim_switching: snap.supports_sim_switching,
+        preferred_quota_sim: snap.ledger.preferred_quota_sim,
         card_details,
-        active_traffic,
-        total_today_traffic_used_gb: vm.total_today_traffic_used_gb(),
-        total_traffic_used_gb: vm.total_traffic_used_gb(),
-        last_offline_traffic_hint: vm.last_offline_traffic_hint(),
+        active_traffic: snap.ledger.active_traffic,
+        total_today_traffic_used_gb: snap.ledger.total_today_gb,
+        total_traffic_used_gb: snap.ledger.total_month_gb,
+        last_offline_traffic_hint: snap.ledger.last_offline_hint,
 
-        online_devices: vm.online_devices(),
-        blocked_devices: vm.blocked_devices(),
-        acl_mode: vm.acl_mode(),
+        online_devices: snap.online_devices,
+        blocked_devices: snap.blocked_devices,
+        acl_mode: snap.acl_mode,
 
-        sms_items: vm.sms_items(),
-        sms_used_count: vm.sms_used_count(),
-        sms_total_capacity: vm.sms_total_capacity(),
-        unread_sms_list_count,
-        deletable_sms_count,
-        oldest_20_deletable_count,
-        sms_draft_recipient,
-        sms_draft_body,
+        sms_items: snap.sms_items,
+        sms_used_count: snap.sms_used_count,
+        sms_total_capacity: snap.sms_total_capacity,
+        unread_sms_list_count: snap.unread_sms_list_count,
+        deletable_sms_count: snap.deletable_sms_count,
+        oldest_20_deletable_count: snap.oldest_20_deletable_count,
+        sms_draft_recipient: snap.sms_draft_recipient,
+        sms_draft_body: snap.sms_draft_body,
         sms_counter,
 
-        toast_text: vm.toast_text(),
-        toast_shows_open_settings: vm.toast_shows_open_settings(),
-        connection_feedback_text: vm.connection_feedback_text(),
-        connection_feedback_is_error: vm.connection_feedback_is_error(),
-        footer_status_text: vm.footer_status_text(),
+        toast_text: snap.toast_text,
+        toast_shows_open_settings: snap.toast_shows_open_settings,
+        connection_feedback_text: snap.connection_feedback_text,
+        connection_feedback_is_error: snap.connection_feedback_is_error,
+        footer_status_text: snap.footer_status_text,
 
-        app_version: vm.current_app_version(),
-        can_perform_in_place_update: vm.can_perform_in_place_update(),
-        has_available_update_badge: vm.has_available_update_badge(),
-        update_state: UpdateStateDto::from(&update_state_raw),
+        app_version: snap.app_version,
+        can_perform_in_place_update: snap.can_perform_in_place_update,
+        has_available_update_badge: snap.has_available_update_badge,
+        update_state,
     }
 }
 
 #[tauri::command]
 pub fn webview_ready(app: AppHandle, state: State<'_, ManagedAppState>) -> AppViewStateDto {
+    state.dispatcher.clear();
     state.flyout.mark_frontend_ready(&app, &state.vm);
-    build_view_state_dto(&state.vm)
+    let dto = build_view_state_dto(&state.vm);
+    state.dispatcher.record_sent(&dto);
+    dto
 }
 
 #[tauri::command]
 pub fn get_view_state(state: State<'_, ManagedAppState>) -> AppViewStateDto {
-    build_view_state_dto(&state.vm)
+    let dto = build_view_state_dto(&state.vm);
+    state.dispatcher.record_sent(&dto);
+    dto
 }
 
 #[tauri::command]
@@ -342,8 +382,7 @@ pub fn set_appearance(
     state.vm.set_appearance(mode);
     if let Some(window) = app.get_webview_window("main") {
         let is_dark = resolve_effective_dark(mode);
-        apply_dwm_flyout_style(&window, is_dark);
-        sync_webview_background_color(&window, is_dark);
+        state.flyout.sync_window_theme(&window, is_dark);
     }
 }
 
@@ -630,8 +669,7 @@ pub fn update_sms_draft(
     body: String,
     state: State<'_, ManagedAppState>,
 ) -> SmsCounterInfo {
-    state.vm.set_sms_draft_recipient(recipient);
-    state.vm.set_sms_draft_body(&body);
+    state.vm.set_sms_draft(recipient, &body);
     SmsComposerHelper::counter_info(&body)
 }
 
@@ -650,6 +688,6 @@ pub async fn send_sms(
 }
 
 #[tauri::command]
-pub fn quit_app(app: AppHandle) {
-    app.exit(0);
+pub fn quit_app(app: AppHandle, state: State<'_, ManagedAppState>) {
+    graceful_shutdown(&app, &state.prefs);
 }

@@ -4958,6 +4958,8 @@ async fn f40_red_cap_reactive_session_cookie_expiry_and_background_guard() {
         should_drop_next_get_once: bool,
         should_fail_acl: bool,
         login_result_code: String,
+        expected_login_digest: Option<String>,
+        locked_out: bool,
         recorded_headers: Vec<RecordedF40Header>,
     }
 
@@ -4978,6 +4980,8 @@ async fn f40_red_cap_reactive_session_cookie_expiry_and_background_guard() {
                     should_drop_next_get_once: true,
                     should_fail_acl: true,
                     login_result_code: "0".to_string(),
+                    expected_login_digest: None,
+                    locked_out: false,
                     recorded_headers: Vec::new(),
                 })),
             }
@@ -5030,6 +5034,12 @@ async fn f40_red_cap_reactive_session_cookie_expiry_and_background_guard() {
                     let (code, token) = {
                         let mut g = self.state.lock().unwrap();
                         g.login_post_count += 1;
+                        if let Some(expected) = g.expected_login_digest.as_ref() {
+                            if !body.contains(&format!("password={expected}")) {
+                                g.locked_out = true;
+                                return Ok(RouterHttpResponse::ok_json(r#"{"result":"3"}"#));
+                            }
+                        }
                         if g.login_result_code == "0" {
                             let tok = format!("ZSIDN_TOK_{}", g.login_post_count);
                             g.active_zsidn = Some(tok.clone());
@@ -5054,10 +5064,20 @@ async fn f40_red_cap_reactive_session_cookie_expiry_and_background_guard() {
             }
 
             if q.contains("loginfo") {
-                self.state.lock().unwrap().loginfo_check_count += 1;
-                return Ok(RouterHttpResponse::ok_json(
-                    r#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#,
-                ));
+                let (lock_time, rem) = {
+                    let mut g = self.state.lock().unwrap();
+                    g.loginfo_check_count += 1;
+                    if g.locked_out {
+                        ("300", "0")
+                    } else if g.expected_login_digest.is_some() {
+                        ("0", "1")
+                    } else {
+                        ("0", "5")
+                    }
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"{lock_time}","psw_fail_num_str":"{rem}"}}"#,
+                )));
             }
             if q.contains("cmd=LD") {
                 return Ok(RouterHttpResponse::ok_json(r#"{"LD":"F40_LD_NONCE"}"#));
@@ -5205,6 +5225,49 @@ async fn f40_red_cap_reactive_session_cookie_expiry_and_background_guard() {
         .read_auth_error_message
         .unwrap_or_default()
         .contains("占用"));
+
+    // 8. Explicit new password in `verify_gateway_and_optional_auth` probes with `allow_session_auth == false`
+    //    so stale saved credentials never waste an attempt or trigger lockout before testing the new password;
+    //    while empty/None `explicit_password` continues using saved credentials (`allow_session_auth == true`).
+    let rotated_f40_tok = mock_input("f40_rotated_new");
+    client.reset_session(); // `creds` still holds stale `f40_tok`!
+    let posts_before_explicit = {
+        let mut g = transport.state.lock().unwrap();
+        g.active_zsidn = None;
+        g.login_result_code = "0".to_string();
+        g.locked_out = false;
+        g.expected_login_digest =
+            Some(ZteCrypto::login_password_digest(&rotated_f40_tok, "F40_LD_NONCE"));
+        g.login_post_count
+    };
+    let rotated_unlocked = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some(&rotated_f40_tok), false)
+        .await
+        .unwrap();
+    assert!(!transport.state.lock().unwrap().locked_out);
+    assert_eq!(
+        transport.state.lock().unwrap().login_post_count,
+        posts_before_explicit + 1
+    );
+    assert!(!rotated_unlocked.snapshot.is_locked_awaiting_read_password);
+    assert!(rotated_unlocked.snapshot.is_connected);
+
+    creds.save_password(&rotated_f40_tok, "192.168.0.1").unwrap();
+    client.reset_session();
+    let posts_before_saved = {
+        let mut g = transport.state.lock().unwrap();
+        g.active_zsidn = None;
+        g.login_post_count
+    };
+    let saved_unlocked = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some(""), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.state.lock().unwrap().login_post_count,
+        posts_before_saved + 1
+    );
+    assert!(!saved_unlocked.snapshot.is_locked_awaiting_read_password);
 }
 
 // ============================================================================
@@ -6050,4 +6113,2124 @@ async fn dual_channel_preview_and_stable_update_routing() {
         }
         other => panic!("expected MissingDownloadAsset failure for newer v1.2.0, got {other:?}"),
     }
+}
+
+// ============================================================================
+// 40. UTF-8 multi-byte boundary safety in Set-Cookie, digest & tag_name slicing
+// ============================================================================
+#[tokio::test]
+async fn utf8_multibyte_boundary_safety_in_cookie_and_updater() {
+    #[derive(Clone, Default)]
+    struct HeaderTransport;
+
+    #[async_trait]
+    impl RouterHttpTransport for HeaderTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query();
+            if request.method == "GET" && (q.contains("LD") || q.contains("model_name")) {
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","LD":"LD_UTF8","loginfo":"no"}"#.to_vec(),
+                });
+            }
+            if request.method == "POST" {
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    // Multi-byte Chinese char at byte 0..3 crosses slice index 6 if sliced naively.
+                    headers: vec![
+                        ("Set-Cookie".to_string(), "中=1; Path=/".to_string()),
+                        ("Set-Cookie".to_string(), "中文测试=2; zsidn=safe_tok_42; Path=/".to_string()),
+                    ],
+                    body: br#"{"result":"0"}"#.to_vec(),
+                });
+            }
+            Ok(RouterHttpResponse {
+                status_code: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        }
+
+        fn reset_cookies(&self) {}
+    }
+
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        mock_input("utf8_cookie"),
+    )]));
+    let client = RouterClient::new(Arc::new(HeaderTransport), creds, 1_000_000);
+    client
+        .ensure_authenticated("192.168.0.1", None, false)
+        .await
+        .expect("multi-byte UTF-8 Set-Cookie must not panic");
+
+    #[derive(Clone)]
+    struct Utf8UpdateTransport;
+
+    #[async_trait]
+    impl UpdaterHttpTransport for Utf8UpdateTransport {
+        async fn get_data(
+            &self,
+            url: &str,
+            _accept: Option<&str>,
+        ) -> Result<UpdaterHttpResponse, AppUpdateError> {
+            if url.contains("github.com") {
+                return Ok(UpdaterHttpResponse {
+                    status_code: 200,
+                    body: br#"{
+                      "tag_name": "v1.2.3",
+                      "body": "utf8 digest test",
+                      "html_url": "https://example.com/r",
+                      "draft": false,
+                      "prerelease": false,
+                      "assets": [{
+                        "name": "MiFiBar-Windows-x64-setup.exe",
+                        "size": 1024,
+                        "digest": "\u4e2dsha256:bad",
+                        "browser_download_url": "https://example.com/setup.exe"
+                      }]
+                    }"#
+                    .to_vec(),
+                });
+            }
+            Ok(UpdaterHttpResponse {
+                status_code: 200,
+                body: br#"{
+                  "tag_name": "\u4e2dwin-v1.2.3",
+                  "html_url": "https://example.com/r",
+                  "download_url": "https://example.com/setup.exe",
+                  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }"#
+                .to_vec(),
+            })
+        }
+
+        async fn download_file(
+            &self,
+            _url: &str,
+            _destination: &Path,
+            _on_progress: &(dyn Fn(f64) + Send + Sync),
+        ) -> Result<u16, AppUpdateError> {
+            Err(AppUpdateError::NetworkFailed("unused".to_string()))
+        }
+    }
+
+    let gh = GitHubReleaseSource::with_platform(
+        "xxooioo",
+        "MiFiBar",
+        "GitHub",
+        UpdaterPlatform::WindowsX64,
+    );
+    let gh_rel = gh
+        .fetch_latest_release(&Utf8UpdateTransport, false)
+        .await
+        .expect("multi-byte digest must not panic");
+    assert_eq!(gh_rel.inline_sha256_hex, None);
+
+    let sm = StaticManifestUpdateSource::new(
+        "CNB",
+        "https://cnb.example/latest-windows.json",
+        None,
+    );
+    let sm_res = sm.fetch_latest_release(&Utf8UpdateTransport, false).await;
+    assert!(
+        matches!(sm_res, Err(AppUpdateError::InvalidReleasePayload)),
+        "multi-byte tag must fail cleanly without UTF-8 slice panic, got {sm_res:?}"
+    );
+}
+
+// ============================================================================
+// 41. reset_session_preserving_ip cancels removed IP's in-flight LOGIN task
+// ============================================================================
+#[tokio::test]
+async fn reset_session_preserving_ip_cancels_removed_ip_inflight_auth() {
+    #[derive(Clone)]
+    struct BlockingLoginTransport {
+        login_started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RouterHttpTransport for BlockingLoginTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query();
+            if request.method == "GET" && (q.contains("LD") || q.contains("model_name")) {
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"model_name":"MU3356","wa_inner_version":"F50ProV1.0.0B28","cr_version":"MU3356V1.0.0B28","LD":"LD_BLOCK","loginfo":"no"}"#.to_vec(),
+                });
+            }
+            if request.method == "POST" {
+                self.login_started.notify_waiters();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"result":"0"}"#.to_vec(),
+                });
+            }
+            Ok(RouterHttpResponse {
+                status_code: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        }
+
+        fn reset_cookies(&self) {}
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let transport = Arc::new(BlockingLoginTransport {
+        login_started: started.clone(),
+    });
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        mock_input("cancel_ip"),
+    )]));
+    let client = RouterClient::new(transport, creds, 1_000_000);
+
+    let client_bg = client.clone();
+    let waiter = tokio::spawn(async move {
+        client_bg
+            .ensure_authenticated("192.168.0.1", None, false)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("in-flight LOGIN should have started");
+
+    // Switching gateway preserves 192.168.8.1 and must abort + cancel 192.168.0.1 in-flight auth.
+    client.reset_session_preserving_ip(Some("192.168.8.1"));
+
+    let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("cancelled auth waiter must resolve promptly")
+        .unwrap();
+    assert!(matches!(res, Err(RouterClientError::Cancelled)));
+}
+
+// ============================================================================
+// 42. Multi-model parser, redactor, MU3353 1-RTT & hardware_version caching
+// ============================================================================
+#[tokio::test]
+async fn multimodel_parser_and_protocol_parity_fixes() {
+    // 1. Non-MU3356: Lte_ca_status inactive literals ("0"/"off"/"deactivated") stay 5G SA;
+    //    wan_active_band pure LTE string does not fabricate "N3".
+    for inactive in ["0", "off", "deactivated", "ca_deactivated", "false", "inactive"] {
+        let json = format!(
+            r#"{{
+              "model_name": "MU300",
+              "wa_inner_version": "BD_F50V1.0.0B10",
+              "ppp_status": "ipv4_connected",
+              "network_type": "5G",
+              "Lte_ca_status": "{inactive}",
+              "wan_active_band": "LTE BAND 3"
+            }}"#
+        );
+        let snap = TelemetryParser::parse_overview(json.as_bytes(), None)
+            .unwrap()
+            .snapshot;
+        assert_eq!(snap.network_badge, "5G SA", "Lte_ca_status={inactive}");
+        assert_eq!(
+            snap.primary_band, None,
+            "pure LTE wan_active_band must not fabricate N3"
+        );
+    }
+
+    // Active Lte_ca_status + NR5G wan_active_band still detects 5G NSA + N78.
+    let nsa_json = br#"{
+      "model_name": "MU300",
+      "wa_inner_version": "BD_F50V1.0.0B10",
+      "ppp_status": "ipv4_connected",
+      "network_type": "5G",
+      "Lte_ca_status": "1",
+      "wan_active_band": "LTE BAND 3, NR5G BAND 78"
+    }"#;
+    let nsa_snap = TelemetryParser::parse_overview(nsa_json, None)
+        .unwrap()
+        .snapshot;
+    assert_eq!(nsa_snap.network_badge, "5G NSA");
+    assert_eq!(nsa_snap.primary_band.as_deref(), Some("N78"));
+
+    // 2. Empty capability key ("dual_sim_support": "") must not override profile fallback_scheme.
+    let u30_profile = ZteDeviceProfile::new(
+        ZteDeviceFamily::U30,
+        "MU5350",
+        SimSlotScheme::DualSlot01,
+        WriteSupportTier::Verified,
+        false,
+        None,
+        Some("U30 Air".to_string()),
+    );
+    let empty_cap_json = br#"{
+      "model_name": "MU5350",
+      "wa_inner_version": "BD_U30AirV1.0.0B03",
+      "dual_sim_support": "",
+      "ppp_status": "ipv4_connected",
+      "network_type": "5G"
+    }"#;
+    let empty_cap_snap = TelemetryParser::parse_overview(empty_cap_json, Some(&u30_profile))
+        .unwrap()
+        .snapshot;
+    assert_eq!(empty_cap_snap.sim_slot_scheme, SimSlotScheme::DualSlot01);
+
+    // 3. "ZTE F50 Pro" market name matches F50Pro (ahead of F50).
+    let f50_pro_oem = br#"{
+      "model_name": "ZTE_OEM",
+      "device_market_name": "ZTE F50 Pro",
+      "wa_inner_version": "BD_OEMV1.0.0B01",
+      "ppp_status": "ipv4_connected",
+      "network_type": "5G"
+    }"#;
+    let oem_snap = TelemetryParser::parse_overview(f50_pro_oem, None)
+        .unwrap()
+        .snapshot;
+    assert_eq!(oem_snap.device_family, ZteDeviceFamily::F50Pro);
+
+    // 4. Diagnostic redactor redacts passwd and zsidn keys case-insensitively.
+    let redacted = TelemetryParser::redact_diagnostic_payload(
+        br#"{"Passwd":"secret1","zsidn":"sid_xyz","model_name":"MU3356"}"#,
+    )
+    .unwrap();
+    assert!(redacted.contains("\"<redacted>\""));
+    assert!(!redacted.contains("secret1"));
+    assert!(!redacted.contains("sid_xyz"));
+
+    // 5. MU3353 cold-start fetch_overview finishes in 1-RTT (1 GET total, not 2).
+    let t_mu3353 = MockTransport::new();
+    t_mu3353.set_handler(|_req| {
+        Ok((
+            200,
+            r#"{
+              "model_name": "MU3353",
+              "hardware_version": "F50ProV2HW",
+              "wa_inner_version": "F50ProV2.0.0B01",
+              "is_support_psim": "1",
+              "is_support_esim_ct": "1",
+              "sim_slot": "11",
+              "ppp_status": "ipv4_connected",
+              "network_type": "5G"
+            }"#
+            .to_string(),
+        ))
+    });
+    let c_mu3353 = RouterClient::new(
+        Arc::new(t_mu3353.clone()),
+        Arc::new(InMemoryCredentialStore::new()),
+        1_000_000,
+    );
+    let snap_3353 = c_mu3353
+        .fetch_overview("192.168.0.1", false)
+        .await
+        .unwrap()
+        .snapshot;
+    assert_eq!(snap_3353.device_family, ZteDeviceFamily::F50Pro);
+    assert_eq!(
+        t_mu3353.recorded_requests().len(),
+        1,
+        "MU3353 shares OVERVIEW_CMD_LIST and must complete cold start in 1 RTT"
+    );
+
+    // 6. Non-MU3356 (MU300) caches hardware_version from cold start onto subsequent polls
+    //    whose T760_GENERIC_CMD_LIST omits hardware_version.
+    let poll_idx = Arc::new(Mutex::new(0usize));
+    let pi = poll_idx.clone();
+    let t_mu300 = MockTransport::new();
+    t_mu300.set_handler(move |req| {
+        let mut idx = pi.lock().unwrap();
+        *idx += 1;
+        if req.query().contains("hardware_version") {
+            Ok((
+                200,
+                r#"{
+                  "model_name": "MU300",
+                  "hardware_version": "F50HW2.0",
+                  "wa_inner_version": "BD_F50V1.0.0B10",
+                  "ppp_status": "ipv4_connected",
+                  "network_type": "5G"
+                }"#
+                .to_string(),
+            ))
+        } else {
+            Ok((
+                200,
+                r#"{
+                  "model_name": "MU300",
+                  "wa_inner_version": "BD_F50V1.0.0B10",
+                  "ppp_status": "ipv4_connected",
+                  "network_type": "5G"
+                }"#
+                .to_string(),
+            ))
+        }
+    });
+    let c_mu300 = RouterClient::new(
+        Arc::new(t_mu300),
+        Arc::new(InMemoryCredentialStore::new()),
+        1_000_000,
+    );
+    let _first = c_mu300.fetch_overview("192.168.0.1", false).await.unwrap();
+    let second = c_mu300.fetch_overview("192.168.0.1", false).await.unwrap();
+    assert_eq!(second.snapshot.hardware_version, "F50HW2.0");
+}
+
+// ============================================================================
+// 43. F40 read-auth: cookie reset on expiry, lock-loop latch & ACL pre-read auth
+// ============================================================================
+#[tokio::test]
+async fn f40_read_auth_resets_cookies_latches_errors_and_authenticates_acl_preread() {
+    #[derive(Clone, Default)]
+    struct F40AuditTransport {
+        state: Arc<Mutex<F40AuditState>>,
+    }
+
+    #[derive(Default)]
+    struct F40AuditState {
+        reset_cookie_calls: usize,
+        login_posts: usize,
+        acl_reads: usize,
+        auth_before_acl: bool,
+        force_still_locked: bool,
+        force_duplicate_user: bool,
+        session_expired_once: bool,
+        authenticated: bool,
+    }
+
+    #[async_trait]
+    impl RouterHttpTransport for F40AuditTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query();
+            let mut g = self.state.lock().unwrap();
+            if request.method == "POST" {
+                let body = request.body_str();
+                if body.contains("goformId=LOGIN") {
+                    g.login_posts += 1;
+                    if g.force_duplicate_user {
+                        return Ok(RouterHttpResponse {
+                            status_code: 200,
+                            headers: Vec::new(),
+                            body: br#"{"result":"2"}"#.to_vec(),
+                        });
+                    }
+                    g.authenticated = true;
+                    return Ok(RouterHttpResponse {
+                        status_code: 200,
+                        headers: vec![("Set-Cookie".to_string(), "zsidn=f40_sid".to_string())],
+                        body: br#"{"result":"0"}"#.to_vec(),
+                    });
+                }
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"result":"success"}"#.to_vec(),
+                });
+            }
+
+            if q.contains("LD") {
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"model_name":"U10S Pro","wa_inner_version":"BD_F40V1.0.0B01","cr_version":"","LD":"LD_F40","loginfo":"no"}"#.to_vec(),
+                });
+            }
+            if q.contains("cmd=RD") {
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"RD":"RD_F40"}"#.to_vec(),
+                });
+            }
+            if q.contains("queryDeviceAccessControlList") {
+                g.acl_reads += 1;
+                g.auth_before_acl = g.authenticated;
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"AclMode":"2","WhiteMacList":"","WhiteNameList":"","BlackMacList":"","BlackNameList":""}"#.to_vec(),
+                });
+            }
+            if !g.authenticated || g.force_still_locked || g.session_expired_once {
+                if g.session_expired_once {
+                    g.session_expired_once = false;
+                    g.authenticated = false;
+                }
+                return Ok(RouterHttpResponse {
+                    status_code: 200,
+                    headers: Vec::new(),
+                    body: br#"{"model_name":"U10S Pro","wa_inner_version":"BD_F40V1.0.0B01","loginfo":"no"}"#.to_vec(),
+                });
+            }
+            Ok(RouterHttpResponse {
+                status_code: 200,
+                headers: Vec::new(),
+                body: br#"{"model_name":"U10S Pro","wa_inner_version":"BD_F40V1.0.0B01","loginfo":"ok","ppp_status":"ipv4_connected","network_type":"LTE","network_signalbar":"4"}"#.to_vec(),
+            })
+        }
+
+        fn reset_cookies(&self) {
+            self.state.lock().unwrap().reset_cookie_calls += 1;
+        }
+    }
+
+    let transport = F40AuditTransport::default();
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        mock_input("f40_guard"),
+    )]));
+    let client = RouterClient::new(Arc::new(transport.clone()), creds, 1_000_000);
+
+    // 1. Initial foreground poll logs in once and unlocks.
+    let first = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(!first.snapshot.is_locked_awaiting_read_password);
+    assert_eq!(transport.state.lock().unwrap().login_posts, 1);
+
+    // 2. Session expires on next poll -> must call reset_cookies() before re-login.
+    transport.state.lock().unwrap().session_expired_once = true;
+    let recovered = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(!recovered.snapshot.is_locked_awaiting_read_password);
+    assert!(transport.state.lock().unwrap().reset_cookie_calls >= 1);
+    assert_eq!(transport.state.lock().unwrap().login_posts, 2);
+
+    // 3. If router still stays locked after login -> latches error, next poll sends 0 LOGIN POSTs.
+    {
+        let mut g = transport.state.lock().unwrap();
+        g.force_still_locked = true;
+        g.authenticated = false;
+    }
+    let locked_snap = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(locked_snap.snapshot.is_locked_awaiting_read_password);
+    assert!(locked_snap.snapshot.read_auth_error_message.is_some());
+    let logins_after_latch = transport.state.lock().unwrap().login_posts;
+
+    let latched_again = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(latched_again.snapshot.is_locked_awaiting_read_password);
+    assert!(latched_again.snapshot.read_auth_error_message.is_some());
+    assert_eq!(
+        transport.state.lock().unwrap().login_posts,
+        logins_after_latch,
+        "latched read-auth error must stop repeated 2.5s LOGIN POST spam"
+    );
+
+    // 4. DuplicateUser latches error until clear_read_auth_latch().
+    client.clear_read_auth_latch(None);
+    {
+        let mut g = transport.state.lock().unwrap();
+        g.force_still_locked = false;
+        g.force_duplicate_user = true;
+        g.authenticated = false;
+    }
+    let dup_snap = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert!(dup_snap.snapshot.is_locked_awaiting_read_password);
+    assert!(dup_snap
+        .snapshot
+        .read_auth_error_message
+        .as_deref()
+        .unwrap_or("")
+        .contains("网页后台"));
+    let logins_after_dup = transport.state.lock().unwrap().login_posts;
+    let _ = client.fetch_overview("192.168.0.1", true).await.unwrap();
+    assert_eq!(
+        transport.state.lock().unwrap().login_posts,
+        logins_after_dup,
+        "DuplicateUser latch must stop repeated LOGIN attempts"
+    );
+
+    // 5. F40 block_device authenticates BEFORE ACL pre-read GET.
+    client.clear_read_auth_latch(None);
+    {
+        let mut g = transport.state.lock().unwrap();
+        g.force_duplicate_user = false;
+        g.authenticated = false;
+        g.auth_before_acl = false;
+    }
+    let victim = ConnectedDevice::new(
+        "aa:bb:cc:dd:ee:11",
+        "AA:BB:CC:DD:EE:11",
+        "aa:bb:cc:dd:ee:11",
+        "TestPhone",
+        "192.168.0.55",
+        false,
+    );
+    let local_id = LocalNetworkIdentity::new(
+        HashSet::from(["192.168.0.2".to_string()]),
+        HashSet::from(["11:22:33:44:55:66".to_string()]),
+    );
+    client
+        .block_device("192.168.0.1", &victim, "192.168.0.2", &local_id, false)
+        .await
+        .expect("F40 block_device should authenticate before ACL pre-read");
+    assert!(
+        transport.state.lock().unwrap().auth_before_acl,
+        "F40 must authenticate prior to queryDeviceAccessControlList"
+    );
+}
+
+// ============================================================================
+// 44. Ledger corrupt f64 timestamp safety, ICCID reset increment & batch UI snapshot
+// ============================================================================
+#[test]
+fn ledger_corrupt_timestamp_iccid_reset_increment_and_batch_snapshot() {
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let t0 = tz.make_time(2026, 12, 6, 12, 0, 0).unwrap();
+
+    // 1. Corrupt huge f64 timestamp in stored ledger JSON must not panic on load or summary.
+    let corrupt_json = br#"{
+      "records": {
+        "slot:11": {
+          "cardKey": "slot:11",
+          "simOptionRaw": "11",
+          "usedBytes": 1073741824,
+          "storedCycleKey": 20261201,
+          "monthlyUsedBytes": 1073741824,
+          "storedMonthKey": 202612,
+          "dailyUsedBytes": 536870912,
+          "storedDayKey": 20261206,
+          "lastRawBytes": 1073741824,
+          "lastSampleAt": 1e300,
+          "quotaGB": 100.0,
+          "resetDay": 1,
+          "storedCycleStart": 1e300,
+          "pendingDropCount": 0,
+          "needsReanchor": false
+        }
+      }
+    }"#;
+    prefs.set_bytes(TrafficLedgerStore::DEFAULT_STORAGE_KEY, corrupt_json);
+    let corrupt_store =
+        TrafficLedgerStore::new(prefs.clone(), TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+    let s = corrupt_store.summary(
+        Some(SimCardOption::Sim1),
+        SimSlotScheme::F50ProDualPhysicalAndEsim,
+        None,
+        t0,
+    );
+    assert!((s.used_gb - 1.0).abs() < 0.01);
+
+    // 2. ICCID recovery after baseband counter reset during empty-ICCID fallback preserves net increment.
+    let prefs2 = Arc::new(InMemoryPreferencesStore::new());
+    let store = TrafficLedgerStore::new(prefs2, TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+    // Establish ICCID entry at 2 GiB raw / 2 GiB cycle used.
+    store.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860011223344556677",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB),
+        Some(0),
+        Some(100),
+        SimSlotScheme::SinglePhysical,
+        t0,
+    );
+    // ICCID temporarily vanishes while baseband resets to 0.3 GiB, then grows to 0.8 GiB (+0.5 GiB).
+    store.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "",
+        "modem_init_complete",
+        false,
+        Some(300 * 1024 * 1024),
+        Some(0),
+        Some(160),
+        SimSlotScheme::SinglePhysical,
+        t0 + Duration::from_secs(60),
+    );
+    // Double-beat confirmation after baseband drop -> triggers reset on fallback slot.
+    store.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "",
+        "modem_init_complete",
+        false,
+        Some(800 * 1024 * 1024),
+        Some(0),
+        Some(220),
+        SimSlotScheme::SinglePhysical,
+        t0 + Duration::from_secs(120),
+    );
+    // ICCID returns at 1.0 GiB raw (+0.2 GiB after fallback's 0.8 GiB).
+    store.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860011223344556677",
+        "modem_init_complete",
+        false,
+        Some(GIB),
+        Some(0),
+        Some(280),
+        SimSlotScheme::SinglePhysical,
+        t0 + Duration::from_secs(180),
+    );
+    let recovered = store.summary(
+        Some(SimCardOption::Sim1),
+        SimSlotScheme::SinglePhysical,
+        None,
+        t0 + Duration::from_secs(180),
+    );
+    assert!(
+        recovered.used_gb > 2.5,
+        "fallback slot net usage across baseband reset must be preserved, got {} GB",
+        recovered.used_gb
+    );
+
+    // 3. batch_ui_snapshot matches individual ledger queries.
+    let batch = store.batch_ui_snapshot(
+        &[SimCardOption::Sim1],
+        SimSlotScheme::SinglePhysical,
+        Some(SimCardOption::Sim1),
+        None,
+        t0 + Duration::from_secs(180),
+    );
+    assert_eq!(batch.card_summaries.len(), 1);
+    assert!((batch.active_traffic.used_gb - recovered.used_gb).abs() < 1e-6);
+    assert!(
+        (batch.total_today_gb
+            - store.total_today_used_gb(
+                &[SimCardOption::Sim1],
+                SimSlotScheme::SinglePhysical,
+                t0 + Duration::from_secs(180)
+            ))
+        .abs()
+            < 1e-6
+    );
+
+    // 4. with_defaults follows system timezone without panicking.
+    let sys_store = TrafficLedgerStore::with_defaults(Arc::new(InMemoryPreferencesStore::new()));
+    sys_store.refresh_system_time_zone_if_following();
+}
+
+// ============================================================================
+// 45. Updater .sha256 filtering, win-v* backup fallback, non-2xx guard & staging cleanup
+// ============================================================================
+#[tokio::test]
+async fn updater_sha256_filtering_hotfix_fallback_non2xx_and_staging_cleanup() {
+    #[derive(Clone)]
+    struct HotfixTransport {
+        installer_bytes: Vec<u8>,
+        installer_sha: String,
+    }
+
+    #[async_trait]
+    impl UpdaterHttpTransport for HotfixTransport {
+        async fn get_data(
+            &self,
+            url: &str,
+            _accept: Option<&str>,
+        ) -> Result<UpdaterHttpResponse, AppUpdateError> {
+            if url.contains("releases/latest") {
+                // /releases/latest points to older v1.1.0 without win-v1.1.9.
+                return Ok(UpdaterHttpResponse {
+                    status_code: 200,
+                    body: br#"{
+                      "tag_name": "v1.1.0",
+                      "body": "Old latest",
+                      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.1.0",
+                      "draft": false,
+                      "prerelease": false,
+                      "assets": [
+                        {"name": "MiFiBar-Windows-x64-setup.exe", "size": 100, "browser_download_url": "https://gh.example/old.exe"},
+                        {"name": "MiFiBar-macOS-universal.zip.sha256", "size": 64, "browser_download_url": "https://gh.example/mac.zip.sha256"},
+                        {"name": "MiFiBar-macOS.dmg.sha256", "size": 64, "browser_download_url": "https://gh.example/mac.dmg.sha256"}
+                      ]
+                    }"#
+                    .to_vec(),
+                });
+            }
+            if url.contains("releases?per_page=10") {
+                return Ok(UpdaterHttpResponse {
+                    status_code: 200,
+                    body: format!(
+                        r#"[
+                          {{
+                            "tag_name": "win-v1.1.9",
+                            "body": "Windows hotfix",
+                            "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/win-v1.1.9",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                              {{
+                                "name": "MiFiBar-Windows-x64-setup.exe",
+                                "size": {},
+                                "digest": "sha256:{}",
+                                "browser_download_url": "https://gh.example/win-v119.exe"
+                              }}
+                            ]
+                          }}
+                        ]"#,
+                        self.installer_bytes.len(),
+                        self.installer_sha
+                    )
+                    .into_bytes(),
+                });
+            }
+            if url.contains("cnb.example") {
+                return Ok(UpdaterHttpResponse {
+                    status_code: 200,
+                    body: format!(
+                        r#"{{
+                          "tag_name": "win-v1.1.9",
+                          "prerelease": false,
+                          "release_notes": "Hotfix primary",
+                          "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/win-v1.1.9",
+                          "download_url": "https://cnb.example/broken-404.exe",
+                          "sha256": "{}",
+                          "size": {}
+                        }}"#,
+                        self.installer_sha,
+                        self.installer_bytes.len()
+                    )
+                    .into_bytes(),
+                });
+            }
+            Ok(UpdaterHttpResponse {
+                status_code: 404,
+                body: b"not found".to_vec(),
+            })
+        }
+
+        async fn download_file(
+            &self,
+            url: &str,
+            destination: &Path,
+            _on_progress: &(dyn Fn(f64) + Send + Sync),
+        ) -> Result<u16, AppUpdateError> {
+            if url.contains("broken-404") {
+                return Ok(404);
+            }
+            std::fs::write(destination, &self.installer_bytes)
+                .map_err(|e| AppUpdateError::NetworkFailed(e.to_string()))?;
+            Ok(200)
+        }
+    }
+
+    let mut payload = b"MZ".to_vec();
+    payload.extend_from_slice(&[0x90u8; 256]);
+    let actual_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&payload);
+        format!("{:x}", h.finalize())
+    };
+
+    let transport = Arc::new(HotfixTransport {
+        installer_bytes: payload,
+        installer_sha: actual_sha,
+    });
+
+    // 1. .sha256 3rd fallback skips macOS .zip.sha256 and .dmg.sha256 on Windows.
+    let gh = GitHubReleaseSource::with_platform(
+        "xxooioo",
+        "MiFiBar",
+        "GitHub",
+        UpdaterPlatform::WindowsX64,
+    );
+    let latest_rel = gh.fetch_latest_release(transport.as_ref(), false).await.unwrap();
+    assert!(
+        latest_rel.sha256_download_urls.is_empty(),
+        "Windows updater must never pick .zip.sha256 or .dmg.sha256 fallback"
+    );
+
+    // 2. Primary CNB download fails -> GitHub backup resolves single-platform hotfix `win-v1.1.9`
+    //    via /releases?per_page=10 and completes verification + install!
+    #[derive(Default)]
+    struct DummyEnv {
+        launched: Mutex<bool>,
+    }
+    impl UpdateEnvironmentProviding for DummyEnv {
+        fn current_version(&self) -> &str {
+            "1.1.1"
+        }
+        fn current_app_id(&self) -> &str {
+            "com.mifibar.app"
+        }
+        fn current_install_path(&self) -> PathBuf {
+            PathBuf::from("C:\\MiFiBar\\MiFiBar.exe")
+        }
+        fn can_update_in_place(&self) -> bool {
+            true
+        }
+        fn launch_detached_installer_and_relaunch(
+            &self,
+            _staged: &Path,
+            _target: &Path,
+            _dir: &Path,
+        ) -> Result<(), AppUpdateError> {
+            *self.launched.lock().unwrap() = true;
+            Ok(())
+        }
+        fn terminate_current_app(&self) {}
+    }
+
+    let env = Arc::new(DummyEnv::default());
+    let updater = AppUpdater::new(
+        vec![
+            Arc::new(StaticManifestUpdateSource::new(
+                "CNB",
+                "https://cnb.example/latest-windows.json",
+                None,
+            )),
+            Arc::new(gh),
+        ],
+        Some(transport),
+        Arc::new(WindowsPePackageVerifier),
+        env.clone(),
+    );
+
+    let release = updater
+        .check_for_updates(false)
+        .await
+        .unwrap()
+        .expect("expected available hotfix 1.1.9");
+    assert_eq!(release.version, "1.1.9");
+    updater
+        .download_verify_and_install(&release, &|_| {})
+        .await
+        .expect("hotfix GitHub backup download & PE verify must succeed");
+    assert!(*env.launched.lock().unwrap());
+
+    // 3. cleanup_stale_staging_dirs removes old mifibar-update-* staging dirs cleanly.
+    let stale_dir = std::env::temp_dir().join(format!(
+        "mifibar-update-stale-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("dummy.exe"), b"MZ").unwrap();
+    AppUpdater::cleanup_stale_staging_dirs(Duration::ZERO);
+    assert!(
+        !stale_dir.exists(),
+        "stale mifibar-update-* dir should be removed when age >= max_age"
+    );
+}
+
+// ============================================================================
+// 46. ViewModel non-Tokio callbacks, uncached fresh_local_identity, snapshot export & draft dedup
+// ============================================================================
+#[tokio::test]
+async fn view_model_non_tokio_callbacks_fresh_identity_and_snapshot_export() {
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        mock_input("vm_audit"),
+    )]));
+    let transport = MockTransport::new();
+    transport.set_handler(|req| {
+        let q = req.query();
+        if req.method == "GET" && q.contains("network_type") {
+            return Ok((
+                200,
+                r#"{
+                  "model_name": "MU3356",
+                  "wa_inner_version": "F50ProV1.0.0B28",
+                  "cr_version": "MU3356V1.0.0B28",
+                  "is_support_psim": "1",
+                  "sim_slot": "11",
+                  "ppp_status": "ipv4_connected",
+                  "network_type": "5G",
+                  "network_signalbar": "5",
+                  "flux_realtime_rx_thrpt": 1250000,
+                  "flux_realtime_tx_thrpt": 250000,
+                  "station_list": [
+                    {"mac_addr": "aa:bb:cc:dd:ee:99", "hostname": "MyLaptop", "ip_addr": "192.168.0.88"}
+                  ]
+                }"#
+                .to_string(),
+            ));
+        }
+        Ok((200, "{}".to_string()))
+    });
+
+    let fresh_calls = Arc::new(Mutex::new(0usize));
+    let fc = fresh_calls.clone();
+    let route_monitor = GatewayRouteMonitor::new(
+        Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+        Some(Arc::new(|ip| ip == "192.168.0.1")),
+    )
+    .with_local_identity_override(Arc::new(|| {
+        LocalNetworkIdentity::new(HashSet::new(), HashSet::new())
+    }))
+    .with_fresh_local_identity_override(Arc::new(move || {
+        *fc.lock().unwrap() += 1;
+        // Live MAC matches the target device so self-block guard MUST trigger!
+        LocalNetworkIdentity::new(
+            HashSet::new(),
+            HashSet::from(["aa:bb:cc:dd:ee:99".to_string()]),
+        )
+    }));
+
+    let client = RouterClient::new(Arc::new(transport), creds.clone(), 1_000_000);
+    let ledger = TrafficLedgerStore::with_defaults(prefs.clone());
+    let vm = MiFiViewModel::new(
+        prefs.clone(),
+        creds,
+        client,
+        ledger,
+        MiFiViewModelOptions {
+            route_monitor: route_monitor.clone(),
+            ..MiFiViewModelOptions::default()
+        },
+    );
+    vm.start_monitoring();
+    vm.popover_did_open();
+    vm.refresh_now().await;
+
+    // 1. Trigger OS callbacks from a plain non-Tokio OS thread — must NEVER panic.
+    let rm_thread = route_monitor.clone();
+    std::thread::spawn(move || {
+        rm_thread.trigger_network_change();
+        rm_thread.trigger_will_sleep();
+        rm_thread.trigger_sleep_or_wake();
+    })
+    .join()
+    .expect("non-Tokio OS thread invoking route_monitor callbacks must not panic");
+
+    // 2. block_device must query fresh_local_identity (uncached) and refuse self-block.
+    let dev = ConnectedDevice::new(
+        "aa:bb:cc:dd:ee:99",
+        "AA:BB:CC:DD:EE:99",
+        "aa:bb:cc:dd:ee:99",
+        "MyLaptop",
+        "192.168.0.88",
+        false,
+    );
+    let blocked = vm.block_device(&dev).await;
+    assert!(!blocked, "live fresh MAC match must prevent self-block");
+    assert!(*fresh_calls.lock().unwrap() >= 1);
+
+    // 3. CACHED_SNAPSHOT persisted to prefs strips volatile download/upload speed fields.
+    if let Some(raw_cached) = prefs.get_bytes("com.mifibar.cache.lastSnapshot") {
+        let cached: OverviewSnapshot = serde_json::from_slice(&raw_cached).unwrap();
+        assert_eq!(cached.download_mbps, None);
+        assert_eq!(cached.upload_mbps, None);
+    }
+
+    // 4. export_view_state_snapshot parity & set_sms_draft fires once (0 when unchanged).
+    let notify_count = Arc::new(Mutex::new(0usize));
+    let nc = notify_count.clone();
+    vm.set_on_state_changed(Some(Arc::new(move || {
+        *nc.lock().unwrap() += 1;
+    })));
+    vm.set_sms_draft("10001".to_string(), "hello");
+    assert_eq!(*notify_count.lock().unwrap(), 1);
+    vm.set_sms_draft("10001".to_string(), "hello");
+    assert_eq!(
+        *notify_count.lock().unwrap(),
+        1,
+        "identical sms draft must not re-fire state_changed"
+    );
+
+    let exported = vm.export_view_state_snapshot();
+    assert_eq!(exported.sms_draft_recipient, "10001");
+    assert_eq!(exported.sms_draft_body, "hello");
+    assert_eq!(exported.gateway_ip, vm.gateway_ip());
+    assert_eq!(vm.signal_bars_4(), 4);
+}
+
+
+// ============================================================================
+// 47. Ledger ICCID migration: stale fallback guard & cross-midnight day_bytes preservation
+// ============================================================================
+#[test]
+fn ledger_iccid_migration_guards_stale_fallback_and_preserves_midnight_delta() {
+    let tz = CivilTimeZone::utc_plus_hours(8);
+
+    // 1. Stale fallback slot (previous_card_key != fallback_slot_key) must NOT inflate ICCID usage.
+    let prefs1 = Arc::new(InMemoryPreferencesStore::new());
+    let t_day = tz.make_time(2026, 12, 6, 12, 0, 0).unwrap();
+    let seed_store =
+        TrafficLedgerStore::new(prefs1.clone(), TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+    seed_store.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860099998888777766",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB),
+        Some(0),
+        Some(400),
+        SimSlotScheme::SinglePhysical,
+        t_day - Duration::from_secs(60),
+    );
+    // Inject a stale fallback record whose lastRawBytes < existing.lastRawBytes while lastObservedCardKey stays iccid.
+    let fb_key = TrafficLedgerStore::fallback_slot_key(
+        SimCardOption::Sim1,
+        SimSlotScheme::SinglePhysical,
+    );
+    let mut persisted: Value =
+        serde_json::from_slice(&prefs1.get_bytes(TrafficLedgerStore::DEFAULT_STORAGE_KEY).unwrap())
+            .unwrap();
+    let mut stale_rec = persisted["records"]["iccid:89860099998888777766"].clone();
+    stale_rec["cardKey"] = Value::String(fb_key.clone());
+    stale_rec["usedBytes"] = Value::from(400 * 1024 * 1024u64);
+    stale_rec["monthlyUsedBytes"] = Value::from(400 * 1024 * 1024u64);
+    stale_rec["dailyUsedBytes"] = Value::from(400 * 1024 * 1024u64);
+    stale_rec["lastRawBytes"] = Value::from(512 * 1024 * 1024u64);
+    persisted["records"][&fb_key] = stale_rec;
+    prefs1.set_bytes(
+        TrafficLedgerStore::DEFAULT_STORAGE_KEY,
+        &serde_json::to_vec(&persisted).unwrap(),
+    );
+
+    let store1 = TrafficLedgerStore::new(prefs1, TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+    store1.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860099998888777766",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB + 200 * 1024 * 1024),
+        Some(0),
+        Some(500),
+        SimSlotScheme::SinglePhysical,
+        t_day,
+    );
+    let s1 = store1.summary(
+        Some(SimCardOption::Sim1),
+        SimSlotScheme::SinglePhysical,
+        None,
+        t_day,
+    );
+    // Must be ~2.195 GiB (2.0 + 0.195), NOT ~2.586 GiB (which would mean stale 400 MiB was merged).
+    assert!(
+        (s1.used_gb - 2.1953).abs() < 0.02,
+        "stale fallback slot must not be merged when previous_card_key != fallback_slot_key, got {} GB",
+        s1.used_gb
+    );
+
+    // 2. Cross-midnight usage during temporary empty ICCID preserves day_bytes without double counting.
+    let prefs2 = Arc::new(InMemoryPreferencesStore::new());
+    let store2 = TrafficLedgerStore::new(prefs2, TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+    let t_2355 = tz.make_time(2026, 12, 6, 23, 55, 0).unwrap();
+    let t_2358 = tz.make_time(2026, 12, 6, 23, 58, 0).unwrap();
+    let t_0001 = tz.make_time(2026, 12, 7, 0, 1, 0).unwrap();
+    let t_0005 = tz.make_time(2026, 12, 7, 0, 5, 0).unwrap();
+    let t_0010 = tz.make_time(2026, 12, 7, 0, 10, 0).unwrap();
+
+    // Seed ICCID at 2.0 GiB on Dec 6 23:55.
+    store2.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860077776666555544",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB),
+        Some(0),
+        Some(1000),
+        SimSlotScheme::SinglePhysical,
+        t_2355,
+    );
+    // ICCID temporarily absent at 23:58 -> fallback slot anchors at 2.0 GiB.
+    store2.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB),
+        Some(0),
+        Some(1180),
+        SimSlotScheme::SinglePhysical,
+        t_2358,
+    );
+    // Post-midnight anchor sample while ICCID still absent (00:01) settles Dec 7 day boundary.
+    store2.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB),
+        Some(0),
+        Some(1360),
+        SimSlotScheme::SinglePhysical,
+        t_0001,
+    );
+    // Still absent at Dec 7 00:05 -> grows by +0.3 GiB purely inside Dec 7.
+    store2.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB + 307 * 1024 * 1024),
+        Some(0),
+        Some(1600),
+        SimSlotScheme::SinglePhysical,
+        t_0005,
+    );
+    // ICCID returns at Dec 7 00:10 at +0.1 GiB further (total 2.4 GiB raw).
+    store2.ingest_reading(
+        Some(SimCardOption::Sim1),
+        "89860077776666555544",
+        "modem_init_complete",
+        false,
+        Some(2 * GIB + 410 * 1024 * 1024),
+        Some(0),
+        Some(1900),
+        SimSlotScheme::SinglePhysical,
+        t_0010,
+    );
+    let s2 = store2.summary(
+        Some(SimCardOption::Sim1),
+        SimSlotScheme::SinglePhysical,
+        None,
+        t_0010,
+    );
+    // Today (Dec 7) must credit ~0.40 GiB (0.30 during absence + 0.10 after return), not just 0.10!
+    assert!(
+        (s2.daily_used_gb - 0.400).abs() < 0.02,
+        "cross-midnight fallback day_bytes must be preserved, got {} GB",
+        s2.daily_used_gb
+    );
+    // Cycle total must be ~2.40 GiB (no double counting).
+    assert!(
+        (s2.used_gb - 2.400).abs() < 0.02,
+        "cross-midnight cycle total must not double-count, got {} GB",
+        s2.used_gb
+    );
+}
+
+// ============================================================================
+// 48. Pre-terminate write-lock guard on update, underscore band tokens & CR SMS normalization
+// ============================================================================
+#[tokio::test]
+async fn update_pre_terminate_write_lock_guard_band_underscore_and_cr_normalization() {
+    // 1. Underscore 5G band prefixes normalize identically to hyphenated ones.
+    assert_eq!(
+        TelemetryParser::normalize_band_token("NR5G_NSA 78", "N").as_deref(),
+        Some("N78")
+    );
+    assert_eq!(
+        TelemetryParser::normalize_band_token("NR5G_SA 41", "N").as_deref(),
+        Some("N41")
+    );
+    assert_eq!(
+        TelemetryParser::normalize_band_token("5G_NSA 78", "N").as_deref(),
+        Some("N78")
+    );
+    assert_eq!(
+        TelemetryParser::normalize_band_token("5G_SA 28", "N").as_deref(),
+        Some("N28")
+    );
+
+    // 2. Standalone CR ('\r') normalizes to '\n' consistently with CRLF.
+    assert_eq!(
+        SmsComposerHelper::normalize_newlines("a\rb\r\nc\nd"),
+        "a\nb\nc\nd"
+    );
+    assert_eq!(
+        SmsComposerHelper::counter_info("a\rb\r\nc").code_units,
+        5
+    );
+
+    // 3. ViewModel install_available_update re-checks !is_write_locked() after download+verify
+    //    and refuses to launch installer / terminate if a router write started mid-download.
+    let mut payload = b"MZ".to_vec();
+    payload.extend_from_slice(&[0x90u8; 128]);
+    let actual_sha = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&payload);
+        format!("{:x}", h.finalize())
+    };
+
+    #[derive(Clone)]
+    struct MidWriteTransport {
+        payload: Vec<u8>,
+        sha: String,
+        on_download: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl UpdaterHttpTransport for MidWriteTransport {
+        async fn get_data(
+            &self,
+            _url: &str,
+            _accept: Option<&str>,
+        ) -> Result<UpdaterHttpResponse, AppUpdateError> {
+            Ok(UpdaterHttpResponse {
+                status_code: 200,
+                body: format!(
+                    r#"{{
+                      "tag_name": "v1.9.0",
+                      "prerelease": false,
+                      "release_notes": "guard test",
+                      "html_url": "https://example.com/r",
+                      "download_url": "https://example.com/setup.exe",
+                      "sha256": "{}",
+                      "size": {}
+                    }}"#,
+                    self.sha,
+                    self.payload.len()
+                )
+                .into_bytes(),
+            })
+        }
+
+        async fn download_file(
+            &self,
+            _url: &str,
+            destination: &Path,
+            on_progress: &(dyn Fn(f64) + Send + Sync),
+        ) -> Result<u16, AppUpdateError> {
+            on_progress(0.5);
+            // Simulate a router write lock becoming active while the download is in progress.
+            (self.on_download)();
+            std::fs::write(destination, &self.payload)
+                .map_err(|e| AppUpdateError::NetworkFailed(e.to_string()))?;
+            on_progress(1.0);
+            Ok(200)
+        }
+    }
+
+    #[derive(Default)]
+    struct GuardEnv {
+        launched: Mutex<bool>,
+        terminated: Mutex<bool>,
+    }
+    impl UpdateEnvironmentProviding for GuardEnv {
+        fn current_version(&self) -> &str {
+            "1.1.1"
+        }
+        fn current_app_id(&self) -> &str {
+            "com.mifibar.app"
+        }
+        fn current_install_path(&self) -> PathBuf {
+            PathBuf::from("C:\\MiFiBar\\MiFiBar.exe")
+        }
+        fn can_update_in_place(&self) -> bool {
+            true
+        }
+        fn launch_detached_installer_and_relaunch(
+            &self,
+            _staged: &Path,
+            _target: &Path,
+            _dir: &Path,
+        ) -> Result<(), AppUpdateError> {
+            *self.launched.lock().unwrap() = true;
+            Ok(())
+        }
+        fn terminate_current_app(&self) {
+            *self.terminated.lock().unwrap() = true;
+        }
+    }
+
+    let vm_slot: Arc<Mutex<Option<MiFiViewModel>>> = Arc::new(Mutex::new(None));
+    let vm_slot_cb = vm_slot.clone();
+    let transport = Arc::new(MidWriteTransport {
+        payload,
+        sha: actual_sha,
+        on_download: Arc::new(move || {
+            if let Some(vm) = vm_slot_cb.lock().unwrap().as_ref() {
+                vm.set_is_write_busy(true);
+            }
+        }),
+    });
+    let env = Arc::new(GuardEnv::default());
+    let updater = AppUpdater::new(
+        vec![Arc::new(StaticManifestUpdateSource::new(
+            "CNB",
+            "https://example.com/latest.json",
+            None,
+        ))],
+        Some(transport),
+        Arc::new(WindowsPePackageVerifier),
+        env.clone(),
+    );
+    let prefs = Arc::new(InMemoryPreferencesStore::new());
+    let creds = Arc::new(InMemoryCredentialStore::new());
+    let client = RouterClient::new(Arc::new(MockTransport::new()), creds.clone(), 1_000_000);
+    let ledger = TrafficLedgerStore::with_defaults(prefs.clone());
+    let vm = MiFiViewModel::new(
+        prefs,
+        creds,
+        client,
+        ledger,
+        MiFiViewModelOptions {
+            app_updater: updater,
+            ..MiFiViewModelOptions::default()
+        },
+    );
+    *vm_slot.lock().unwrap() = Some(vm.clone());
+
+    vm.check_for_updates().await;
+    assert!(matches!(vm.update_state(), AppUpdateState::Available(_)));
+
+    vm.install_available_update().await;
+    assert!(
+        !*env.launched.lock().unwrap() && !*env.terminated.lock().unwrap(),
+        "must not launch installer or terminate while a router write lock became active mid-download"
+    );
+    match vm.update_state() {
+        AppUpdateState::Failed {
+            message,
+            fallback_release,
+        } => {
+            assert!(message.contains("正在执行随身 Wi-Fi 操作"));
+            assert!(fallback_release.is_some());
+        }
+        other => panic!("expected WriteOperationInProgress failure, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 49. WindowsArm64 updater prefers arm64 installer, falls back to x64/generic .exe, rejects macOS
+// ============================================================================
+#[tokio::test]
+async fn windows_arm64_updater_prefers_arm64_and_falls_back_to_x64_without_matching_macos() {
+    struct StaticJsonTransport {
+        body: String,
+    }
+
+    #[async_trait]
+    impl UpdaterHttpTransport for StaticJsonTransport {
+        async fn get_data(
+            &self,
+            _url: &str,
+            _accept: Option<&str>,
+        ) -> Result<UpdaterHttpResponse, AppUpdateError> {
+            Ok(UpdaterHttpResponse {
+                status_code: 200,
+                body: self.body.as_bytes().to_vec(),
+            })
+        }
+
+        async fn download_file(
+            &self,
+            _url: &str,
+            _destination_path: &Path,
+            _on_progress: &(dyn Fn(f64) + Send + Sync),
+        ) -> Result<u16, AppUpdateError> {
+            Ok(200)
+        }
+    }
+
+    let arm_source = GitHubReleaseSource::with_platform(
+        "xxooioo",
+        "MiFiBar",
+        "GitHub",
+        UpdaterPlatform::WindowsArm64,
+    );
+    let x64_source = GitHubReleaseSource::with_platform(
+        "xxooioo",
+        "MiFiBar",
+        "GitHub",
+        UpdaterPlatform::WindowsX64,
+    );
+
+    // 1. Both arm64 and x64 installers present -> WindowsArm64 prefers arm64 + arm64 sha256;
+    //    WindowsX64 stays strictly on x64 + x64 sha256.
+    let both_arch_json = r#"{
+      "tag_name": "v1.2.2",
+      "body": "Dual-arch Windows release",
+      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.2",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "MiFiBar-macOS-universal.zip", "size": 5000, "browser_download_url": "https://example.com/mac.zip"},
+        {"name": "MiFiBar-Windows-x64-setup.exe", "size": 4000, "browser_download_url": "https://example.com/win-x64.exe"},
+        {"name": "MiFiBar-Windows-x64-setup.exe.sha256", "size": 64, "browser_download_url": "https://example.com/win-x64.exe.sha256"},
+        {"name": "MiFiBar-Windows-arm64-setup.exe", "size": 4100, "browser_download_url": "https://example.com/win-arm64.exe"},
+        {"name": "MiFiBar-Windows-arm64-setup.exe.sha256", "size": 64, "browser_download_url": "https://example.com/win-arm64.exe.sha256"}
+      ]
+    }"#;
+    let both_transport = StaticJsonTransport {
+        body: both_arch_json.to_string(),
+    };
+    let arm_prefer = arm_source
+        .fetch_latest_release(&both_transport, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        arm_prefer.download_urls,
+        vec!["https://example.com/win-arm64.exe".to_string()]
+    );
+    assert_eq!(
+        arm_prefer.sha256_download_urls,
+        vec!["https://example.com/win-arm64.exe.sha256".to_string()]
+    );
+    let x64_prefer = x64_source
+        .fetch_latest_release(&both_transport, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        x64_prefer.download_urls,
+        vec!["https://example.com/win-x64.exe".to_string()]
+    );
+    assert_eq!(
+        x64_prefer.sha256_download_urls,
+        vec!["https://example.com/win-x64.exe.sha256".to_string()]
+    );
+
+    // 2. Single x64 Windows installer (production layout) -> WindowsArm64 falls back smoothly
+    //    to MiFiBar-Windows-x64-setup.exe and pairs with its x64 .sha256 sidecar.
+    let single_x64_json = r#"{
+      "tag_name": "v1.2.3",
+      "body": "Single Windows x64 installer compatible with Win11 ARM64",
+      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.3",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "MiFiBar-macOS-universal.zip", "size": 5000, "browser_download_url": "https://example.com/mac.zip"},
+        {"name": "MiFiBar-macOS-universal.zip.sha256", "size": 64, "browser_download_url": "https://example.com/mac.zip.sha256"},
+        {"name": "MiFiBar-Windows-x64-setup.exe", "size": 4200, "browser_download_url": "https://example.com/MiFiBar-Windows-x64-setup.exe"},
+        {"name": "MiFiBar-Windows-x64-setup.exe.sha256", "size": 64, "browser_download_url": "https://example.com/MiFiBar-Windows-x64-setup.exe.sha256"}
+      ]
+    }"#;
+    let arm_fallback = arm_source
+        .fetch_latest_release(
+            &StaticJsonTransport {
+                body: single_x64_json.to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(arm_fallback.version, "1.2.3");
+    assert_eq!(
+        arm_fallback.download_urls,
+        vec!["https://example.com/MiFiBar-Windows-x64-setup.exe".to_string()]
+    );
+    assert_eq!(
+        arm_fallback.sha256_download_urls,
+        vec!["https://example.com/MiFiBar-Windows-x64-setup.exe.sha256".to_string()]
+    );
+
+    // 3. Generic Windows .exe + non-exact Windows .sha256 -> WindowsArm64 falls back cleanly.
+    let generic_exe_json = r#"{
+      "tag_name": "v1.2.4",
+      "body": "Generic Windows installer",
+      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.4",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "MiFiBar-macOS-universal.zip", "size": 5000, "browser_download_url": "https://example.com/mac.zip"},
+        {"name": "MiFiBar-setup.exe", "size": 4300, "browser_download_url": "https://example.com/MiFiBar-setup.exe"},
+        {"name": "windows-installer.sha256", "size": 64, "browser_download_url": "https://example.com/windows-installer.sha256"}
+      ]
+    }"#;
+    let arm_generic = arm_source
+        .fetch_latest_release(
+            &StaticJsonTransport {
+                body: generic_exe_json.to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        arm_generic.download_urls,
+        vec!["https://example.com/MiFiBar-setup.exe".to_string()]
+    );
+    assert_eq!(
+        arm_generic.sha256_download_urls,
+        vec!["https://example.com/windows-installer.sha256".to_string()]
+    );
+
+    // 4. macOS-only release -> WindowsArm64 strictly rejects .zip/.dmg.
+    let macos_only_json = r#"{
+      "tag_name": "v1.2.5",
+      "body": "macOS only",
+      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.5",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "MiFiBar-macOS-universal.zip", "size": 5000, "browser_download_url": "https://example.com/mac.zip"},
+        {"name": "MiFiBar-macOS-universal.dmg", "size": 5100, "browser_download_url": "https://example.com/mac.dmg"},
+        {"name": "MiFiBar-macOS-universal.zip.sha256", "size": 64, "browser_download_url": "https://example.com/mac.zip.sha256"}
+      ]
+    }"#;
+    let mac_err = arm_source
+        .fetch_latest_release(
+            &StaticJsonTransport {
+                body: macos_only_json.to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mac_err,
+        AppUpdateError::MissingDownloadAssetAtVersion("1.2.5".to_string())
+    );
+
+    // 5. ARM64-only release -> WindowsX64 still strictly rejects arm64-only .exe.
+    let arm_only_json = r#"{
+      "tag_name": "v1.2.6",
+      "body": "ARM64 only",
+      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.6",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {"name": "MiFiBar-Windows-arm64-setup.exe", "size": 4100, "browser_download_url": "https://example.com/win-arm64.exe"},
+        {"name": "MiFiBar-Windows-arm64-setup.exe.sha256", "size": 64, "browser_download_url": "https://example.com/win-arm64.exe.sha256"}
+      ]
+    }"#;
+    let x64_err = x64_source
+        .fetch_latest_release(
+            &StaticJsonTransport {
+                body: arm_only_json.to_string(),
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        x64_err,
+        AppUpdateError::MissingDownloadAssetAtVersion("1.2.6".to_string())
+    );
+}
+
+// ============================================================================
+// 50. Open-panel disk-write coalescing for TrafficLedgerStore & CACHED_SNAPSHOT
+// ============================================================================
+#[tokio::test]
+async fn open_panel_disk_write_coalescing_for_ledger_and_cached_snapshot() {
+    use std::collections::HashMap;
+
+    #[derive(Clone, Default)]
+    struct CountingPreferencesStore {
+        inner: InMemoryPreferencesStore,
+        write_counts: Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    impl CountingPreferencesStore {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn writes_for(&self, key: &str) -> usize {
+            self.write_counts
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn record(&self, key: &str) {
+            *self
+                .write_counts
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    impl PreferencesStore for CountingPreferencesStore {
+        fn has_key(&self, key: &str) -> bool {
+            self.inner.has_key(key)
+        }
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.inner.get_string(key)
+        }
+        fn set_string(&self, key: &str, value: &str) {
+            self.record(key);
+            self.inner.set_string(key, value);
+        }
+        fn get_bool(&self, key: &str) -> Option<bool> {
+            self.inner.get_bool(key)
+        }
+        fn set_bool(&self, key: &str, value: bool) {
+            self.record(key);
+            self.inner.set_bool(key, value);
+        }
+        fn get_f64(&self, key: &str) -> Option<f64> {
+            self.inner.get_f64(key)
+        }
+        fn set_f64(&self, key: &str, value: f64) {
+            self.record(key);
+            self.inner.set_f64(key, value);
+        }
+        fn get_string_array(&self, key: &str) -> Option<Vec<String>> {
+            self.inner.get_string_array(key)
+        }
+        fn set_string_array(&self, key: &str, value: &[String]) {
+            self.record(key);
+            self.inner.set_string_array(key, value);
+        }
+        fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
+            self.inner.get_bytes(key)
+        }
+        fn set_bytes(&self, key: &str, value: &[u8]) {
+            self.record(key);
+            self.inner.set_bytes(key, value);
+        }
+        fn remove(&self, key: &str) {
+            self.record(key);
+            self.inner.remove(key);
+        }
+    }
+
+    let tz = CivilTimeZone::utc_plus_hours(8);
+    let scheme = SimSlotScheme::F50ProDualPhysicalAndEsim;
+    let t0 = tz.make_time(2026, 6, 10, 12, 0, 0).unwrap();
+
+    // --- Part A: TrafficLedgerStore idle coalescing & immediate flush triggers ---
+    {
+        let prefs = Arc::new(CountingPreferencesStore::new());
+        let store = TrafficLedgerStore::new(prefs.clone(), TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+        let key = TrafficLedgerStore::DEFAULT_STORAGE_KEY;
+
+        // First reading creates record -> persists immediately.
+        store.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860300000000000001",
+            "modem_init_complete",
+            false,
+            Some(10 * GIB),
+            Some(0),
+            Some(3600),
+            scheme,
+            t0,
+        );
+        assert_eq!(prefs.writes_for(key), 1);
+        assert!(!store.has_pending_coalesced_write());
+
+        // Idle polls (delta == 0, only monthly_time & last_sample_at advancing) within 60s coalesce with 0 writes.
+        for step in 1..=4 {
+            let t = t0 + Duration::from_millis(2500 * step);
+            store.ingest_reading(
+                Some(SimCardOption::Sim2),
+                "89860300000000000001",
+                "modem_init_complete",
+                false,
+                Some(10 * GIB),
+                Some(0),
+                Some(3600 + step * 3),
+                scheme,
+                t,
+            );
+            assert_eq!(
+                prefs.writes_for(key),
+                1,
+                "idle delta==0 poll #{step} must not write within 60s"
+            );
+            assert!(store.has_pending_coalesced_write());
+        }
+
+        // Explicit flush persists once and clears dirty flag.
+        let t_flush = t0 + Duration::from_secs(12);
+        store.flush_if_needed(t_flush);
+        assert_eq!(prefs.writes_for(key), 2);
+        assert!(!store.has_pending_coalesced_write());
+        store.flush_if_needed(t_flush);
+        assert_eq!(prefs.writes_for(key), 2, "second flush must be a no-op");
+
+        // Idle poll >= 60s after last flush auto-persists.
+        let t_auto = t_flush + Duration::from_secs(61);
+        store.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860300000000000001",
+            "modem_init_complete",
+            false,
+            Some(10 * GIB),
+            Some(0),
+            Some(3700),
+            scheme,
+            t_auto,
+        );
+        assert_eq!(prefs.writes_for(key), 3);
+        assert!(!store.has_pending_coalesced_write());
+
+        // Byte delta > 0 persists immediately.
+        let t_delta = t_auto + Duration::from_secs(3);
+        store.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860300000000000001",
+            "modem_init_complete",
+            false,
+            Some(10 * GIB + 1_048_576),
+            Some(0),
+            Some(3703),
+            scheme,
+            t_delta,
+        );
+        assert_eq!(prefs.writes_for(key), 4);
+        assert!(!store.has_pending_coalesced_write());
+
+        // Counter drop (pending_drop_count 0 -> 1) persists immediately.
+        let t_drop = t_delta + Duration::from_secs(3);
+        store.ingest_reading(
+            Some(SimCardOption::Sim2),
+            "89860300000000000001",
+            "modem_init_complete",
+            false,
+            Some(500_000),
+            Some(0),
+            Some(10),
+            scheme,
+            t_drop,
+        );
+        assert_eq!(prefs.writes_for(key), 5);
+        assert!(!store.has_pending_coalesced_write());
+
+        // Manual quota / calibrate / reset persist immediately.
+        store.save_quota(SimCardOption::Sim2, scheme, 200.0, 5, t_drop);
+        assert_eq!(prefs.writes_for(key), 6);
+        store.calibrate_usage(SimCardOption::Sim2, scheme, 12.0, Some(500_000), true, t_drop);
+        assert_eq!(prefs.writes_for(key), 7);
+        store.reset_usage(SimCardOption::Sim2, scheme, Some(500_000), true, t_drop);
+        assert_eq!(prefs.writes_for(key), 8);
+    }
+
+    // --- Part B: MiFiViewModel CACHED_SNAPSHOT + ledger steady-state coalescing & flush hooks ---
+    {
+        let prefs = Arc::new(CountingPreferencesStore::new());
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let transport = Arc::new(MockTransport::new());
+        let clock = Arc::new(Mutex::new(t0));
+        let clock_for_vm = clock.clone();
+
+        #[derive(Clone)]
+        struct DynamicRadioState {
+            rsrp: i32,
+            cpu_temp: i32,
+            monthly_time: u64,
+            rx_thrpt: u64,
+            firmware: String,
+            network_type: String,
+        }
+
+        let radio = Arc::new(Mutex::new(DynamicRadioState {
+            rsrp: -90,
+            cpu_temp: 40,
+            monthly_time: 70_000,
+            rx_thrpt: 1_200_000,
+            firmware: "F50ProV1.0.0B28".to_string(),
+            network_type: "5G".to_string(),
+        }));
+        let radio_for_handler = radio.clone();
+
+        transport.set_handler(move |_req| {
+            let st = radio_for_handler.lock().unwrap().clone();
+            let json = format!(
+                r#"{{
+                  "model_name": "MU3356",
+                  "cr_version": "MU3356V1.0.0B28",
+                  "wa_inner_version": "{fw}",
+                  "hardware_version": "F50ProHW1.0",
+                  "is_support_psim": "1",
+                  "is_support_esim_ct": "1",
+                  "is_support_esim_cu": "1",
+                  "sim_slot": "12",
+                  "sim_iccid": "89860300000000000001",
+                  "mc_modem_main_state": "modem_init_complete",
+                  "ppp_status": "ppp_connected",
+                  "network_type": "{net}",
+                  "network_provider_fullname": "中国电信",
+                  "network_signalbar": "4",
+                  "network_information": {{
+                    "nr_rsrp": "{rsrp}",
+                    "Nr_snr": "18",
+                    "nr_rsrq": "-10",
+                    "Nr_bands": "78",
+                    "Nr_band_widths": "100000",
+                    "Nr_pci": "120"
+                  }},
+                  "cpu_temperature": "{temp}",
+                  "flux_monthly_rx_bytes": 1000000000,
+                  "flux_monthly_tx_bytes": 200000000,
+                  "flux_monthly_time": {mtime},
+                  "flux_realtime_rx_thrpt": {thrpt},
+                  "flux_realtime_tx_thrpt": 100000,
+                  "sms_unread_num": 0,
+                  "station_list": []
+                }}"#,
+                fw = st.firmware,
+                net = st.network_type,
+                rsrp = st.rsrp,
+                temp = st.cpu_temp,
+                mtime = st.monthly_time,
+                thrpt = st.rx_thrpt,
+            );
+            Ok((200, json))
+        });
+
+        let client = RouterClient::new(transport, creds.clone(), 50_000);
+        let ledger =
+            TrafficLedgerStore::new(prefs.clone(), TrafficLedgerStore::DEFAULT_STORAGE_KEY, tz);
+        let route_monitor = GatewayRouteMonitor::new(
+            Some(Arc::new(|| vec!["192.168.0.1".to_string()])),
+            Some(Arc::new(|ip: &str| ip == "192.168.0.1")),
+        );
+
+        let vm = MiFiViewModel::new(
+            prefs.clone(),
+            creds,
+            client,
+            ledger.clone(),
+            MiFiViewModelOptions {
+                route_monitor: route_monitor.clone(),
+                now_provider: Arc::new(move || *clock_for_vm.lock().unwrap()),
+                ..MiFiViewModelOptions::default()
+            },
+        );
+        vm.start_monitoring();
+
+        // Open popover -> Poll 0 persists initial snapshot & ledger once.
+        vm.popover_did_open();
+        vm.refresh_now().await;
+        assert!(vm.is_online());
+        assert_eq!(prefs.writes_for(pref_keys::CACHED_SNAPSHOT), 1);
+        assert_eq!(prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY), 1);
+        assert_eq!(vm.snapshot().unwrap().rsrp, Some(-90.0));
+
+        // 4 steady-state polls over 10s with volatile RSRP, temp, throughput & session time changes:
+        // live UI state updates, but disk writes remain 0!
+        for step in 1..=4 {
+            *clock.lock().unwrap() = t0 + Duration::from_millis(2500 * step);
+            {
+                let mut r = radio.lock().unwrap();
+                r.rsrp = -90 + (step as i32) * 2;
+                r.cpu_temp = 40 + (step as i32);
+                r.monthly_time = 70_000 + step * 3;
+                r.rx_thrpt = 1_200_000 + step * 500_000;
+            }
+            vm.refresh_now().await;
+            assert_eq!(vm.snapshot().unwrap().rsrp, Some((-90 + (step as i32) * 2) as f64));
+            assert_eq!(
+                prefs.writes_for(pref_keys::CACHED_SNAPSHOT),
+                1,
+                "volatile-only poll #{step} must not rewrite CACHED_SNAPSHOT within 60s"
+            );
+            assert_eq!(
+                prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY),
+                1,
+                "idle delta==0 poll #{step} must not rewrite traffic ledger within 60s"
+            );
+        }
+
+        // At +61s, both CACHED_SNAPSHOT and idle ledger flush automatically once.
+        *clock.lock().unwrap() = t0 + Duration::from_secs(61);
+        {
+            let mut r = radio.lock().unwrap();
+            r.rsrp = -78;
+            r.monthly_time = 70_061;
+        }
+        vm.refresh_now().await;
+        assert_eq!(prefs.writes_for(pref_keys::CACHED_SNAPSHOT), 2);
+        assert_eq!(prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY), 2);
+
+        // Next volatile poll (+64s) coalesces again -> popover_did_close() flushes immediately.
+        *clock.lock().unwrap() = t0 + Duration::from_secs(64);
+        {
+            let mut r = radio.lock().unwrap();
+            r.rsrp = -74;
+            r.monthly_time = 70_064;
+        }
+        vm.refresh_now().await;
+        assert_eq!(prefs.writes_for(pref_keys::CACHED_SNAPSHOT), 2);
+        assert_eq!(prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY), 2);
+
+        vm.popover_did_close();
+        assert_eq!(prefs.writes_for(pref_keys::CACHED_SNAPSHOT), 3);
+        assert_eq!(prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY), 3);
+        let flushed_snap: OverviewSnapshot =
+            serde_json::from_slice(&prefs.get_bytes(pref_keys::CACHED_SNAPSHOT).unwrap()).unwrap();
+        assert_eq!(flushed_snap.rsrp, Some(-74.0));
+        assert_eq!(flushed_snap.download_mbps, None);
+        assert_eq!(flushed_snap.upload_mbps, None);
+
+        // Re-open, produce another volatile-only change (+67s), then trigger_will_sleep() flushes synchronously.
+        *clock.lock().unwrap() = t0 + Duration::from_secs(67);
+        {
+            let mut r = radio.lock().unwrap();
+            r.rsrp = -71;
+            r.monthly_time = 70_067;
+        }
+        vm.popover_did_open();
+        vm.refresh_now().await;
+        assert_eq!(vm.snapshot().and_then(|s| s.rsrp), Some(-71.0));
+        assert_eq!(prefs.writes_for(pref_keys::CACHED_SNAPSHOT), 3);
+        assert_eq!(prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY), 3);
+
+        route_monitor.trigger_will_sleep();
+        assert_eq!(
+            prefs.writes_for(pref_keys::CACHED_SNAPSHOT),
+            4,
+            "will_sleep must synchronously flush pending CACHED_SNAPSHOT"
+        );
+        assert_eq!(
+            prefs.writes_for(TrafficLedgerStore::DEFAULT_STORAGE_KEY),
+            4,
+            "will_sleep must synchronously flush pending idle ledger"
+        );
+
+        // Core metadata change (e.g. firmware / network_badge) persists immediately without waiting 60s.
+        *clock.lock().unwrap() = t0 + Duration::from_secs(70);
+        {
+            let mut r = radio.lock().unwrap();
+            r.firmware = "F50ProV1.0.0B29".to_string();
+            r.network_type = "LTE".to_string();
+            r.monthly_time = 70_070;
+        }
+        vm.refresh_now().await;
+        assert_eq!(
+            prefs.writes_for(pref_keys::CACHED_SNAPSHOT),
+            5,
+            "core metadata change must persist CACHED_SNAPSHOT immediately"
+        );
+        let updated_snap: OverviewSnapshot =
+            serde_json::from_slice(&prefs.get_bytes(pref_keys::CACHED_SNAPSHOT).unwrap()).unwrap();
+        assert_eq!(updated_snap.firmware_version, "F50ProV1.0.0B29");
+        assert_eq!(updated_snap.network_badge, "4G LTE");
+
+        vm.popover_did_close();
+    }
+}
+
+// ============================================================================
+// 51. F40 verify_gateway_and_optional_auth skips stale saved password when explicit_password is provided
+// ============================================================================
+#[tokio::test]
+async fn f40_verify_gateway_explicit_password_skips_stale_saved_password_probe() {
+    let old_secret = mock_input("f40_stale_old");
+    let new_secret = mock_input("f40_fresh_new");
+    let ld_nonce = "F40_LD_LAST_ATTEMPT";
+    let expected_new_digest = ZteCrypto::login_password_digest(&new_secret, ld_nonce);
+
+    #[derive(Default)]
+    struct F40StaleState {
+        login_digests: Vec<String>,
+        remaining_attempts: i32,
+        lock_seconds: i32,
+        active_zsidn: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct F40StaleCredTransport {
+        ld_nonce: String,
+        expected_new_digest: String,
+        state: Arc<Mutex<F40StaleState>>,
+    }
+
+    #[async_trait]
+    impl RouterHttpTransport for F40StaleCredTransport {
+        async fn send(
+            &self,
+            request: RouterHttpRequest,
+            _is_write: bool,
+        ) -> Result<RouterHttpResponse, RouterTransportError> {
+            let q = request.query();
+            let cookie = request.header("Cookie").map(|s| s.to_string());
+
+            if request.method == "POST" {
+                let body = request.body_str();
+                if body.contains("goformId=LOGIN") {
+                    let posted_digest = body
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("password="))
+                        .unwrap_or("")
+                        .to_string();
+                    let mut g = self.state.lock().unwrap();
+                    g.login_digests.push(posted_digest.clone());
+                    if posted_digest == self.expected_new_digest && g.lock_seconds == 0 {
+                        g.active_zsidn = Some("ZSIDN_FRESH_OK".to_string());
+                        g.remaining_attempts = 5;
+                        return Ok(RouterHttpResponse {
+                            status_code: 200,
+                            headers: vec![(
+                                "Set-Cookie".to_string(),
+                                "zsidn=ZSIDN_FRESH_OK; HttpOnly".to_string(),
+                            )],
+                            body: br#"{"result":"0"}"#.to_vec(),
+                        });
+                    }
+                    g.remaining_attempts = 0;
+                    g.lock_seconds = 300;
+                    return Ok(RouterHttpResponse::ok_json(r#"{"result":"3"}"#));
+                }
+            }
+
+            if q.contains("loginfo") {
+                let (rem, lock_sec) = {
+                    let g = self.state.lock().unwrap();
+                    (g.remaining_attempts, g.lock_seconds)
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"{lock_sec}","psw_fail_num_str":"{rem}"}}"#
+                )));
+            }
+            if q.contains("cmd=LD") {
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"LD":"{}"}}"#,
+                    self.ld_nonce
+                )));
+            }
+            if q.contains("psw_fail_num_str,login_lock_time") {
+                let (rem, lock_sec) = {
+                    let g = self.state.lock().unwrap();
+                    (g.remaining_attempts, g.lock_seconds)
+                };
+                return Ok(RouterHttpResponse::ok_json(format!(
+                    r#"{{"psw_fail_num_str":"{rem}","login_lock_time":"{lock_sec}"}}"#
+                )));
+            }
+
+            let is_authed = {
+                let g = self.state.lock().unwrap();
+                match (&g.active_zsidn, cookie.as_deref()) {
+                    (Some(expected), Some(c)) => c.contains(&format!("zsidn={expected}")),
+                    _ => false,
+                }
+            };
+            if !is_authed {
+                return Ok(RouterHttpResponse::ok_json(
+                    r#"{"wa_inner_version":"BD_ZTE_F40V1.0.0B05","imei":"860000000000001","network_type":"","ppp_status":""}"#,
+                ));
+            }
+            Ok(RouterHttpResponse::ok_json(
+                r#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","network_type":"5G","ppp_status":"ipv4_connected","network_signalbar":"4"}"#,
+            ))
+        }
+
+        fn reset_cookies(&self) {
+            self.state.lock().unwrap().active_zsidn = None;
+        }
+    }
+
+    let transport = F40StaleCredTransport {
+        ld_nonce: ld_nonce.to_string(),
+        expected_new_digest: expected_new_digest.clone(),
+        state: Arc::new(Mutex::new(F40StaleState {
+            login_digests: Vec::new(),
+            remaining_attempts: 1,
+            lock_seconds: 0,
+            active_zsidn: None,
+        })),
+    };
+    let creds = Arc::new(InMemoryCredentialStore::with_initial([(
+        "192.168.0.1",
+        old_secret,
+    )]));
+    let client = RouterClient::new(Arc::new(transport.clone()), creds.clone(), 5_000_000);
+
+    // 1. Explicit new password must NOT let initial `fetch_overview` burn the last attempt with `old_secret`!
+    let unlocked = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some(&new_secret), false)
+        .await
+        .expect("explicit new password should succeed without triggering stale-password lockout");
+    assert_eq!(unlocked.snapshot.device_family, ZteDeviceFamily::F40RedCap);
+    assert!(!unlocked.snapshot.is_locked_awaiting_read_password);
+    assert!(unlocked.snapshot.is_connected);
+    assert_eq!(
+        transport.state.lock().unwrap().login_digests,
+        vec![expected_new_digest]
+    );
+
+    // 2. Empty/None explicit_password still uses `allow_session_auth = true` to unlock via saved password
+    creds.save_password(&new_secret, "192.168.0.1").unwrap();
+    client.reset_session();
+    let unlocked_via_empty = client
+        .verify_gateway_and_optional_auth("192.168.0.1", Some(""), false)
+        .await
+        .unwrap();
+    assert!(!unlocked_via_empty.snapshot.is_locked_awaiting_read_password);
+    assert_eq!(transport.state.lock().unwrap().login_digests.len(), 2);
 }

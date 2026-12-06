@@ -3300,6 +3300,8 @@ struct MiFiBarCoreTests {
             var shouldDropNextGetOnce = true
             var shouldFailAcl = true
             var loginResultCode = "0"
+            var expectedLoginDigest: String? = nil
+            var lockedOut = false
             var recordedHeaders: [(url: String, xrw: String?, conn: String?, cookie: String?)] = []
 
             func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
@@ -3332,6 +3334,10 @@ struct MiFiBarCoreTests {
                     if body.contains("goformId=LOGIN") {
                         let (code, token): (String, String?) = lock.withLock {
                             loginPostCount += 1
+                            if let expected = expectedLoginDigest, !body.contains("password=\(expected)") {
+                                lockedOut = true
+                                return ("3", nil)
+                            }
                             if loginResultCode == "0" {
                                 let tok = "ZSIDN_TOK_\(loginPostCount)"
                                 activeZsidn = tok
@@ -3346,9 +3352,14 @@ struct MiFiBarCoreTests {
                 }
 
                 if q.contains("loginfo") {
-                    lock.withLock { loginfoCheckCount += 1 }
+                    let isLocked = lock.withLock { () -> Bool in
+                        loginfoCheckCount += 1
+                        return lockedOut
+                    }
+                    let lockTime = isLocked ? "300" : "0"
+                    let rem = isLocked ? "0" : (lock.withLock { expectedLoginDigest != nil } ? "1" : "5")
                     let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.0", headerFields: nil)!
-                    return (Data(#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), http)
+                    return (Data(#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"\#(lockTime)","psw_fail_num_str":"\#(rem)"}"#.utf8), http)
                 }
                 if q.contains("cmd=LD") {
                     let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.0", headerFields: nil)!
@@ -3474,6 +3485,37 @@ struct MiFiBarCoreTests {
         let occupiedSnap = try await client.fetchOverview(ip: "192.168.0.1", allowSessionAuth: true)
         #expect(occupiedSnap.snapshot.isLockedAwaitingReadPassword == true)
         #expect(occupiedSnap.snapshot.readAuthErrorMessage?.contains("占用") == true)
+
+        // 8. Explicit new password in `verifyGatewayAndOptionalAuth` MUST probe with `allowSessionAuth: false`
+        //    so stale saved credentials in Keychain never waste an attempt or trigger lockout before testing the new password;
+        //    while empty/nil `explicitPassword` continues using saved credentials (`allowSessionAuth: true`).
+        let rotatedF40Secret = "f40_rotated_new"
+        await client.resetSession() // `creds` still holds stale `f40Secret`!
+        let postsBeforeExplicit = transport.lock.withLock { () -> Int in
+            transport.activeZsidn = nil
+            transport.loginResultCode = "0"
+            transport.lockedOut = false
+            transport.expectedLoginDigest = ZteCrypto.loginPasswordDigest(password: rotatedF40Secret, ld: "F40_LD_NONCE")
+            return transport.loginPostCount
+        }
+        let rotatedUnlocked = try await client.verifyGatewayAndOptionalAuth(
+            ip: "192.168.0.1",
+            explicitPassword: rotatedF40Secret
+        )
+        #expect(transport.lock.withLock { transport.lockedOut } == false)
+        #expect(transport.lock.withLock { transport.loginPostCount } == postsBeforeExplicit + 1)
+        #expect(rotatedUnlocked.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(rotatedUnlocked.snapshot.isConnected == true)
+
+        try creds.savePassword(rotatedF40Secret, for: "192.168.0.1")
+        await client.resetSession()
+        let postsBeforeSaved = transport.lock.withLock {
+            transport.activeZsidn = nil
+            return transport.loginPostCount
+        }
+        let savedUnlocked = try await client.verifyGatewayAndOptionalAuth(ip: "192.168.0.1", explicitPassword: "")
+        #expect(transport.lock.withLock { transport.loginPostCount } == postsBeforeSaved + 1)
+        #expect(savedUnlocked.snapshot.isLockedAwaitingReadPassword == false)
     }
 
     @Test("Generic ZTE model: default read-only write block, experimental unlock with empty cr_version & captive portal rejection")
@@ -4075,5 +4117,934 @@ struct MiFiBarCoreTests {
         }
         #expect(ghHigherStable.version == "1.1.3")
         #expect(ghHigherStable.isPrerelease == false)
+    }
+
+    @Test("F40 read-auth latch prevents 2.5s LOGIN storm, resets cookies on expiry, and authenticates before ACL write")
+    func f40ReadAuthLatchResetCookiesAndAclPreAuth() async throws {
+        final class F40EdgeState: @unchecked Sendable {
+            let lock = NSLock()
+            var loginPosts = 0
+            var resetCookieCalls = 0
+            var loginMode: String = "duplicate" // "duplicate" | "ok_still_locked" | "ok"
+            var authed = false
+            var lastGetCookieHeader: String?
+            var requestTrace: [String] = []
+        }
+
+        final class F40EdgeTransport: RouterHTTPTransport, @unchecked Sendable {
+            let state: F40EdgeState
+            init(state: F40EdgeState) { self.state = state }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if request.httpMethod != "POST" {
+                    let cookieHdr = request.value(forHTTPHeaderField: "Cookie")
+                    state.lock.withLock { state.lastGetCookieHeader = cookieHdr }
+                }
+                if request.httpMethod == "POST" {
+                    let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+                    if body.contains("goformId=LOGIN") {
+                        let mode = state.lock.withLock { () -> String in
+                            state.loginPosts += 1
+                            state.requestTrace.append("LOGIN")
+                            return state.loginMode
+                        }
+                        if mode == "duplicate" {
+                            return (Data(#"{"result":"2"}"#.utf8), http)
+                        }
+                        state.lock.withLock { state.authed = true }
+                        let headers = ["Set-Cookie": "zsidn=SID_EDGE_1; Path=/"]
+                        let authedHttp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+                        return (Data(#"{"result":"0"}"#.utf8), authedHttp)
+                    }
+                    if body.contains("goformId=setDeviceAccessControlList") {
+                        state.lock.withLock { state.requestTrace.append("ACL_POST") }
+                        return (Data(#"{"result":"success"}"#.utf8), http)
+                    }
+                    return (Data(#"{"result":"success"}"#.utf8), http)
+                }
+
+                let q = url.query ?? ""
+                if q.contains("cmd=queryDeviceAccessControlList") {
+                    state.lock.withLock { state.requestTrace.append("ACL_GET") }
+                    let authed = state.lock.withLock { state.authed }
+                    if !authed {
+                        return (Data(#"{}"#.utf8), http)
+                    }
+                    return (Data(#"{"AclMode":"2","BlackMacList":"","BlackNameList":"","WhiteMacList":"","WhiteNameList":""}"#.utf8), http)
+                }
+                if q.contains("cmd=RD") {
+                    return (Data(#"{"RD":"RD_F40_1"}"#.utf8), http)
+                }
+                if q.contains("cmd=loginfo") || q.contains("cmd=LD") {
+                    return (Data(#"{"wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","LD":"LD_F40_1","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), http)
+                }
+                let (authed, mode) = state.lock.withLock { (state.authed, state.loginMode) }
+                if !authed || mode == "ok_still_locked" {
+                    return (Data(#"{"wa_inner_version":"BD_ZTE_F40V1.0.0B05","imei":"860000000000009","network_type":"","ppp_status":""}"#.utf8), http)
+                }
+                return (Data(#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","network_type":"5G","ppp_status":"ipv4_connected","modem_main_state":"modem_init_complete"}"#.utf8), http)
+            }
+
+            func resetCookies() {
+                state.lock.withLock {
+                    state.resetCookieCalls += 1
+                    state.authed = false
+                }
+            }
+        }
+
+        let state = F40EdgeState()
+        let transport = F40EdgeTransport(state: state)
+        let creds = InMemoryCredentialStore()
+        try creds.savePassword("f40_secret", for: "192.168.0.1")
+        let client = RouterClient(transport: transport, credentials: creds, pollSleepNs: 1_000_000)
+
+        // 1. `duplicateUser` on read-auth latches error across subsequent 2.5s polls (0 extra LOGINs) and preserves message
+        let first = try await client.fetchOverview(ip: "192.168.0.1")
+        #expect(first.snapshot.isLockedAwaitingReadPassword == true)
+        #expect(first.snapshot.readAuthErrorMessage?.contains("网页后台") == true)
+        #expect(state.lock.withLock { state.loginPosts } == 1)
+
+        let second = try await client.fetchOverview(ip: "192.168.0.1")
+        #expect(second.snapshot.isLockedAwaitingReadPassword == true)
+        #expect(second.snapshot.readAuthErrorMessage == first.snapshot.readAuthErrorMessage)
+        #expect(state.lock.withLock { state.loginPosts } == 1)
+
+        // 2. Clearing read-auth latch permits a fresh attempt; if post-login re-fetch stays locked, session flag resets & latches
+        await client.clearReadAuthLatch(for: "192.168.0.1")
+        state.lock.withLock { state.loginMode = "ok_still_locked" }
+        let third = try await client.fetchOverview(ip: "192.168.0.1")
+        #expect(third.snapshot.isLockedAwaitingReadPassword == true)
+        #expect(state.lock.withLock { state.loginPosts } == 2)
+        // Next poll stays latched without hammering LOGIN again, AND stale Cookie header was cleared
+        _ = try await client.fetchOverview(ip: "192.168.0.1")
+        #expect(state.lock.withLock { state.loginPosts } == 2)
+        #expect(state.lock.withLock { state.lastGetCookieHeader } == nil)
+
+        // 2b. `verifyGatewayAndOptionalAuth` with `explicitPassword: nil` unconditionally clears read-auth latch and unlocks via saved password
+        state.lock.withLock {
+            state.loginMode = "ok"
+            state.authed = false
+        }
+        let verifiedWithSaved = try await client.verifyGatewayAndOptionalAuth(ip: "192.168.0.1", explicitPassword: nil)
+        #expect(verifiedWithSaved.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(state.lock.withLock { state.loginPosts } == 3)
+
+        // 3. Cookie expiry on active session -> must call `resetCookies()` before re-login
+        let resetsBeforeExpiry = state.lock.withLock { state.resetCookieCalls }
+
+        // Expire session server-side while client believes read session is active
+        state.lock.withLock { state.authed = false }
+        let relogged = try await client.fetchOverview(ip: "192.168.0.1")
+        #expect(relogged.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(state.lock.withLock { state.resetCookieCalls } == resetsBeforeExpiry + 1)
+
+        // 4. F40 `blockDevice` authenticates BEFORE reading ACL (`LOGIN` precedes `ACL_GET`)
+        state.lock.withLock {
+            state.authed = false
+            state.requestTrace.removeAll()
+        }
+        let targetDev = ConnectedDevice(
+            id: "aa:bb:cc:dd:ee:11",
+            displayMac: "AA:BB:CC:DD:EE:11",
+            wireMac: "aa:bb:cc:dd:ee:11",
+            name: "GuestPhone",
+            ip: "192.168.0.55",
+            isSelf: false
+        )
+        let selfIdentity = LocalNetworkIdentity(ipv4Addresses: ["192.168.0.10"], macAddressesLower: ["11:22:33:44:55:66"])
+        try await client.blockDevice(
+            ip: "192.168.0.1",
+            device: targetDev,
+            userIpAddr: "192.168.0.10",
+            localIdentity: selfIdentity
+        )
+        let trace = state.lock.withLock { state.requestTrace }
+        #expect(trace == ["LOGIN", "ACL_GET", "ACL_POST"])
+    }
+
+    @Test("Multi-model fixes: Lte_ca_status inactive tokens, NR band LTE filter, empty SIM caps, F50 Pro name, MU3353 1-RTT & redaction")
+    func multiModelRadioSimSlotAclAndRedactionFixes() async throws {
+        // 1. Non-MU3356 `Lte_ca_status` inactive values must NOT misclassify 5G SA as 5G NSA
+        for inactiveStatus in ["0", "off", "OFF", "deactivated", "ca_deactivated", "false", "inactive"] {
+            let json = """
+            {
+              "model_name": "MU5120",
+              "wa_inner_version": "BD_ZTE_MU5120V1.0",
+              "network_type": "5G",
+              "ppp_status": "ipv4_connected",
+              "nr5g_action_band": "n78",
+              "Lte_ca_status": "\(inactiveStatus)"
+            }
+            """
+            let parsed = try TelemetryParser.parseOverview(data: Data(json.utf8))
+            #expect(parsed.snapshot.networkBadge == "5G SA", "Lte_ca_status=\(inactiveStatus) must stay 5G SA")
+        }
+
+        // 2. `extractNrBandFromWanActiveBand` rejects LTE/4G/FDD/TDD/B* tokens while keeping pure NR bands
+        let lteOnlyPayload = Data("""
+        {
+          "model_name": "MU5120",
+          "wa_inner_version": "BD_ZTE_MU5120V1.0",
+          "network_type": "5G",
+          "ppp_status": "ipv4_connected",
+          "wan_active_band": "LTE BAND 3"
+        }
+        """.utf8)
+        let lteOnlyParsed = try TelemetryParser.parseOverview(data: lteOnlyPayload)
+        #expect(lteOnlyParsed.snapshot.primaryBand != "B3")
+
+        let pureNrPayload = Data("""
+        {
+          "model_name": "MU5120",
+          "wa_inner_version": "BD_ZTE_MU5120V1.0",
+          "network_type": "5G",
+          "ppp_status": "ipv4_connected",
+          "wan_active_band": "NR5G_SA_n78"
+        }
+        """.utf8)
+        let pureNrParsed = try TelemetryParser.parseOverview(data: pureNrPayload)
+        #expect(pureNrParsed.snapshot.primaryBand == "N78")
+
+        // 3. `resolveSimSlotScheme` ignores empty capability keys and preserves fallbackScheme
+        let coldDualProfile = ZteDeviceProfile(
+            family: .u30,
+            displayName: "U30 Air",
+            simSlotScheme: .dualSlot01,
+            writeSupportTier: .verified,
+            requiresAuthForRead: false,
+            defaultSupportedCards: [.sim1, .sim2],
+            probedModelName: "MU5350"
+        )
+        let emptyCapPayload = Data("""
+        {
+          "model_name": "MU5350",
+          "wa_inner_version": "BD_ZTE_U30AIRV1.0",
+          "dual_sim_support": "",
+          "is_support_psim": "",
+          "sim_slot": "0",
+          "network_type": "5G",
+          "ppp_status": "ipv4_connected"
+        }
+        """.utf8)
+        let emptyCapParsed = try TelemetryParser.parseOverview(data: emptyCapPayload, expectedProfile: coldDualProfile)
+        #expect(emptyCapParsed.snapshot.simSlotScheme == .dualSlot01)
+
+        // 4. `device_market_name` containing `"F50 Pro"` matches `.f50Pro` (never `.f50`)
+        let marketPayload = Data("""
+        {
+          "model_name": "UNKNOWN_DEV",
+          "device_market_name": "ZTE F50 Pro 5G",
+          "wa_inner_version": "BD_TEST",
+          "network_type": "5G",
+          "ppp_status": "ipv4_connected"
+        }
+        """.utf8)
+        let marketParsed = try TelemetryParser.parseOverview(data: marketPayload)
+        #expect(marketParsed.snapshot.deviceFamily == .f50Pro)
+
+        // 5. `normalizeBandToken` leading empty delimiter (`;N78`) & `parseBlacklistEntries` malformed/duplicate MAC filter
+        let leadingSemiPayload = Data("""
+        {
+          "model_name": "MU3356",
+          "wa_inner_version": "BD_ZTE_F50PROV1.0.0B28",
+          "network_type": "5G",
+          "ppp_status": "ipv4_connected",
+          "Nr_bands": ";n78"
+        }
+        """.utf8)
+        let leadingSemiParsed = try TelemetryParser.parseOverview(data: leadingSemiPayload)
+        #expect(leadingSemiParsed.snapshot.primaryBand == "N78")
+
+        let aclResp = TelemetryParser.AclWireResponse(
+            aclMode: "2",
+            blackMacList: "aa:bb:cc:dd:ee:01;invalid;00:00:00:00:00:00;AA:BB:CC:DD:EE:01;aa:bb:cc:dd:ee:02",
+            blackNameList: "Phone1;Bad;Zero;DupPhone1;Phone2",
+            hasCompleteFields: true
+        )
+        let blocked = TelemetryParser.parseBlacklistEntries(acl: aclResp, hostNameOverrides: [:])
+        #expect(blocked.map { $0.wireMac } == ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])
+
+        // 6. MU3353 cold start completes in 1 GET and preserves cached `hardware_version` across steady-state polls
+        final class Mu3353Transport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var getCount = 0
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let n = lock.withLock { () -> Int in
+                    getCount += 1
+                    return getCount
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if n == 1 {
+                    return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_MU3353V1.0","hardware_version":"HW_3353_REV2","network_type":"5G","ppp_status":"ipv4_connected"}"#.utf8), http)
+                }
+                // Steady-state payload omitting `hardware_version`
+                return (Data(#"{"model_name":"MU3353","wa_inner_version":"BD_MU3353V1.0","network_type":"5G","ppp_status":"ipv4_connected"}"#.utf8), http)
+            }
+            func resetCookies() {}
+        }
+        let mu3353Transport = Mu3353Transport()
+        let mu3353Client = RouterClient(transport: mu3353Transport, credentials: InMemoryCredentialStore())
+        let coldRes = try await mu3353Client.fetchOverview(ip: "192.168.0.1")
+        #expect(mu3353Transport.lock.withLock { mu3353Transport.getCount } == 1)
+        #expect(coldRes.snapshot.hardwareVersion == "HW_3353_REV2")
+        let warmRes = try await mu3353Client.fetchOverview(ip: "192.168.0.1")
+        #expect(warmRes.snapshot.hardwareVersion == "HW_3353_REV2")
+
+        // 7. Diagnostic redaction scrubs `ppp_passwd` and `zsidn`
+        let diagJSON = Data(#"{"model_name":"MU3356","ppp_passwd":"s3cr3t","zsidn":"SESSION123","nested":{"user_passwd":"abc"}}"#.utf8)
+        let redacted = try #require(TelemetryParser.redactDiagnosticPayload(data: diagJSON))
+        #expect(!redacted.contains("s3cr3t"))
+        #expect(!redacted.contains("SESSION123"))
+        #expect(!redacted.contains("\"abc\""))
+
+        // 8. POST `URLError` (`.cannotConnectToHost` and `.timedOut`) map cleanly to localized `RouterClientError`
+        final class FailingPostTransport: RouterHTTPTransport, @unchecked Sendable {
+            let errorCode: URLError.Code
+            init(errorCode: URLError.Code) { self.errorCode = errorCode }
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                if request.httpMethod == "POST" {
+                    throw URLError(errorCode)
+                }
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(#"{"model_name":"MU3356","wa_inner_version":"BD_ZTE_F50PROV1.0.0B28","cr_version":"CR_1","LD":"LD_1","loginfo":"no","login_lock_time":"0","psw_fail_num_str":"5"}"#.utf8), http)
+            }
+            func resetCookies() {}
+        }
+        let failCreds = InMemoryCredentialStore()
+        try failCreds.savePassword("pw", for: "192.168.0.1")
+        let failClient = RouterClient(transport: FailingPostTransport(errorCode: .cannotConnectToHost), credentials: failCreds)
+        do {
+            try await failClient.renameDevice(ip: "192.168.0.1", wireMac: "aa:bb:cc:dd:ee:01", newName: "Test")
+            Issue.record("Expected RouterClientError.networkFailure")
+        } catch RouterClientError.networkFailure(let msg) {
+            #expect(msg.contains("无法连接 192.168.0.1"))
+        }
+
+        let timeoutClient = RouterClient(transport: FailingPostTransport(errorCode: .timedOut), credentials: failCreds)
+        do {
+            try await timeoutClient.renameDevice(ip: "192.168.0.1", wireMac: "aa:bb:cc:dd:ee:01", newName: "Test")
+            Issue.record("Expected RouterClientError.operationTimedOut")
+        } catch RouterClientError.operationTimedOut {
+            // Expected localized timeout error
+        }
+    }
+
+    @Test("SmsComposerHelper CRLF normalization, recipient validation, and ZteDateFormatter exact DateFormatter equivalence")
+    func smsCrlfNormalizationAndFastDateFormatterEquivalence() throws {
+        // 1. CRLF and CR normalize identically to LF in count and UCS-2BE hex encoding
+        let crlf = "Hi\r\n世界\r!"
+        let lf = "Hi\n世界\n!"
+        #expect(SmsComposerHelper.counterInfo(for: crlf) == SmsComposerHelper.counterInfo(for: lf))
+        #expect(SmsComposerHelper.counterInfo(for: crlf).codeUnits == 7)
+        #expect(SmsComposerHelper.encodeUnicodeHex(crlf) == SmsComposerHelper.encodeUnicodeHex(lf))
+
+        // 2. `isValidRecipient` rejects punctuation-only / overlong inputs and accepts valid numbers
+        #expect(SmsComposerHelper.isValidRecipient("+++") == false)
+        #expect(SmsComposerHelper.isValidRecipient("***") == false)
+        #expect(SmsComposerHelper.isValidRecipient("") == false)
+        #expect(SmsComposerHelper.isValidRecipient("123456789012345678901") == false)
+        #expect(SmsComposerHelper.isValidRecipient("+8610086") == true)
+        #expect(SmsComposerHelper.isValidRecipient("*#06#") == true)
+
+        // 3. `ZteDateFormatter.formatDisplayTime` matches legacy `DateFormatter` byte-for-byte across dates & timezones
+        func legacyFormat(_ date: Date, now: Date, calendar: Calendar) -> String {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.calendar = calendar
+            df.timeZone = calendar.timeZone
+            if calendar.isDate(date, inSameDayAs: now) {
+                df.dateFormat = "HH:mm"
+                return df.string(from: date)
+            }
+            if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+               calendar.isDate(date, inSameDayAs: yesterday) {
+                df.dateFormat = "HH:mm"
+                return "昨天 \(df.string(from: date))"
+            }
+            let yearNow = calendar.component(.year, from: now)
+            let yearMsg = calendar.component(.year, from: date)
+            df.dateFormat = (yearNow == yearMsg) ? "MM/dd HH:mm" : "yy/MM/dd HH:mm"
+            return df.string(from: date)
+        }
+
+        for tzSeconds in [8 * 3600, 0, -5 * 3600] {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: tzSeconds)!
+            let quarterHours = tzSeconds / 900
+            let tzToken = quarterHours >= 0 ? String(format: "+%02d", quarterHours) : String(format: "%03d", quarterHours)
+            let now = cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 14, minute: 30, second: 0))!
+            let rawSamples: [String] = [
+                "26,06,15,00,00,00,\(tzToken)",
+                "26,06,15,09,05,00,\(tzToken)",
+                "26,06,15,23,59,00,\(tzToken)",
+                "26,06,14,00,00,00,\(tzToken)",
+                "26,06,14,23,59,00,\(tzToken)",
+                "26,01,01,08,07,00,\(tzToken)",
+                "25,12,31,23,59,00,\(tzToken)",
+            ]
+            for raw in rawSamples {
+                let parsedDate = try #require(ZteDateFormatter.parseSmsDate(raw))
+                let fast = ZteDateFormatter.formatDisplayTime(raw, now: now, calendar: cal)
+                let legacy = legacyFormat(parsedDate, now: now, calendar: cal)
+                #expect(fast == legacy, "Mismatch for \(raw) in tz \(tzSeconds): \(fast) vs \(legacy)")
+            }
+        }
+    }
+
+    @Test("AppUpdater handles mac-v* tags, excludes .exe.sha256, falls back to GitHub list on single-platform hotfix, and guards cancel/writeLock")
+    @MainActor
+    func appUpdaterMacTagsExeShaExclusionHotfixFallbackAndCancelRace() async throws {
+        let zipPayload = Data("fake-mac-zip-payload".utf8)
+        let zipSha = SHA256.hash(data: zipPayload).map { String(format: "%02x", $0) }.joined()
+
+        final class UpdaterEdgeTransport: UpdaterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            let zipPayload: Data
+            let zipSha: String
+            var slowDownload: Bool = false
+            var githubListHits: Int = 0
+            var downloadedFromBackup: Bool = false
+
+            init(zipPayload: Data, zipSha: String) {
+                self.zipPayload = zipPayload
+                self.zipSha = zipSha
+            }
+
+            func getData(from url: URL, accept: String?) async throws -> (Data, HTTPURLResponse) {
+                let s = url.absoluteString
+                let http200 = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                if s.contains("cnb.example/latest.json") {
+                    let body = """
+                    {
+                      "tag_name": "mac-v1.2.0",
+                      "zip_url": "https://cnb.example/broken-primary.zip",
+                      "sha256": "\(zipSha)",
+                      "size": \(zipPayload.count),
+                      "release_notes": "macOS hotfix",
+                      "html_url": "https://cnb.example/releases/mac-v1.2.0"
+                    }
+                    """
+                    return (Data(body.utf8), http200)
+                }
+                if s.contains("/releases/latest") {
+                    // Simulate `/releases/latest` pointing to a Windows-only hotfix tag `win-v1.2.1`
+                    let body = """
+                    {
+                      "tag_name": "win-v1.2.1",
+                      "body": "Windows hotfix",
+                      "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/win-v1.2.1",
+                      "draft": false,
+                      "prerelease": false,
+                      "assets": [
+                        {"name": "MiFiBar-Windows-x64-setup.exe", "size": 999, "browser_download_url": "https://gh.example/win.exe"},
+                        {"name": "MiFiBar-Windows-x64-setup.exe.sha256", "size": 64, "browser_download_url": "https://gh.example/win.exe.sha256"}
+                      ]
+                    }
+                    """
+                    return (Data(body.utf8), http200)
+                }
+                if s.contains("/releases?per_page=10") {
+                    lock.withLock { githubListHits += 1 }
+                    let body = """
+                    [
+                      {
+                        "tag_name": "win-v1.2.1",
+                        "body": "Windows only",
+                        "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/win-v1.2.1",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                          {"name": "MiFiBar-macOS-universal.zip", "size": 999, "browser_download_url": "https://gh.example/wrong-win.zip"}
+                        ]
+                      },
+                      {
+                        "tag_name": "mac-v1.2.0",
+                        "body": "macOS hotfix",
+                        "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/mac-v1.2.0",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                          {"name": "MiFiBar-macOS-universal.zip", "size": \(zipPayload.count), "browser_download_url": "https://gh.example/mac-v1.2.0.zip"},
+                          {"name": "MiFiBar-Windows-x64-setup.exe.sha256", "size": 64, "browser_download_url": "https://gh.example/win.exe.sha256"},
+                          {"name": "MiFiBar-macOS-universal.zip.sha256", "size": 64, "browser_download_url": "https://gh.example/mac-v1.2.0.zip.sha256"}
+                        ]
+                      }
+                    ]
+                    """
+                    return (Data(body.utf8), http200)
+                }
+                if s.contains("mac-v1.2.0.zip.sha256") {
+                    return (Data("\(zipSha)  MiFiBar-macOS-universal.zip\n".utf8), http200)
+                }
+                let http404 = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(), http404)
+            }
+
+            func downloadFile(
+                from url: URL,
+                to destinationURL: URL,
+                onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> HTTPURLResponse {
+                if lock.withLock({ slowDownload }) {
+                    onProgress(0.25)
+                    try await Task.sleep(nanoseconds: 80_000_000)
+                    onProgress(0.85)
+                    throw CancellationError()
+                }
+                if url.absoluteString.contains("broken-primary.zip") {
+                    throw AppUpdateError.networkFailed("primary down")
+                }
+                if url.absoluteString.contains("gh.example/mac-v1.2.0.zip") {
+                    lock.withLock { downloadedFromBackup = true }
+                    onProgress(1.0)
+                    try zipPayload.write(to: destinationURL)
+                    return HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                }
+                throw AppUpdateError.networkFailed("unexpected url")
+            }
+        }
+
+        final class MockPassVerifier: BundlePackageVerifying, @unchecked Sendable {
+            func unpackAndVerify(
+                zipURL: URL,
+                stagingDirectory: URL,
+                expectedBundleID: String,
+                expectedVersion: String
+            ) throws -> URL {
+                let staged = stagingDirectory.appendingPathComponent("MiFiBar.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+                return staged
+            }
+        }
+
+        final class MockUpdateEnv: UpdateEnvironmentProviding, @unchecked Sendable {
+            let currentVersion = "1.1.1"
+            let currentBundleID = "com.mifibar.app"
+            let currentBundleURL = URL(fileURLWithPath: "/Applications/MiFiBar.app")
+            let canUpdateInPlace = true
+            let lock = NSLock()
+            var swapLaunched = false
+            var terminated = false
+            func launchDetachedSwapAndRelaunch(stagedAppURL: URL, targetAppURL: URL, stagingDirectory: URL) throws {
+                lock.withLock { swapLaunched = true }
+            }
+            @MainActor func terminateCurrentApp() {
+                lock.withLock { terminated = true }
+            }
+        }
+
+        let transport = UpdaterEdgeTransport(zipPayload: zipPayload, zipSha: zipSha)
+        let ghSource = GitHubReleaseSource(owner: "xxooioo", repo: "MiFiBar", name: "GitHub")
+        let cnbSource = StaticManifestUpdateSource(
+            name: "CNB",
+            manifestURL: URL(string: "https://cnb.example/latest.json")!
+        )
+
+        // 1. GitHub `fetchRelease(matchingVersion: "1.2.0")` parses `mac-v1.2.0`, ignores `win-v1.2.1`, and excludes `.exe.sha256`
+        let matched = try await ghSource.fetchRelease(matchingVersion: "1.2.0", using: transport, includePrerelease: false)
+        #expect(matched?.version == "1.2.0")
+        #expect(matched?.sha256DownloadURLs.map(\.absoluteString) == ["https://gh.example/mac-v1.2.0.zip.sha256"])
+
+        // 2. `downloadVerifyAndInstall` falls back from broken CNB primary URL to GitHub `mac-v1.2.0` AND honors `canProceedBeforeTerminate`
+        let env = MockUpdateEnv()
+        let updater = AppUpdater(
+            sources: [cnbSource, ghSource],
+            transport: transport,
+            verifier: MockPassVerifier(),
+            environment: env
+        )
+        let rel = try await updater.checkForUpdates(includePrerelease: false)
+        #expect(rel?.version == "1.2.0")
+
+        do {
+            try await updater.downloadVerifyAndInstall(
+                release: rel!,
+                canProceedBeforeTerminate: { false },
+                onStageChange: { _ in }
+            )
+            Issue.record("Expected writeOperationInProgress when canProceedBeforeTerminate returns false")
+        } catch AppUpdateError.writeOperationInProgress {
+            // Expected: backup downloaded & verified, but swap was aborted cleanly before termination!
+            #expect(transport.lock.withLock { transport.downloadedFromBackup } == true)
+            #expect(env.lock.withLock { env.swapLaunched } == false)
+            #expect(env.lock.withLock { env.terminated } == false)
+        }
+
+        // 3. Cancelling download in MiFiViewModel never reverts `.available` back to `.downloading`
+        let suiteName = "com.mifibar.tests.updatercancel.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+        transport.lock.withLock { transport.slowDownload = true }
+
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: TrafficLedgerStore(defaults: defs, storageKey: "ledger"),
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            appUpdater: updater
+        )
+        await vm.checkForUpdates()
+        guard case .available(let found) = vm.updateState else {
+            Issue.record("Expected .available before cancel test")
+            return
+        }
+        let installTask = Task { await vm.installAvailableUpdate() }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        vm.cancelUpdateDownload()
+        await installTask.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(vm.updateState == .available(found))
+    }
+
+    @Test("TrafficLedgerStore coalesces idle delta==0 writes, flushes cleanly, and preserves net delta across ICCID recovery")
+    func trafficLedgerIdleCoalescingAndIccidRecoveryDelta() {
+        let suiteName = "com.mifibar.tests.ledgerperf.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+        let giB: UInt64 = 1_073_741_824
+
+        let t0 = cal.date(from: DateComponents(year: 2026, month: 6, day: 10, hour: 23, minute: 50, second: 0))!
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "89860111222233334444",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: 10 * giB,
+            txBytes: 0,
+            monthlyTimeSeconds: 3600,
+            scheme: .singlePhysical,
+            now: t0
+        )
+        #expect(store.hasPendingCoalescedWrite == false)
+
+        // 1. Pure idle `delta == 0` tick 5 seconds later coalesces without immediate UserDefaults write
+        let tIdle = t0.addingTimeInterval(5)
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "89860111222233334444",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: 10 * giB,
+            txBytes: 0,
+            monthlyTimeSeconds: 3605,
+            scheme: .singlePhysical,
+            now: tIdle
+        )
+        #expect(store.hasPendingCoalescedWrite == true)
+
+        // Explicit flush clears pending flag
+        store.flushIfNeeded(now: tIdle)
+        #expect(store.hasPendingCoalescedWrite == false)
+
+        // Idle tick >= 60s later flushes automatically
+        let t65 = tIdle.addingTimeInterval(65)
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "89860111222233334444",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: 10 * giB,
+            txBytes: 0,
+            monthlyTimeSeconds: 3670,
+            scheme: .singlePhysical,
+            now: t65
+        )
+        #expect(store.hasPendingCoalescedWrite == false)
+
+        // 2. Temporary empty ICCID during reboot accumulates post-reboot usage on `fallbackSlotKey`, then ICCID recovers
+        let tDrop1 = cal.date(from: DateComponents(year: 2026, month: 6, day: 11, hour: 0, minute: 5, second: 0))!
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: 1 * giB,
+            txBytes: 0,
+            monthlyTimeSeconds: 120,
+            scheme: .singlePhysical,
+            now: tDrop1
+        )
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: 2 * giB,
+            txBytes: 0,
+            monthlyTimeSeconds: 180,
+            scheme: .singlePhysical,
+            now: tDrop1.addingTimeInterval(60)
+        )
+        // ICCID comes back at 2.5 GiB -> must preserve 1 GiB accumulated during fallback + 0.5 GiB new delta = 11.5 GiB total (not 10 GiB!)
+        let tRecover = tDrop1.addingTimeInterval(120)
+        store.ingestReading(
+            sim: .sim1,
+            iccid: "89860111222233334444",
+            modemMainState: "modem_init_complete",
+            isSwitchingSim: false,
+            rxBytes: (2 * giB) + (giB / 2),
+            txBytes: 0,
+            monthlyTimeSeconds: 240,
+            scheme: .singlePhysical,
+            now: tRecover
+        )
+        let summary = store.summary(for: .sim1, scheme: .singlePhysical, now: tRecover)
+        #expect(abs(summary.usedGB - 11.5) < 0.01)
+    }
+
+    @Test("MiFiViewModel throttles volatile cachedSnapshot writes to >=60s, flushes on close, and persists core metadata immediately")
+    @MainActor
+    func cachedSnapshot60sCoalescingAndCoreMetadataFlush() async throws {
+        let suiteName = "com.mifibar.tests.snapcoalesce.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        final class SnapshotCoalesceState: @unchecked Sendable {
+            let lock = NSLock()
+            var currentTime: Date
+            var rsrp: Int = -90
+            var cpuTemp: Int = 40
+            var firmware: String = "F50ProV1.0.0B28"
+            init(t0: Date) { self.currentTime = t0 }
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_780_000_000)
+        let state = SnapshotCoalesceState(t0: t0)
+
+        let transport = MockTransport()
+        transport.handler = { _ in
+            let (curRsrp, curTemp, curFw) = state.lock.withLock { (state.rsrp, state.cpuTemp, state.firmware) }
+            let json = """
+            {
+              "model_name": "MU3356",
+              "cr_version": "MU3356V1.0.0B28",
+              "wa_inner_version": "\(curFw)",
+              "hardware_version": "F50ProHW1.0",
+              "is_support_psim": "1",
+              "is_support_esim_ct": "1",
+              "is_support_esim_cu": "1",
+              "sim_slot": "12",
+              "sim_iccid": "89860300000000000001",
+              "mc_modem_main_state": "modem_init_complete",
+              "ppp_status": "ppp_connected",
+              "network_type": "5G",
+              "network_provider_fullname": "中国电信",
+              "network_signalbar": "4",
+              "network_information": {
+                "nr_rsrp": "\(curRsrp)",
+                "Nr_snr": "18",
+                "nr_rsrq": "-10",
+                "Nr_bands": "78",
+                "Nr_band_widths": "100000",
+                "Nr_pci": "120"
+              },
+              "cpu_temperature": "\(curTemp)",
+              "flux_monthly_rx_bytes": 1000000000,
+              "flux_monthly_tx_bytes": 200000000,
+              "flux_monthly_time": 70000,
+              "flux_realtime_rx_thrpt": 1200000,
+              "flux_realtime_tx_thrpt": 100000,
+              "sms_unread_num": 0,
+              "station_list": []
+            }
+            """
+            return (200, json)
+        }
+
+        let creds = InMemoryCredentialStore()
+        let client = RouterClient(transport: transport, credentials: creds)
+        let ledger = TrafficLedgerStore(defaults: defs, storageKey: "ledger")
+        let monitor = GatewayRouteMonitor(
+            routerIPsOverride: { ["192.168.0.1"] },
+            reachableOverride: { $0 == "192.168.0.1" }
+        )
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: creds,
+            routerClient: client,
+            ledgerStore: ledger,
+            routeMonitor: monitor,
+            backgroundSampling: .disabled,
+            nowProvider: { state.lock.withLock { state.currentTime } }
+        )
+        defer { vm.stopMonitoring() }
+
+        func decodedCachedSnapshot() -> OverviewSnapshot? {
+            guard let data = defs.data(forKey: "com.mifibar.cache.snapshot") else { return nil }
+            return try? JSONDecoder().decode(OverviewSnapshot.self, from: data)
+        }
+
+        vm.popoverDidOpen()
+        await vm.refreshNow()
+        #expect(vm.isOnline == true)
+        #expect(decodedCachedSnapshot()?.rsrp == -90.0)
+
+        // Volatile changes at +45s (< 60s) update live snapshot but do NOT flush cachedSnapshot to UserDefaults
+        state.lock.withLock {
+            state.currentTime = t0.addingTimeInterval(45)
+            state.rsrp = -82
+            state.cpuTemp = 47
+        }
+        await vm.refreshNow()
+        #expect(vm.snapshot?.rsrp == -82.0)
+        #expect(vm.snapshot?.cpuTempC == 47)
+        #expect(decodedCachedSnapshot()?.rsrp == -90.0)
+
+        // At +61s (>= 60s), volatile snapshot flushes once
+        state.lock.withLock {
+            state.currentTime = t0.addingTimeInterval(61)
+            state.rsrp = -78
+        }
+        await vm.refreshNow()
+        #expect(decodedCachedSnapshot()?.rsrp == -78.0)
+
+        // Subsequent volatile change (+65s) coalesces until popoverDidClose() flushes it
+        state.lock.withLock {
+            state.currentTime = t0.addingTimeInterval(65)
+            state.rsrp = -74
+        }
+        await vm.refreshNow()
+        #expect(decodedCachedSnapshot()?.rsrp == -78.0)
+
+        vm.popoverDidClose()
+        #expect(decodedCachedSnapshot()?.rsrp == -74.0)
+
+        // Core metadata change (firmwareVersion) flushes immediately without waiting 60s
+        state.lock.withLock {
+            state.currentTime = t0.addingTimeInterval(68)
+            state.firmware = "F50ProV1.0.0B29"
+            state.rsrp = -72
+        }
+        vm.popoverDidOpen()
+        await vm.refreshNow()
+        #expect(vm.snapshot?.firmwareVersion == "F50ProV1.0.0B29")
+        #expect(decodedCachedSnapshot()?.firmwareVersion == "F50ProV1.0.0B29")
+        #expect(decodedCachedSnapshot()?.rsrp == -72.0)
+
+        vm.popoverDidClose()
+    }
+
+    @Test("F40 verifyGatewayAndOptionalAuth with explicit new password skips stale saved password on initial probe")
+    func f40VerifyGatewayExplicitPasswordSkipsStaleSavedPasswordProbe() async throws {
+        let oldSecret = "f40_stale_old"
+        let newSecret = "f40_fresh_new"
+        let ldNonce = "F40_LD_LAST_ATTEMPT"
+        let expectedNewDigest = ZteCrypto.loginPasswordDigest(password: newSecret, ld: ldNonce)
+
+        final class F40StaleCredTransport: RouterHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            let ldNonce: String
+            let expectedNewDigest: String
+            var loginDigests: [String] = []
+            var remainingAttempts: Int = 1
+            var lockSeconds: Int = 0
+            var activeZsidn: String?
+
+            init(ldNonce: String, expectedNewDigest: String) {
+                self.ldNonce = ldNonce
+                self.expectedNewDigest = expectedNewDigest
+            }
+
+            func send(_ request: URLRequest, isWrite: Bool) async throws -> (Data, HTTPURLResponse) {
+                let q = request.url?.query ?? ""
+                let cookie = request.value(forHTTPHeaderField: "Cookie")
+
+                if request.httpMethod == "POST" {
+                    let bodyStr = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+                    if bodyStr.contains("goformId=LOGIN") {
+                        let postedDigest = bodyStr
+                            .split(separator: "&")
+                            .first(where: { $0.hasPrefix("password=") })
+                            .map { String($0.dropFirst("password=".count)) } ?? ""
+                        return lock.withLock {
+                            loginDigests.append(postedDigest)
+                            if postedDigest == expectedNewDigest && lockSeconds == 0 {
+                                activeZsidn = "ZSIDN_FRESH_OK"
+                                remainingAttempts = 5
+                                let http = HTTPURLResponse(
+                                    url: request.url!,
+                                    statusCode: 200,
+                                    httpVersion: "HTTP/1.0",
+                                    headerFields: ["Set-Cookie": "zsidn=ZSIDN_FRESH_OK; HttpOnly"]
+                                )!
+                                return (Data(#"{"result":"0"}"#.utf8), http)
+                            }
+                            remainingAttempts = 0
+                            lockSeconds = 300
+                            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.0", headerFields: nil)!
+                            return (Data(#"{"result":"3"}"#.utf8), http)
+                        }
+                    }
+                }
+
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.0", headerFields: nil)!
+                if q.contains("loginfo") {
+                    let (rem, lockSec) = lock.withLock { (remainingAttempts, lockSeconds) }
+                    return (
+                        Data(#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","cr_version":"","loginfo":"no","login_lock_time":"\#(lockSec)","psw_fail_num_str":"\#(rem)"}"#.utf8),
+                        http
+                    )
+                }
+                if q.contains("cmd=LD") {
+                    return (Data(#"{"LD":"\#(ldNonce)"}"#.utf8), http)
+                }
+                if q.contains("psw_fail_num_str,login_lock_time") {
+                    let (rem, lockSec) = lock.withLock { (remainingAttempts, lockSeconds) }
+                    return (Data(#"{"psw_fail_num_str":"\#(rem)","login_lock_time":"\#(lockSec)"}"#.utf8), http)
+                }
+
+                let isAuthed = lock.withLock {
+                    guard let z = activeZsidn else { return false }
+                    return cookie?.contains("zsidn=\(z)") == true
+                }
+                if !isAuthed {
+                    return (
+                        Data(#"{"wa_inner_version":"BD_ZTE_F40V1.0.0B05","imei":"860000000000001","network_type":"","ppp_status":""}"#.utf8),
+                        http
+                    )
+                }
+                return (
+                    Data(#"{"model_name":"MU3650","device_market_name":"F40","wa_inner_version":"BD_ZTE_F40V1.0.0B05","network_type":"5G","ppp_status":"ipv4_connected","network_signalbar":"4"}"#.utf8),
+                    http
+                )
+            }
+
+            func resetCookies() {
+                lock.withLock { activeZsidn = nil }
+            }
+        }
+
+        let transport = F40StaleCredTransport(ldNonce: ldNonce, expectedNewDigest: expectedNewDigest)
+        let creds = InMemoryCredentialStore()
+        try creds.savePassword(oldSecret, for: "192.168.0.1")
+        let client = RouterClient(transport: transport, credentials: creds)
+
+        // 1. Explicit new password must NOT let initial `fetchOverview` burn the last attempt with `oldSecret`!
+        let unlocked = try await client.verifyGatewayAndOptionalAuth(
+            ip: "192.168.0.1",
+            explicitPassword: newSecret
+        )
+        #expect(unlocked.snapshot.deviceFamily == .f40RedCap)
+        #expect(unlocked.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(unlocked.snapshot.isConnected == true)
+        #expect(transport.lock.withLock { transport.loginDigests } == [expectedNewDigest])
+
+        // 2. Empty/nil explicitPassword still uses `allowSessionAuth: true` to unlock via saved password
+        try creds.savePassword(newSecret, for: "192.168.0.1")
+        await client.resetSession()
+        let unlockedViaEmpty = try await client.verifyGatewayAndOptionalAuth(
+            ip: "192.168.0.1",
+            explicitPassword: ""
+        )
+        #expect(unlockedViaEmpty.snapshot.isLockedAwaitingReadPassword == false)
+        #expect(transport.lock.withLock { transport.loginDigests.count } == 2)
     }
 }

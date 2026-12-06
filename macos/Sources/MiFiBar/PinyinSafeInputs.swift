@@ -849,9 +849,13 @@ struct PinyinSafeSmsEditor: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
-        scrollView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        if let thin = scrollView.verticalScroller as? MagpieThinOverlayScroller {
+        let desiredAppearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        if scrollView.appearance?.name != desiredAppearance?.name {
+            scrollView.appearance = desiredAppearance
+        }
+        if let thin = scrollView.verticalScroller as? MagpieThinOverlayScroller, thin.isDark != isDark {
             thin.isDark = isDark
+            thin.needsDisplay = true
         }
         if scrollView.scrollerStyle != .overlay {
             scrollView.scrollerStyle = .overlay
@@ -860,8 +864,12 @@ struct PinyinSafeSmsEditor: NSViewRepresentable {
         textView.onFocusChange = context.environment.onMagpieInputFocusChange
         textView.placeholderString = placeholder
         textView.placeholderColor = placeholderColor
-        textView.textColor = textColor
-        textView.insertionPointColor = textColor
+        if textView.textColor != textColor {
+            textView.textColor = textColor
+        }
+        if textView.insertionPointColor != textColor {
+            textView.insertionPointColor = textColor
+        }
 
         // Never overwrite NSTextView contents mid-Pinyin composition (`hasMarkedText()`).
         if !textView.hasMarkedText(), textView.string != text {
@@ -896,10 +904,18 @@ final class PlaceholderTextView: NSTextView {
     private var lastReportedFocused: Bool = false
 
     var placeholderString: String = "" {
-        didSet { needsDisplay = true }
+        didSet {
+            if placeholderString != oldValue {
+                needsDisplay = true
+            }
+        }
     }
     var placeholderColor: NSColor = .placeholderTextColor {
-        didSet { needsDisplay = true }
+        didSet {
+            if placeholderColor != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {

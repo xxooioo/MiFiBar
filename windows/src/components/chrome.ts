@@ -81,15 +81,12 @@ export function renderTopHeaderBar(
   }
 
   const spinning = isManualRefreshing || state.isConnecting;
-  const spinDelayStyle = spinning
-    ? `style="animation-delay: -${(performance.now() % 680).toFixed(1)}ms"`
-    : "";
   const gearTitle = state.hasAvailableUpdateBadge
     ? "设置（发现新版本可更新）"
     : "设置（外观 / 强调色 / 套餐 / 连接）";
 
   return `
-    <header class="top-header">
+    <header class="top-header" data-key="top-header">
       <div class="header-identity">
         <div class="signal-squircle">
           ${renderSteppedSignalSvg(activeBars, !displayAsOnline, signalColor)}
@@ -114,7 +111,6 @@ export function renderTopHeaderBar(
         >
           <svg
             class="refresh-svg ${spinning ? "spinning" : ""}"
-            ${spinDelayStyle}
             width="14"
             height="14"
             viewBox="0 0 16 16"
@@ -164,7 +160,7 @@ export function renderTopHeaderBar(
               stroke-linejoin="round"
             />
           </svg>
-          ${state.hasAvailableUpdateBadge ? '<span class="gear-badge-dot"></span>' : ""}
+          ${state.hasAvailableUpdateBadge ? '<span class="gear-badge-dot" data-key="gear-badge"></span>' : ""}
         </button>
       </div>
     </header>
@@ -205,11 +201,11 @@ export function renderSegmentedTabBar(state: AppViewStateDto): string {
   const buttons = tabs
     .map((t) => {
       const active = state.selectedTab === t.key ? "active" : "";
-      return `<button type="button" class="seg-btn ${active}" data-action="select-tab" data-tab="${t.key}"><span>${t.title}</span>${t.extra}</button>`;
+      return `<button type="button" class="seg-btn ${active}" data-key="tab:${t.key}" data-action="select-tab" data-tab="${t.key}"><span>${t.title}</span>${t.extra}</button>`;
     })
     .join("");
 
-  return `<nav class="segmented-wrap"><div class="segmented-track">${buttons}</div></nav>`;
+  return `<nav class="segmented-wrap" data-key="seg-tabs"><div class="segmented-track">${buttons}</div></nav>`;
 }
 
 export function renderOfflineGateView(state: AppViewStateDto): string {
@@ -218,7 +214,7 @@ export function renderOfflineGateView(state: AppViewStateDto): string {
     : "";
 
   return `
-    <section class="gate-wrap">
+    <section class="gate-wrap" data-key="gate-offline">
       <div class="gate-icon-box" style="opacity:0.75">
         ${renderSteppedSignalSvg(0, true, "var(--muted)", 20, 16)}
       </div>
@@ -253,7 +249,7 @@ export function renderReadAuthGateView(state: AppViewStateDto): string {
     : "";
 
   return `
-    <section class="gate-wrap">
+    <section class="gate-wrap" data-key="gate-auth">
       <div class="gate-icon-box" style="color:var(--orange)">
         <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
           <path
@@ -295,7 +291,7 @@ export function renderToastOverlay(
   const showOpenSettings =
     allowOpenSettingsLink && state.toastShowsOpenSettings && !state.isSettingsOpen;
   return `
-    <div class="toast-layer">
+    <div class="toast-layer" data-key="toast-layer">
       <div class="toast-box ${showOpenSettings ? "interactive" : ""}">
         <span class="toast-text">${escapeHtml(state.toastText)}</span>
         ${
@@ -310,7 +306,7 @@ export function renderToastOverlay(
 
 export function renderBottomStatusBar(leftText: string): string {
   return `
-    <footer class="bottom-bar">
+    <footer class="bottom-bar" data-key="bottom-bar">
       <span class="footer-status tabular">${escapeHtml(leftText)}</span>
       <button type="button" class="quit-btn" data-action="quit-app" title="退出 MiFiBar">退出</button>
     </footer>

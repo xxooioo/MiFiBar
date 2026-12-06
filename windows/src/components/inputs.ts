@@ -1,4 +1,5 @@
 import { HostIpc } from "../ipc";
+import { sanitizeInputValue } from "./inputSanitize";
 
 let isImeCurrentlySuspended = false;
 const composingElements = new WeakSet<HTMLElement>();
@@ -7,27 +8,40 @@ export function isElementComposing(el: HTMLElement): boolean {
   return composingElements.has(el);
 }
 
+function syncAsciiImeForTarget(target: EventTarget | null): void {
+  const el =
+    target instanceof Element ? target.closest("[data-ascii='true']") : null;
+  const shouldSuspend = Boolean(el);
+  if (shouldSuspend !== isImeCurrentlySuspended) {
+    isImeCurrentlySuspended = shouldSuspend;
+    void HostIpc.setAsciiImeMode(shouldSuspend);
+  }
+}
+
+/**
+ * Reconciles Windows IME suspension state against the live `document.activeElement`.
+ * Must be called after DOM updates that may remove a focused `[data-ascii="true"]` input
+ * (e.g. Enter-submitting custom hex / calibration or switching to built-in eSIM),
+ * because browsers do not fire `focusout` on removed nodes.
+ */
+export function syncAsciiImeWithActiveElement(): void {
+  syncAsciiImeForTarget(document.activeElement);
+}
+
 /**
  * Installs delegated IME & input-safety guards on the root container:
  * 1. `data-ascii="true"` inputs suspend Windows IME (`ImmAssociateContext`) on focus
- *    and strip non-ASCII characters (unless `data-allow-spaces="true"` is omitted/set).
+ *    and strip non-ASCII characters — except `data-field="router-cred"` which strictly
+ *    strips only `\r\n` so spaces and any non-ASCII password chars are never silently mutated.
  * 2. `data-pinyin-safe="true"` inputs lock `isComposing` between `compositionstart` and
  *    `compositionend` so Chromium's post-input `compositionend` never drops Chinese Pinyin characters.
+ * 3. `window.focus` re-syncs IME suspension when the flyout reopens with an ASCII field still focused.
  */
 export function installGlobalInputGuards(
   root: HTMLElement,
   onCommittedValue: (el: HTMLInputElement | HTMLTextAreaElement) => void,
+  onCompositionSettled?: () => void,
 ): void {
-  const syncAsciiImeForTarget = (target: EventTarget | null) => {
-    const el =
-      target instanceof Element ? target.closest("[data-ascii='true']") : null;
-    const shouldSuspend = Boolean(el);
-    if (shouldSuspend !== isImeCurrentlySuspended) {
-      isImeCurrentlySuspended = shouldSuspend;
-      void HostIpc.setAsciiImeMode(shouldSuspend);
-    }
-  };
-
   root.addEventListener("focusin", (ev) => {
     syncAsciiImeForTarget(ev.target);
   });
@@ -38,8 +52,9 @@ export function installGlobalInputGuards(
       syncAsciiImeForTarget(document.activeElement);
     });
     const t = ev.target;
-    if (t instanceof HTMLElement) {
+    if (t instanceof HTMLElement && composingElements.has(t)) {
       composingElements.delete(t);
+      onCompositionSettled?.();
     }
   });
 
@@ -48,6 +63,15 @@ export function installGlobalInputGuards(
       isImeCurrentlySuspended = false;
       void HostIpc.setAsciiImeMode(false);
     }
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && composingElements.has(active)) {
+      composingElements.delete(active);
+      onCompositionSettled?.();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    syncAsciiImeForTarget(document.activeElement);
   });
 
   root.addEventListener("compositionstart", (ev) => {
@@ -62,6 +86,7 @@ export function installGlobalInputGuards(
       composingElements.delete(t);
       sanitizeAsciiIfNeeded(t);
       onCommittedValue(t);
+      onCompositionSettled?.();
     }
   });
 
@@ -84,22 +109,12 @@ function sanitizeAsciiIfNeeded(
   if (el.dataset.ascii !== "true") {
     return;
   }
-  // Keep printable ASCII 0x20..0x7E (preserving spaces for passwords; strip control/non-ASCII).
-  const raw = el.value;
-  let cleaned = "";
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code >= 0x20 && code <= 0x7e) {
-      cleaned += raw[i];
-    }
-  }
-  if (cleaned !== raw) {
-    const pos = el.selectionStart ?? cleaned.length;
-    const diff = raw.length - cleaned.length;
-    el.value = cleaned;
-    const nextPos = Math.max(0, pos - diff);
+  const mode = el.dataset.field === "router-cred" ? "password" : "ascii";
+  const res = sanitizeInputValue(el.value, el.selectionStart, mode);
+  if (res.changed) {
+    el.value = res.value;
     try {
-      el.setSelectionRange(nextPos, nextPos);
+      el.setSelectionRange(res.caret, res.caret);
     } catch {
       // Ignore input types that don't support selection ranges.
     }

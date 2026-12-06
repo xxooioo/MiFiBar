@@ -151,6 +151,64 @@ private final class NotificationTokenBag {
     }
 }
 
+private final class LifecycleTeardownBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var routeMonitor: GatewayRouteMonitor?
+    private var timers: [String: DispatchSourceTimer] = [:]
+    private var taskCancels: [String: () -> Void] = [:]
+
+    func setRouteMonitor(_ monitor: GatewayRouteMonitor) {
+        lock.withLock {
+            routeMonitor = monitor
+        }
+    }
+
+    func setTimer(_ timer: DispatchSourceTimer?, key: String) {
+        lock.withLock {
+            if let timer {
+                timers[key] = timer
+            } else {
+                timers.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func setTaskCancel(_ cancel: (() -> Void)?, key: String) {
+        lock.withLock {
+            if let cancel {
+                taskCancels[key] = cancel
+            } else {
+                taskCancels.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func teardownAll() {
+        let (monitor, activeTimers, activeCancels) = lock.withLock {
+            let m = routeMonitor
+            let t = Array(timers.values)
+            let c = Array(taskCancels.values)
+            timers.removeAll()
+            taskCancels.removeAll()
+            return (m, t, c)
+        }
+        monitor?.onNetworkChange = nil
+        monitor?.onWillSleep = nil
+        monitor?.onSleepOrWake = nil
+        monitor?.stop()
+        for timer in activeTimers {
+            timer.cancel()
+        }
+        for cancel in activeCancels {
+            cancel()
+        }
+    }
+
+    deinit {
+        teardownAll()
+    }
+}
+
 @MainActor
 public final class MiFiViewModel: ObservableObject {
     /// Factory default LAN management IP on ZTE F50 Pro (`MU3356`).
@@ -217,10 +275,18 @@ public final class MiFiViewModel: ObservableObject {
     @Published public var connectionFeedbackIsError: Bool = false
     @Published public private(set) var updateState: AppUpdateState = .idle
     @Published public var smsDraftRecipient: String {
-        didSet { defaults.set(smsDraftRecipient, forKey: Keys.smsDraftRecipient) }
+        didSet {
+            if smsDraftRecipient != oldValue {
+                defaults.set(smsDraftRecipient, forKey: Keys.smsDraftRecipient)
+            }
+        }
     }
     @Published public var smsDraftBody: String {
-        didSet { defaults.set(smsDraftBody, forKey: Keys.smsDraftBody) }
+        didSet {
+            if smsDraftBody != oldValue {
+                defaults.set(smsDraftBody, forKey: Keys.smsDraftBody)
+            }
+        }
     }
 
     // MARK: - Internal Dependencies & State
@@ -274,6 +340,28 @@ public final class MiFiViewModel: ObservableObject {
         var rsrqCapturedAt: Date?
     }
 
+    private struct DerivedDevicesInputs: Equatable {
+        var stations: [RawStationEntry]
+        var userIpAddr: String
+        var aclMode: String
+        var blockedMacs: Set<String>
+        var localIdentity: LocalNetworkIdentity
+    }
+
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
+    private var lastPersistedSupportedCardsRaw: [String]?
+    private var lastPersistedSimSlotSchemeRaw: String?
+    private var lastPersistedCachedSnapshot: OverviewSnapshot?
+    private var lastPersistedCachedSnapshotIP: String?
+    private var pendingCachedSnapshotToFlush: (snapshot: OverviewSnapshot, ip: String)?
+    private var lastCachedSnapshotPersistedAt: Date?
+    private static let cachedSnapshotCoalesceInterval: TimeInterval = 60.0
+
+    private var cachedLocalIdentity: LocalNetworkIdentity?
+    private var lastDerivedDevicesInputs: DerivedDevicesInputs?
+    private var shouldClearReadAuthLatchOnNextPoll: Bool = false
+
     private var lastRawStations: [RawStationEntry] = []
     private var lastUserIpAddr: String = ""
     private var lastActiveCellRadio: ActiveCellRadioCache?
@@ -284,17 +372,38 @@ public final class MiFiViewModel: ObservableObject {
     private var overviewRequestSeq: UInt64 = 0
     private var lastAppliedOverviewSeq: UInt64 = 0
     private var lastSyncedSmsEpoch: UInt64?
+    private var updateActionGeneration: UInt64 = 0
 
-    private var pollLoopTask: Task<Void, Never>?
-    private var inFlightPollTask: Task<Void, Never>?
+    private let teardownBag = LifecycleTeardownBag()
+    private var pollLoopTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(pollLoopTask.map { t in { t.cancel() } }, key: "pollLoop") }
+    }
+    private var inFlightPollTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(inFlightPollTask.map { t in { t.cancel() } }, key: "inFlightPoll") }
+    }
     private var inFlightPollIncludesDetails: Bool = false
     private var inFlightPollIsPostWrite: Bool = false
-    private var activeTabDetailTask: Task<Void, Never>?
-    private var toastDismissTask: Task<Void, Never>?
-    private var graceTimerTask: Task<Void, Never>?
-    private var updateActionTask: Task<Void, Never>?
-    private var autoUpdateCheckTask: Task<Void, Never>?
-    private var periodicUpdateLoopTask: Task<Void, Never>?
+    private var activeTabDetailTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(activeTabDetailTask.map { t in { t.cancel() } }, key: "activeTabDetail") }
+    }
+    private var toastDismissTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(toastDismissTask.map { t in { t.cancel() } }, key: "toastDismiss") }
+    }
+    private var graceTimerTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(graceTimerTask.map { t in { t.cancel() } }, key: "graceTimer") }
+    }
+    private var updateActionTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(updateActionTask.map { t in { t.cancel() } }, key: "updateAction") }
+    }
+    private var autoUpdateCheckTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(autoUpdateCheckTask.map { t in { t.cancel() } }, key: "autoUpdateCheck") }
+    }
+    private var periodicUpdateLoopTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(periodicUpdateLoopTask.map { t in { t.cancel() } }, key: "periodicUpdateLoop") }
+    }
+    private var localIdentityRefreshTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(localIdentityRefreshTask.map { t in { t.cancel() } }, key: "localIdentityRefresh") }
+    }
     private var hasCompletedLaunchUpdateCheck: Bool = false
     private var lastSilentUpdateFailureAt: Date?
     private var graceDeadline: Date = .distantPast
@@ -304,11 +413,21 @@ public final class MiFiViewModel: ObservableObject {
     private var isSystemSleeping: Bool = false
     private var isForeignGatewayInCurrentEpoch: Bool = false
     private var consecutiveBackgroundFailures: Int = 0
-    private var backgroundPeriodicTimer: DispatchSourceTimer?
-    private var backgroundMidnightTimer: DispatchSourceTimer?
-    private var backgroundSettleTask: Task<Void, Never>?
-    private var backgroundDropConfirmTask: Task<Void, Never>?
-    private var backgroundSampleInFlightTask: Task<Void, Never>?
+    private var backgroundPeriodicTimer: DispatchSourceTimer? {
+        didSet { teardownBag.setTimer(backgroundPeriodicTimer, key: "bgPeriodic") }
+    }
+    private var backgroundMidnightTimer: DispatchSourceTimer? {
+        didSet { teardownBag.setTimer(backgroundMidnightTimer, key: "bgMidnight") }
+    }
+    private var backgroundSettleTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(backgroundSettleTask.map { t in { t.cancel() } }, key: "bgSettle") }
+    }
+    private var backgroundDropConfirmTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(backgroundDropConfirmTask.map { t in { t.cancel() } }, key: "bgDropConfirm") }
+    }
+    private var backgroundSampleInFlightTask: Task<Void, Never>? {
+        didSet { teardownBag.setTaskCancel(backgroundSampleInFlightTask.map { t in { t.cancel() } }, key: "bgSampleInFlight") }
+    }
     private let calendarOrZoneTokenBag = NotificationTokenBag()
 
     // MARK: - Initializers
@@ -387,14 +506,20 @@ public final class MiFiViewModel: ObservableObject {
         self.selectedTab = .overview
         self.smsDraftRecipient = defaults.string(forKey: Keys.smsDraftRecipient) ?? ""
         self.smsDraftBody = defaults.string(forKey: Keys.smsDraftBody) ?? ""
+        self.teardownBag.setRouteMonitor(routeMonitor)
+
+        self.lastPersistedSupportedCardsRaw = defaults.stringArray(forKey: Keys.supportedCards)
+        self.lastPersistedSimSlotSchemeRaw = defaults.string(forKey: Keys.simSlotScheme)
+        self.lastPersistedCachedSnapshotIP = defaults.string(forKey: Keys.cachedSnapshotIP)
 
         // Restore cached snapshot (with live speeds nil so UI displays `—` until first refresh)
         if defaults.string(forKey: Keys.cachedSnapshotIP) == self.gatewayIP,
            let data = defaults.data(forKey: Keys.cachedSnapshot),
-           var cached = try? JSONDecoder().decode(OverviewSnapshot.self, from: data) {
+           var cached = try? self.jsonDecoder.decode(OverviewSnapshot.self, from: data) {
             cached.downloadMbps = nil
             cached.uploadMbps = nil
             self.snapshot = cached
+            self.lastPersistedCachedSnapshot = cached
         }
     }
 
@@ -463,11 +588,115 @@ public final class MiFiViewModel: ObservableObject {
         currentSimSlotScheme != .singlePhysical && supportedCards.count > 1
     }
 
+    // MARK: - Persistence & Local Identity Helpers
+
+    private func persistSnapshotMetadataAndCache(
+        _ snap: OverviewSnapshot,
+        ip: String,
+        persistSnapshot: Bool,
+        forceSnapshotFlush: Bool = false
+    ) {
+        let cardsRaw = snap.supportedCards.map(\.rawValue)
+        if cardsRaw != lastPersistedSupportedCardsRaw {
+            defaults.set(cardsRaw, forKey: Keys.supportedCards)
+            lastPersistedSupportedCardsRaw = cardsRaw
+        }
+        let schemeRaw = snap.simSlotScheme.rawValue
+        if schemeRaw != lastPersistedSimSlotSchemeRaw {
+            defaults.set(schemeRaw, forKey: Keys.simSlotScheme)
+            lastPersistedSimSlotSchemeRaw = schemeRaw
+        }
+        guard persistSnapshot else { return }
+
+        var cacheable = snap
+        cacheable.downloadMbps = nil
+        cacheable.uploadMbps = nil
+        if cacheable == lastPersistedCachedSnapshot && ip == lastPersistedCachedSnapshotIP {
+            pendingCachedSnapshotToFlush = nil
+            return
+        }
+
+        let structuralChanged: Bool = {
+            guard let prev = lastPersistedCachedSnapshot, ip == lastPersistedCachedSnapshotIP else {
+                return true
+            }
+            return prev.deviceTitle != cacheable.deviceTitle
+                || prev.modelName != cacheable.modelName
+                || prev.deviceFamily != cacheable.deviceFamily
+                || prev.deviceDisplayName != cacheable.deviceDisplayName
+                || prev.firmwareVersion != cacheable.firmwareVersion
+                || prev.crVersion != cacheable.crVersion
+                || prev.hardwareVersion != cacheable.hardwareVersion
+                || prev.carrierName != cacheable.carrierName
+                || prev.networkBadge != cacheable.networkBadge
+                || prev.isConnected != cacheable.isConnected
+                || prev.pppStatusText != cacheable.pppStatusText
+                || prev.activeSim != cacheable.activeSim
+                || prev.simSlotScheme != cacheable.simSlotScheme
+                || prev.supportedCards != cacheable.supportedCards
+                || prev.writeSupportTier != cacheable.writeSupportTier
+                || prev.requiresAuthForRead != cacheable.requiresAuthForRead
+                || prev.isLockedAwaitingReadPassword != cacheable.isLockedAwaitingReadPassword
+                || (prev.batteryPercent != nil) != (cacheable.batteryPercent != nil)
+        }()
+
+        let now = nowProvider()
+        let intervalElapsed = lastCachedSnapshotPersistedAt.map {
+            abs(now.timeIntervalSince($0)) >= Self.cachedSnapshotCoalesceInterval
+        } ?? true
+
+        if forceSnapshotFlush || structuralChanged || intervalElapsed {
+            if let encoded = try? jsonEncoder.encode(cacheable) {
+                defaults.set(encoded, forKey: Keys.cachedSnapshot)
+                defaults.set(ip, forKey: Keys.cachedSnapshotIP)
+                lastPersistedCachedSnapshot = cacheable
+                lastPersistedCachedSnapshotIP = ip
+                lastCachedSnapshotPersistedAt = now
+                pendingCachedSnapshotToFlush = nil
+            }
+        } else {
+            pendingCachedSnapshotToFlush = (cacheable, ip)
+        }
+    }
+
+    /// Flushes any coalesced snapshot cache or idle traffic-ledger timestamp update to `UserDefaults`.
+    public func flushPendingPersistence() {
+        let now = nowProvider()
+        if let pending = pendingCachedSnapshotToFlush {
+            if pending.snapshot != lastPersistedCachedSnapshot || pending.ip != lastPersistedCachedSnapshotIP,
+               let encoded = try? jsonEncoder.encode(pending.snapshot) {
+                defaults.set(encoded, forKey: Keys.cachedSnapshot)
+                defaults.set(pending.ip, forKey: Keys.cachedSnapshotIP)
+                lastPersistedCachedSnapshot = pending.snapshot
+                lastPersistedCachedSnapshotIP = pending.ip
+                lastCachedSnapshotPersistedAt = now
+            }
+            pendingCachedSnapshotToFlush = nil
+        }
+        ledgerStore.flushIfNeeded(now: now)
+    }
+
+    private func refreshLocalIdentityInBackground() {
+        localIdentityRefreshTask?.cancel()
+        localIdentityRefreshTask = Task { [weak self] in
+            let identity = await Task.detached(priority: .utility) {
+                LocalNetworkInspector.activeIdentity()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.cachedLocalIdentity = identity
+        }
+    }
+
     // MARK: - Lifecycle & Zero-Packet Network Monitoring
 
     public func startMonitoring() {
-        isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
-        lastObservedRouterIPs = routeMonitor.activeRouterIPs()
+        let routers = routeMonitor.activeRouterIPs()
+        lastObservedRouterIPs = routers
+        let reachable = routeMonitor.checkReachable(gatewayIP: gatewayIP, knownActiveRouters: routers)
+        if isOnTargetNetwork != reachable {
+            isOnTargetNetwork = reachable
+        }
+        refreshLocalIdentityInBackground()
 
         routeMonitor.onNetworkChange = { [weak self] in
             Task { @MainActor [weak self] in
@@ -483,6 +712,7 @@ public final class MiFiViewModel: ObservableObject {
                 self.consecutiveBackgroundFailures = 0
                 self.lastActiveCellRadio = nil
                 self.disarmBackgroundSampling(cancelInFlight: true)
+                self.flushPendingPersistence()
                 await self.routerClient.resetSession()
             }
         }
@@ -494,9 +724,16 @@ public final class MiFiViewModel: ObservableObject {
                 self.isForeignGatewayInCurrentEpoch = false
                 self.consecutiveBackgroundFailures = 0
                 self.lastActiveCellRadio = nil
-                self.hasPollFailedInCurrentEpoch = false
-                self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
-                self.isOnTargetNetwork = self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP)
+                if self.hasPollFailedInCurrentEpoch {
+                    self.hasPollFailedInCurrentEpoch = false
+                }
+                let routers = self.routeMonitor.activeRouterIPs()
+                self.lastObservedRouterIPs = routers
+                let reachable = self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP, knownActiveRouters: routers)
+                if self.isOnTargetNetwork != reachable {
+                    self.isOnTargetNetwork = reachable
+                }
+                self.refreshLocalIdentityInBackground()
                 await self.routerClient.resetSession()
                 if self.isPopoverOpen {
                     await self.refreshNow()
@@ -516,14 +753,41 @@ public final class MiFiViewModel: ObservableObject {
         reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
     }
 
+    public func stopMonitoring() {
+        flushPendingPersistence()
+        disarmBackgroundSampling(cancelInFlight: true)
+        pollLoopTask?.cancel()
+        pollLoopTask = nil
+        inFlightPollTask?.cancel()
+        inFlightPollTask = nil
+        activeTabDetailTask?.cancel()
+        activeTabDetailTask = nil
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        graceTimerTask?.cancel()
+        graceTimerTask = nil
+        updateActionTask?.cancel()
+        updateActionTask = nil
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
+        periodicUpdateLoopTask?.cancel()
+        periodicUpdateLoopTask = nil
+        localIdentityRefreshTask?.cancel()
+        localIdentityRefreshTask = nil
+        teardownBag.teardownAll()
+    }
+
     private func handleNetworkEnvironmentChange() {
-        let reachable = routeMonitor.checkReachable(gatewayIP: gatewayIP)
         let currentRouters = routeMonitor.activeRouterIPs()
+        let reachable = routeMonitor.checkReachable(gatewayIP: gatewayIP, knownActiveRouters: currentRouters)
         let routeChanged = (reachable != isOnTargetNetwork) || (currentRouters != lastObservedRouterIPs)
         guard routeChanged else { return }
 
         lastObservedRouterIPs = currentRouters
-        hasPollFailedInCurrentEpoch = false
+        refreshLocalIdentityInBackground()
+        if hasPollFailedInCurrentEpoch {
+            hasPollFailedInCurrentEpoch = false
+        }
         isForeignGatewayInCurrentEpoch = false
         consecutiveBackgroundFailures = 0
         if !isWriteBusy {
@@ -534,7 +798,9 @@ public final class MiFiViewModel: ObservableObject {
 
         if reachable {
             cancelGracePeriod()
-            isOnTargetNetwork = true
+            if !isOnTargetNetwork {
+                isOnTargetNetwork = true
+            }
             if isPopoverOpen {
                 Task { await refreshNow() }
             } else {
@@ -546,10 +812,16 @@ public final class MiFiViewModel: ObservableObject {
                 // 10s debounce grace window on disconnect to prevent menu-bar flicker
                 extendGracePeriod(seconds: 10.0)
             }
-            isOnTargetNetwork = false
-            isInitialBootstrapPending = false
+            if isOnTargetNetwork {
+                isOnTargetNetwork = false
+            }
+            if isInitialBootstrapPending {
+                isInitialBootstrapPending = false
+            }
             if !isPopoverOpen {
-                isOnline = false
+                if isOnline {
+                    isOnline = false
+                }
             } else if !defaults.bool(forKey: Keys.gatewayManuallyPinned), !currentRouters.isEmpty {
                 Task { await refreshNow() }
             }
@@ -560,7 +832,9 @@ public final class MiFiViewModel: ObservableObject {
         graceTimerTask?.cancel()
         graceTimerTask = nil
         graceDeadline = .distantPast
-        isInGracePeriod = false
+        if isInGracePeriod {
+            isInGracePeriod = false
+        }
     }
 
     private func extendGracePeriod(seconds: TimeInterval) {
@@ -571,21 +845,31 @@ public final class MiFiViewModel: ObservableObject {
         }
         graceTimerTask?.cancel()
         graceDeadline = candidateDeadline
-        isInGracePeriod = true
+        if !isInGracePeriod {
+            isInGracePeriod = true
+        }
         graceTimerTask = Task { [weak self] in
             let ns = UInt64(clamped * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
             guard !Task.isCancelled, let self else { return }
             self.graceDeadline = .distantPast
-            self.isInGracePeriod = false
+            if self.isInGracePeriod {
+                self.isInGracePeriod = false
+            }
             // Zero-packet re-check after transient link bounce in case interface came back without a second key edge
-            if !self.isOnTargetNetwork, self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP) {
-                self.lastObservedRouterIPs = self.routeMonitor.activeRouterIPs()
-                self.hasPollFailedInCurrentEpoch = false
-                self.isForeignGatewayInCurrentEpoch = false
-                self.consecutiveBackgroundFailures = 0
-                self.isOnTargetNetwork = true
-                self.reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
+            if !self.isOnTargetNetwork {
+                let routers = self.routeMonitor.activeRouterIPs()
+                if self.routeMonitor.checkReachable(gatewayIP: self.gatewayIP, knownActiveRouters: routers) {
+                    self.lastObservedRouterIPs = routers
+                    if self.hasPollFailedInCurrentEpoch {
+                        self.hasPollFailedInCurrentEpoch = false
+                    }
+                    self.isForeignGatewayInCurrentEpoch = false
+                    self.consecutiveBackgroundFailures = 0
+                    self.isOnTargetNetwork = true
+                    self.refreshLocalIdentityInBackground()
+                    self.reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: true)
+                }
             }
         }
     }
@@ -809,8 +1093,7 @@ public final class MiFiViewModel: ObservableObject {
                     } else if self.snapshot?.requiresAuthForRead != true {
                         self.snapshot?.requiresAuthForRead = true
                     }
-                    self.defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
-                    self.defaults.set(parsed.snapshot.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
+                    self.persistSnapshotMetadataAndCache(parsed.snapshot, ip: ip, persistSnapshot: false)
                     self.disarmBackgroundSampling(cancelInFlight: false)
                     return
                 }
@@ -823,6 +1106,7 @@ public final class MiFiViewModel: ObservableObject {
                 mergedSnap.uploadMbps = nil
 
                 let now = self.nowProvider()
+                let prevLedgerRevision = self.ledgerStore.stateRevision
                 self.ledgerStore.ingestReading(
                     sim: mergedSnap.activeSim,
                     iccid: parsed.simIccid,
@@ -834,10 +1118,15 @@ public final class MiFiViewModel: ObservableObject {
                     scheme: mergedSnap.simSlotScheme,
                     now: now
                 )
+                // Always flush background checkpoints (especially 23:59:55 / 00:00:02 midnight boundaries) immediately
+                self.ledgerStore.flushIfNeeded(now: now)
+                let ledgerChanged = (self.ledgerStore.stateRevision != prevLedgerRevision)
 
                 self.consecutiveBackgroundFailures = 0
                 self.isForeignGatewayInCurrentEpoch = false
-                self.hasPollFailedInCurrentEpoch = false
+                if self.hasPollFailedInCurrentEpoch {
+                    self.hasPollFailedInCurrentEpoch = false
+                }
                 if !self.isOnline {
                     self.isOnline = true
                 }
@@ -846,16 +1135,18 @@ public final class MiFiViewModel: ObservableObject {
                 }
                 if self.snapshot != mergedSnap {
                     self.snapshot = mergedSnap
+                } else if ledgerChanged {
+                    self.objectWillChange.send()
                 }
                 self.lastRawStations = parsed.rawStations
                 self.lastUserIpAddr = parsed.userIpAddr
 
-                self.defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
-                self.defaults.set(mergedSnap.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
-                if let encoded = try? JSONEncoder().encode(mergedSnap) {
-                    self.defaults.set(encoded, forKey: Keys.cachedSnapshot)
-                    self.defaults.set(ip, forKey: Keys.cachedSnapshotIP)
-                }
+                self.persistSnapshotMetadataAndCache(
+                    mergedSnap,
+                    ip: ip,
+                    persistSnapshot: true,
+                    forceSnapshotFlush: true
+                )
 
                 if self.ledgerStore.hasPendingDropConfirmation(for: mergedSnap.activeSim, scheme: mergedSnap.simSlotScheme) {
                     self.scheduleBackgroundDropConfirmationIfNeeded()
@@ -877,15 +1168,23 @@ public final class MiFiViewModel: ObservableObject {
                      RouterClientError.httpStatus,
                      RouterClientError.invalidGatewayIP:
                     self.isForeignGatewayInCurrentEpoch = true
-                    self.hasPollFailedInCurrentEpoch = true
-                    self.isOnline = false
+                    if !self.hasPollFailedInCurrentEpoch {
+                        self.hasPollFailedInCurrentEpoch = true
+                    }
+                    if self.isOnline {
+                        self.isOnline = false
+                    }
                     self.lastActiveCellRadio = nil
                     self.disarmBackgroundSampling(cancelInFlight: false)
                 default:
                     self.consecutiveBackgroundFailures += 1
                     if self.consecutiveBackgroundFailures >= 2 {
-                        self.hasPollFailedInCurrentEpoch = true
-                        self.isOnline = false
+                        if !self.hasPollFailedInCurrentEpoch {
+                            self.hasPollFailedInCurrentEpoch = true
+                        }
+                        if self.isOnline {
+                            self.isOnline = false
+                        }
                         self.lastActiveCellRadio = nil
                     }
                 }
@@ -901,10 +1200,15 @@ public final class MiFiViewModel: ObservableObject {
     public func popoverDidOpen() {
         guard !isPopoverOpen else { return }
         isPopoverOpen = true
+        shouldClearReadAuthLatchOnNextPoll = true
         disarmBackgroundSampling(cancelInFlight: true)
         lastSyncedSmsEpoch = nil
         syncLaunchAtLoginFromSystem()
-        isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+        refreshLocalIdentityInBackground()
+        let reachable = routeMonitor.checkReachable(gatewayIP: gatewayIP)
+        if isOnTargetNetwork != reachable {
+            isOnTargetNetwork = reachable
+        }
 
         if var snap = snapshot, (snap.downloadMbps != nil || snap.uploadMbps != nil) {
             snap.downloadMbps = nil
@@ -912,9 +1216,14 @@ public final class MiFiViewModel: ObservableObject {
             snapshot = snap
         }
         if !isOnline {
-            isInitialBootstrapPending = isOnTargetNetwork && snapshot != nil && !hasPollFailedInCurrentEpoch
-            isConnecting = true
-        } else {
+            let bootstrap = isOnTargetNetwork && snapshot != nil && !hasPollFailedInCurrentEpoch
+            if isInitialBootstrapPending != bootstrap {
+                isInitialBootstrapPending = bootstrap
+            }
+            if !isConnecting {
+                isConnecting = true
+            }
+        } else if isInitialBootstrapPending {
             isInitialBootstrapPending = false
         }
 
@@ -923,9 +1232,15 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func popoverDidClose() {
-        isPopoverOpen = false
-        isConnecting = false
-        isInitialBootstrapPending = false
+        if isPopoverOpen {
+            isPopoverOpen = false
+        }
+        if isConnecting {
+            isConnecting = false
+        }
+        if isInitialBootstrapPending {
+            isInitialBootstrapPending = false
+        }
         popoverCloseGeneration &+= 1
         pollLoopTask?.cancel()
         pollLoopTask = nil
@@ -938,7 +1253,9 @@ public final class MiFiViewModel: ObservableObject {
         activeTabDetailTask = nil
 
         if !isOnTargetNetwork && switchingTargetSim == nil && !isWriteBusy {
-            isOnline = false
+            if isOnline {
+                isOnline = false
+            }
         }
 
         if var snap = snapshot, (snap.downloadMbps != nil || snap.uploadMbps != nil) {
@@ -946,6 +1263,7 @@ public final class MiFiViewModel: ObservableObject {
             snap.uploadMbps = nil
             snapshot = snap
         }
+        flushPendingPersistence()
         reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
         if ledgerStore.hasPendingDropConfirmation(for: snapshot?.activeSim, scheme: currentSimSlotScheme) {
             scheduleBackgroundDropConfirmationIfNeeded()
@@ -955,11 +1273,15 @@ public final class MiFiViewModel: ObservableObject {
     private func startOpenPopoverPolling() {
         pollLoopTask?.cancel()
         pollLoopTask = Task { [weak self] in
-            guard let self = self else { return }
             var tickIndex = 0
-            while !Task.isCancelled && self.isPopoverOpen {
-                let fetchAllDetails = (tickIndex % 2 == 0)
-                await self.performPollCycle(includeTabDetails: fetchAllDetails, supersedeInFlight: false)
+            while !Task.isCancelled {
+                let shouldContinue: Bool = await {
+                    guard let self, self.isPopoverOpen else { return false }
+                    let fetchAllDetails = (tickIndex % 2 == 0)
+                    await self.performPollCycle(includeTabDetails: fetchAllDetails, supersedeInFlight: false)
+                    return self.isPopoverOpen
+                }()
+                guard shouldContinue, !Task.isCancelled else { break }
                 tickIndex &+= 1
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
             }
@@ -968,6 +1290,8 @@ public final class MiFiViewModel: ObservableObject {
 
     public func refreshNow() async {
         lastSyncedSmsEpoch = nil
+        shouldClearReadAuthLatchOnNextPoll = false
+        await routerClient.clearReadAuthLatch(for: gatewayIP)
         await performPollCycle(includeTabDetails: true, supersedeInFlight: false)
     }
 
@@ -1040,8 +1364,13 @@ public final class MiFiViewModel: ObservableObject {
     ) async {
         let epoch = sessionEpoch
         var ip = gatewayIP
-        if !isOnline {
+        if !isOnline && !isConnecting {
             isConnecting = true
+        }
+
+        if shouldClearReadAuthLatchOnNextPoll {
+            shouldClearReadAuthLatchOnNextPoll = false
+            await routerClient.clearReadAuthLatch(for: ip)
         }
 
         do {
@@ -1053,8 +1382,8 @@ public final class MiFiViewModel: ObservableObject {
                   !Task.isCancelled,
                   reqSeq > lastAppliedOverviewSeq else {
                 if !isPopoverOpen {
-                    isConnecting = false
-                    isInitialBootstrapPending = false
+                    if isConnecting { isConnecting = false }
+                    if isInitialBootstrapPending { isInitialBootstrapPending = false }
                 }
                 return
             }
@@ -1071,6 +1400,7 @@ public final class MiFiViewModel: ObservableObject {
 
             // Update local anti-reset traffic ledger before publishing `snapshot`
             let now = nowProvider()
+            let prevLedgerRevision = ledgerStore.stateRevision
             ledgerStore.ingestReading(
                 sim: mergedSnap.activeSim,
                 iccid: parsed.result.simIccid,
@@ -1082,29 +1412,35 @@ public final class MiFiViewModel: ObservableObject {
                 scheme: mergedSnap.simSlotScheme,
                 now: now
             )
+            let ledgerChanged = (ledgerStore.stateRevision != prevLedgerRevision)
 
-            isConnecting = false
-            isInitialBootstrapPending = false
-            hasPollFailedInCurrentEpoch = false
+            if isConnecting { isConnecting = false }
+            if isInitialBootstrapPending { isInitialBootstrapPending = false }
+            if hasPollFailedInCurrentEpoch { hasPollFailedInCurrentEpoch = false }
             isForeignGatewayInCurrentEpoch = false
             consecutiveBackgroundFailures = 0
-            isOnline = true
-            isOnTargetNetwork = true
-            snapshot = mergedSnap
+            if !isOnline { isOnline = true }
+            if !isOnTargetNetwork { isOnTargetNetwork = true }
+            if snapshot != mergedSnap {
+                snapshot = mergedSnap
+            } else if ledgerChanged {
+                objectWillChange.send()
+            }
             if !supportsSimSwitching && selectedTab == .sim {
                 selectedTab = .overview
             }
             lastRawStations = parsed.result.rawStations
             lastUserIpAddr = parsed.result.userIpAddr
 
-            // Cache snapshot & hardware-supported SIM slots for instant cold/offline open
-            defaults.set(mergedSnap.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
-            defaults.set(mergedSnap.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
-            if let encoded = try? JSONEncoder().encode(mergedSnap) {
-                defaults.set(encoded, forKey: Keys.cachedSnapshot)
-                defaults.set(ip, forKey: Keys.cachedSnapshotIP)
-            }
+            // Cache snapshot & hardware-supported SIM slots (coalesced to avoid 2.5s `UserDefaults` write storms)
+            persistSnapshotMetadataAndCache(
+                mergedSnap,
+                ip: ip,
+                persistSnapshot: true,
+                forceSnapshotFlush: !isPopoverOpen
+            )
             if !isPopoverOpen {
+                ledgerStore.flushIfNeeded(now: now)
                 reconcileBackgroundSamplingSchedule(triggerInitialSettleSample: false)
             }
 
@@ -1128,17 +1464,17 @@ public final class MiFiViewModel: ObservableObject {
                   reqSeq > lastAppliedOverviewSeq,
                   !isCancelled else {
                 if !isPopoverOpen {
-                    isConnecting = false
-                    isInitialBootstrapPending = false
+                    if isConnecting { isConnecting = false }
+                    if isInitialBootstrapPending { isInitialBootstrapPending = false }
                 }
                 return
             }
-            isConnecting = false
-            isInitialBootstrapPending = false
+            if isConnecting { isConnecting = false }
+            if isInitialBootstrapPending { isInitialBootstrapPending = false }
             // During active SIM switch (~15-30s), brief poll hiccups are expected; don't drop UI to offline screen
             if switchingTargetSim == nil {
-                hasPollFailedInCurrentEpoch = true
-                isOnline = false
+                if !hasPollFailedInCurrentEpoch { hasPollFailedInCurrentEpoch = true }
+                if isOnline { isOnline = false }
                 lastActiveCellRadio = nil
                 switch error {
                 case RouterClientError.notF50Pro,
@@ -1168,8 +1504,20 @@ public final class MiFiViewModel: ObservableObject {
               snapshot?.isLockedAwaitingReadPassword != true,
               !Task.isCancelled else { return }
 
+        // Reuse cached local network identity off MainActor (refreshed on network change, wake, and popover open)
+        let localId: LocalNetworkIdentity
+        if let cached = cachedLocalIdentity {
+            localId = cached
+        } else {
+            let fresh = await Task.detached(priority: .utility) {
+                LocalNetworkInspector.activeIdentity()
+            }.value
+            guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
+            cachedLocalIdentity = fresh
+            localId = fresh
+        }
+
         // Always update quick device count from `station_list` on Overview; fetch full ACL/SMS when needed
-        let localId = LocalNetworkInspector.activeIdentity()
         if selectedTab == .devices || (includeTabDetails && onlineDevices.isEmpty) {
             if let devResult = try? await routerClient.fetchDevicesAndAcl(
                 ip: ip,
@@ -1177,25 +1525,55 @@ public final class MiFiViewModel: ObservableObject {
                 userIpAddr: userIpAddr,
                 localIdentity: localId
             ), epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled {
-                onlineDevices = devResult.online
-                blockedDevices = devResult.blocked
-                aclMode = devResult.acl.aclMode.isEmpty ? "2" : devResult.acl.aclMode
+                if onlineDevices != devResult.online {
+                    onlineDevices = devResult.online
+                }
+                if blockedDevices != devResult.blocked {
+                    blockedDevices = devResult.blocked
+                }
+                let nextAclMode = devResult.acl.aclMode.isEmpty ? "2" : devResult.acl.aclMode
+                if aclMode != nextAclMode {
+                    aclMode = nextAclMode
+                }
+                let activeBlockedMacs = nextAclMode == "2" ? Set(devResult.blocked.map(\.wireMac)) : Set<String>()
+                lastDerivedDevicesInputs = DerivedDevicesInputs(
+                    stations: rawStations,
+                    userIpAddr: userIpAddr,
+                    aclMode: nextAclMode,
+                    blockedMacs: activeBlockedMacs,
+                    localIdentity: localId
+                )
             }
         } else {
             // Keep online device count fresh from overview's `station_list` without extra requests
             let activeBlockedMacs = aclMode == "2" ? Set(blockedDevices.map(\.wireMac)) : Set<String>()
-            onlineDevices = TelemetryParser.parseConnectedDevices(
+            let derivedInputs = DerivedDevicesInputs(
                 stations: rawStations,
-                hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
                 userIpAddr: userIpAddr,
-                localIPv4s: localId.ipv4Addresses,
-                localMacsLower: localId.macAddressesLower
-            ).filter { $0.isSelf || !activeBlockedMacs.contains($0.wireMac) }
+                aclMode: aclMode,
+                blockedMacs: activeBlockedMacs,
+                localIdentity: localId
+            )
+            if derivedInputs != lastDerivedDevicesInputs {
+                let updated = TelemetryParser.parseConnectedDevices(
+                    stations: rawStations,
+                    hostNameOverrides: Dictionary(uniqueKeysWithValues: onlineDevices.map { ($0.wireMac, $0.name) }),
+                    userIpAddr: userIpAddr,
+                    localIPv4s: localId.ipv4Addresses,
+                    localMacsLower: localId.macAddressesLower
+                ).filter { $0.isSelf || !activeBlockedMacs.contains($0.wireMac) }
+                lastDerivedDevicesInputs = derivedInputs
+                if onlineDevices != updated {
+                    onlineDevices = updated
+                }
+            }
         }
 
         guard epoch == sessionEpoch, closeGen == popoverCloseGeneration, !Task.isCancelled else { return }
 
-        let localUnreadCount = smsItems.filter { $0.tag == .unread }.count
+        let localUnreadCount = smsItems.reduce(into: 0) { count, item in
+            if item.tag == .unread { count += 1 }
+        }
         let smsNeedsSync = (smsItems.isEmpty && unreadSmsCount > 0)
             || (!smsItems.isEmpty && localUnreadCount != unreadSmsCount)
             || (lastSyncedSmsEpoch != epoch)
@@ -1205,16 +1583,22 @@ public final class MiFiViewModel: ObservableObject {
                closeGen == popoverCloseGeneration,
                !Task.isCancelled {
                 lastSyncedSmsEpoch = epoch
-                smsItems = smsResult.items
-                smsUsedCount = smsResult.used
-                smsTotalCapacity = smsResult.total
+                if smsItems != smsResult.items {
+                    smsItems = smsResult.items
+                }
+                if smsUsedCount != smsResult.used {
+                    smsUsedCount = smsResult.used
+                }
+                if smsTotalCapacity != smsResult.total {
+                    smsTotalCapacity = smsResult.total
+                }
             }
         }
     }
 
     /// Probes `initialIP` first when it is reachable on an active subnet; if unreachable or not `MU3356` and the user
     /// has not manually pinned a custom IP in Settings, probes active physical/USB `SCDynamicStore` router IPs via
-    /// unauthenticated `fetchOverview` and adopts the first verified `MU3356` gateway.
+    /// unauthenticated `fetchOverview` and adopts the first verified ZTE gateway.
     private func fetchOverviewWithAutoDiscoveryIfNeeded(
         initialIP: String,
         epoch: UInt64
@@ -1225,18 +1609,41 @@ public final class MiFiViewModel: ObservableObject {
             return (initialIP, res)
         }
 
+        // Steady-state fast path: when already verified online on the active target network, probe `initialIP`
+        // directly with 0 `SCDynamicStore` IPC and only fall back to active router discovery on failure.
+        var fastPathError: Error?
+        if isOnline && isOnTargetNetwork {
+            do {
+                let res = try await routerClient.fetchOverview(ip: initialIP)
+                return (initialIP, res)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                fastPathError = error
+            }
+        }
+
         let candidates: [String] = {
-            let activeRouters = routeMonitor.activeRouterIPs().filter { $0 != initialIP }
-            guard !activeRouters.isEmpty else { return [initialIP] }
-            if routeMonitor.checkReachable(gatewayIP: initialIP) {
-                return [initialIP] + activeRouters
+            let activeRouters = routeMonitor.activeRouterIPs()
+            let others = activeRouters.filter { $0 != initialIP }
+            if fastPathError != nil {
+                return others
+            }
+            guard !others.isEmpty else { return [initialIP] }
+            if routeMonitor.checkReachable(gatewayIP: initialIP, knownActiveRouters: activeRouters) {
+                return [initialIP] + others
             } else {
                 // Skip waiting for an unreachable default subnet timeout when an active router gateway is present!
-                return activeRouters + [initialIP]
+                return others + [initialIP]
             }
         }()
 
-        var lastError: Error?
+        var lastError: Error? = fastPathError
         for candidate in candidates {
             guard epoch == sessionEpoch else { throw CancellationError() }
             do {
@@ -1244,9 +1651,12 @@ public final class MiFiViewModel: ObservableObject {
                 if candidate != self.gatewayIP, epoch == sessionEpoch {
                     resetGatewayRuntimeState()
                     await routerClient.resetSession(preservingIP: candidate)
+                    guard epoch == sessionEpoch else { throw CancellationError() }
                     self.gatewayIP = candidate
                     defaults.set(candidate, forKey: Keys.gatewayIP)
-                    self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: candidate)
+                    let routers = routeMonitor.activeRouterIPs()
+                    self.lastObservedRouterIPs = routers
+                    self.isOnTargetNetwork = routeMonitor.checkReachable(gatewayIP: candidate, knownActiveRouters: routers)
                 }
                 return (candidate, res)
             } catch is CancellationError {
@@ -1264,23 +1674,24 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     private func resetGatewayRuntimeState() {
-        isOnline = false
-        isConnecting = false
-        isInitialBootstrapPending = false
-        hasPollFailedInCurrentEpoch = false
+        if isOnline { isOnline = false }
+        if isConnecting { isConnecting = false }
+        if isInitialBootstrapPending { isInitialBootstrapPending = false }
+        if hasPollFailedInCurrentEpoch { hasPollFailedInCurrentEpoch = false }
         isForeignGatewayInCurrentEpoch = false
         consecutiveBackgroundFailures = 0
-        snapshot = nil
-        onlineDevices = []
-        blockedDevices = []
-        aclMode = "2"
-        smsItems = []
-        smsUsedCount = 0
-        smsTotalCapacity = 150
+        if snapshot != nil { snapshot = nil }
+        if !onlineDevices.isEmpty { onlineDevices = [] }
+        if !blockedDevices.isEmpty { blockedDevices = [] }
+        if aclMode != "2" { aclMode = "2" }
+        if !smsItems.isEmpty { smsItems = [] }
+        if smsUsedCount != 0 { smsUsedCount = 0 }
+        if smsTotalCapacity != 150 { smsTotalCapacity = 150 }
         lastSyncedSmsEpoch = nil
         lastRawStations = []
         lastUserIpAddr = ""
         lastActiveCellRadio = nil
+        lastDerivedDevicesInputs = nil
     }
 
     private static func splitBandSummary(_ summary: String) -> (band: String?, bw: String?) {
@@ -1477,16 +1888,43 @@ public final class MiFiViewModel: ObservableObject {
                   !Task.isCancelled else { return }
             switch tab {
             case .devices:
-                let localId = LocalNetworkInspector.activeIdentity()
+                let localId: LocalNetworkIdentity
+                if let cached = self.cachedLocalIdentity {
+                    localId = cached
+                } else {
+                    let fresh = await Task.detached(priority: .utility) {
+                        LocalNetworkInspector.activeIdentity()
+                    }.value
+                    guard epoch == self.sessionEpoch,
+                          closeGen == self.popoverCloseGeneration,
+                          !Task.isCancelled else { return }
+                    self.cachedLocalIdentity = fresh
+                    localId = fresh
+                }
                 if let res = try? await self.routerClient.fetchDevicesAndAcl(
                     ip: ip,
                     rawStations: stations,
                     userIpAddr: userIp,
                     localIdentity: localId
                 ), epoch == self.sessionEpoch, closeGen == self.popoverCloseGeneration, !Task.isCancelled {
-                    self.onlineDevices = res.online
-                    self.blockedDevices = res.blocked
-                    self.aclMode = res.acl.aclMode.isEmpty ? "2" : res.acl.aclMode
+                    if self.onlineDevices != res.online {
+                        self.onlineDevices = res.online
+                    }
+                    if self.blockedDevices != res.blocked {
+                        self.blockedDevices = res.blocked
+                    }
+                    let nextAclMode = res.acl.aclMode.isEmpty ? "2" : res.acl.aclMode
+                    if self.aclMode != nextAclMode {
+                        self.aclMode = nextAclMode
+                    }
+                    let activeBlockedMacs = nextAclMode == "2" ? Set(res.blocked.map(\.wireMac)) : Set<String>()
+                    self.lastDerivedDevicesInputs = DerivedDevicesInputs(
+                        stations: stations,
+                        userIpAddr: userIp,
+                        aclMode: nextAclMode,
+                        blockedMacs: activeBlockedMacs,
+                        localIdentity: localId
+                    )
                 }
             case .sms:
                 if let res = try? await self.routerClient.fetchSmsAndCapacity(ip: ip),
@@ -1494,9 +1932,15 @@ public final class MiFiViewModel: ObservableObject {
                    closeGen == self.popoverCloseGeneration,
                    !Task.isCancelled {
                     self.lastSyncedSmsEpoch = epoch
-                    self.smsItems = res.items
-                    self.smsUsedCount = res.used
-                    self.smsTotalCapacity = res.total
+                    if self.smsItems != res.items {
+                        self.smsItems = res.items
+                    }
+                    if self.smsUsedCount != res.used {
+                        self.smsUsedCount = res.used
+                    }
+                    if self.smsTotalCapacity != res.total {
+                        self.smsTotalCapacity = res.total
+                    }
                 }
             case .overview, .sim:
                 break
@@ -1566,14 +2010,19 @@ public final class MiFiViewModel: ObservableObject {
 
     /// Reconciles `launchAtLogin` against macOS Login Items (`0` writes to `SMAppService`; never mutates `autoHideWhenDisconnected`).
     public func syncLaunchAtLoginFromSystem() {
+        (credentials as? ClassicKeychainStore)?.invalidateExistenceCache()
         switch loginItems.status() {
         case .enabled:
-            needsLoginItemApproval = false
+            if needsLoginItemApproval {
+                needsLoginItemApproval = false
+            }
             if !launchAtLogin {
                 launchAtLogin = true
             }
         case .notRegistered:
-            needsLoginItemApproval = false
+            if needsLoginItemApproval {
+                needsLoginItemApproval = false
+            }
             if launchAtLogin {
                 launchAtLogin = false
             }
@@ -1882,13 +2331,12 @@ public final class MiFiViewModel: ObservableObject {
                 await client.clearRejectedLatch(for: trimmedIP)
             }
             snapshot = parsed.snapshot
-            defaults.set(parsed.snapshot.supportedCards.map(\.rawValue), forKey: Keys.supportedCards)
-            defaults.set(parsed.snapshot.simSlotScheme.rawValue, forKey: Keys.simSlotScheme)
+            persistSnapshotMetadataAndCache(parsed.snapshot, ip: trimmedIP, persistSnapshot: false)
             if !supportsSimSwitching && selectedTab == .sim {
                 selectedTab = .overview
             }
-            isOnline = true
-            isConnecting = false
+            if !isOnline { isOnline = true }
+            if isConnecting { isConnecting = false }
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
 
             let labelModel = !parsed.snapshot.deviceDisplayName.isEmpty
@@ -1928,6 +2376,8 @@ public final class MiFiViewModel: ObservableObject {
         let ip = (targetIP ?? gatewayIP).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else { return }
         credentialMutationEpoch &+= 1
+        let mutationEpoch = credentialMutationEpoch
+        let ipSnapshot = gatewayIP
         credentials.deletePassword(for: ip)
         connectionFeedbackText = nil
         connectionFeedbackIsError = false
@@ -1938,8 +2388,12 @@ public final class MiFiViewModel: ObservableObject {
             await client.clearRejectedLatch(for: ip)
             if isCurrent {
                 await client.resetSession()
+                guard let self,
+                      self.credentialMutationEpoch == mutationEpoch,
+                      self.gatewayIP == ipSnapshot,
+                      !self.isWriteLocked else { return }
                 if needsReadAuth {
-                    await self?.refreshAfterWrite(includeTabDetails: false)
+                    await self.refreshAfterWrite(includeTabDetails: false)
                 }
             }
         }
@@ -2012,6 +2466,7 @@ public final class MiFiViewModel: ObservableObject {
             if let idx = onlineDevices.firstIndex(where: { $0.id == device.id }) {
                 onlineDevices[idx].name = validName
             }
+            lastDerivedDevicesInputs = nil
             await refreshActiveTabDetails()
             showToast("已重命名为「\(validName)」")
             return true
@@ -2028,24 +2483,23 @@ public final class MiFiViewModel: ObservableObject {
         }
         let ip = gatewayIP
         let userIp = lastUserIpAddr
-        let localId = LocalNetworkInspector.activeIdentity()
         let allowExp = allowUnverifiedZteWrites
         let client = routerClient
 
         do {
             try await runProtectedWrite {
+                // Always read real-time `getifaddrs` right before ACL write so this Mac can never be blacklisted
+                let liveLocalId = LocalNetworkInspector.activeIdentity()
                 try await client.blockDevice(
                     ip: ip,
                     device: device,
                     userIpAddr: userIp,
-                    localIdentity: localId,
+                    localIdentity: liveLocalId,
                     allowUnverifiedWrites: allowExp
                 )
             }
+            lastDerivedDevicesInputs = nil
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
-            if isPopoverOpen {
-                await refreshActiveTabDetails()
-            }
             showToast("已将「\(device.name)」加入黑名单")
             return true
         } catch {
@@ -2066,10 +2520,8 @@ public final class MiFiViewModel: ObservableObject {
                     allowUnverifiedWrites: allowExp
                 )
             }
+            lastDerivedDevicesInputs = nil
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
-            if isPopoverOpen {
-                await refreshActiveTabDetails()
-            }
             showToast("已将「\(device.name)」移出黑名单")
             return true
         } catch {
@@ -2252,9 +2704,6 @@ public final class MiFiViewModel: ObservableObject {
                 smsDraftBody = ""
             }
             await refreshAfterWrite(includeTabDetails: isPopoverOpen)
-            if isPopoverOpen {
-                await refreshActiveTabDetails()
-            }
             showToast("短信已发送至 \(recipient.trimmingCharacters(in: .whitespacesAndNewlines))")
             return true
         } catch {
@@ -2362,16 +2811,20 @@ public final class MiFiViewModel: ObservableObject {
             autoUpdateCheckTask = nil
             switch updateState {
             case .available(let release) where release.isPrerelease:
+                updateActionGeneration &+= 1
                 updateState = .idle
             case .failed(_, let .some(release)) where release.isPrerelease:
+                updateActionGeneration &+= 1
                 updateState = .idle
             case .upToDate:
+                updateActionGeneration &+= 1
                 updateState = .idle
             default:
                 break
             }
         } else if !wasEnabled && enabled {
             if case .upToDate = updateState {
+                updateActionGeneration &+= 1
                 updateState = .idle
             }
         }
@@ -2451,6 +2904,8 @@ public final class MiFiViewModel: ObservableObject {
         autoUpdateCheckTask?.cancel()
         autoUpdateCheckTask = nil
         updateActionTask?.cancel()
+        updateActionGeneration &+= 1
+        let generation = updateActionGeneration
         updateState = .checking
         let updater = appUpdater
         let includePrerelease = includePrereleaseUpdates
@@ -2460,24 +2915,24 @@ public final class MiFiViewModel: ObservableObject {
             do {
                 if let release = try await updater.checkForUpdates(includePrerelease: includePrerelease),
                    (self.includePrereleaseUpdates || !release.isPrerelease) {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                     self.hasCompletedLaunchUpdateCheck = true
                     self.lastSilentUpdateFailureAt = nil
                     self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .available(release)
                 } else {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                     self.hasCompletedLaunchUpdateCheck = true
                     self.lastSilentUpdateFailureAt = nil
                     self.defaults.set(self.nowProvider().timeIntervalSince1970, forKey: Keys.lastUpdateCheckTimestamp)
                     self.updateState = .upToDate(checkedVersion: updater.currentVersion)
                 }
             } catch is CancellationError {
-                if case .checking = self.updateState {
+                if self.updateActionGeneration == generation, case .checking = self.updateState {
                     self.updateState = .idle
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.updateState = .failed(message: msg, fallbackRelease: nil)
             }
@@ -2511,20 +2966,33 @@ public final class MiFiViewModel: ObservableObject {
         }
 
         updateActionTask?.cancel()
+        updateActionGeneration &+= 1
+        let generation = updateActionGeneration
         updateState = .downloading(targetRelease, progress: 0.0)
         let updater = appUpdater
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await updater.downloadVerifyAndInstall(release: targetRelease) { [weak self] stage in
-                    guard let self, !Task.isCancelled else { return }
-                    self.updateState = stage
-                }
+                try await updater.downloadVerifyAndInstall(
+                    release: targetRelease,
+                    canProceedBeforeTerminate: { [weak self] in
+                        guard let self, self.updateActionGeneration == generation else { return false }
+                        return !self.isWriteLocked
+                    },
+                    onStageChange: { [weak self] stage in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.updateActionGeneration == generation else { return }
+                        self.updateState = stage
+                    }
+                )
             } catch is CancellationError {
-                self.updateState = .available(targetRelease)
+                if self.updateActionGeneration == generation {
+                    self.updateState = .available(targetRelease)
+                }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.updateActionGeneration == generation else { return }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 self.updateState = .failed(message: msg, fallbackRelease: targetRelease)
             }
@@ -2534,6 +3002,7 @@ public final class MiFiViewModel: ObservableObject {
     }
 
     public func cancelUpdateDownload() {
+        updateActionGeneration &+= 1
         updateActionTask?.cancel()
         updateActionTask = nil
         switch updateState {

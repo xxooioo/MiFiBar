@@ -8,12 +8,47 @@ struct OverviewTabView: View {
     var body: some View {
         let snap = viewModel.snapshot
         let traffic = viewModel.trafficSummary(for: snap?.activeSim)
+        let todayTotalGB = viewModel.totalTodayTrafficUsedGB
+        let monthTotalGB = viewModel.totalTrafficUsedGB
+        let supportsSimSwitching = viewModel.supportsSimSwitching
 
         MagpieScrollView {
             VStack(spacing: 10) {
-                speedAndThermalCard(snap: snap)
-                cellularSignalCard(snap: snap)
-                trafficCard(traffic: traffic)
+                SpeedAndThermalCardView(
+                    theme: theme,
+                    downloadMbps: snap?.downloadMbps,
+                    uploadMbps: snap?.uploadMbps,
+                    cpuTempC: snap?.cpuTempC,
+                    thermalLevel: snap?.thermalLevel ?? .unknown,
+                    batteryPercent: snap?.batteryPercent,
+                    isBatteryCharging: snap?.isBatteryCharging == true
+                )
+                .equatable()
+
+                CellularSignalCardView(
+                    theme: theme,
+                    rsrp: snap?.rsrp,
+                    rsrpGrade: snap?.rsrpGrade,
+                    sinr: snap?.sinr,
+                    sinrGrade: snap?.sinrGrade,
+                    rsrq: snap?.rsrq,
+                    rsrqGrade: snap?.rsrqGrade,
+                    bandAndQciText: Self.resolveBandAndQciFooterText(snap),
+                    dlUlQamText: Self.resolveDlUlQamFooterText(snap)
+                )
+                .equatable()
+
+                TrafficSummaryCardView(
+                    theme: theme,
+                    traffic: traffic,
+                    todayTotalGB: todayTotalGB,
+                    monthTotalGB: monthTotalGB,
+                    supportsSimSwitching: supportsSimSwitching,
+                    onOpenSettings: {
+                        viewModel.isSettingsOpen = true
+                    }
+                )
+                .equatable()
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
@@ -21,20 +56,62 @@ struct OverviewTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
-    private func speedAndThermalCard(snap: OverviewSnapshot?) -> some View {
+    private static func resolveBandAndQciFooterText(_ snap: OverviewSnapshot?) -> String {
+        guard let snap else { return "—" }
+        var parts: [String] = []
+        if !snap.bandSummary.isEmpty && snap.bandSummary != "—" {
+            parts.append(snap.bandSummary)
+        }
+        if let qci = snap.qciLabel, !qci.isEmpty {
+            parts.append(qci)
+        } else {
+            let legacyFirst = snap.qciSummary.components(separatedBy: " · ").first ?? ""
+            if legacyFirst.hasPrefix("QCI ") {
+                parts.append(legacyFirst)
+            }
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
+    private static func resolveDlUlQamFooterText(_ snap: OverviewSnapshot?) -> String {
+        guard let snap else { return "—" }
+        let raw = snap.modulationSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw != "调制 —" else {
+            return "—"
+        }
+        // `modulationSummary` is formatted as `"调制 DL <dl> · UL <ul>"`
+        if raw.hasPrefix("调制 ") {
+            let body = String(raw.dropFirst(3))
+            let converted = body
+                .replacingOccurrences(of: "DL ", with: "下行 ")
+                .replacingOccurrences(of: "UL ", with: "上行 ")
+            return converted
+        }
+        return raw
+    }
+}
+
+private struct SpeedAndThermalCardView: View, Equatable {
+    let theme: MagpieTheme
+    let downloadMbps: Double?
+    let uploadMbps: Double?
+    let cpuTempC: Int?
+    let thermalLevel: ThermalLevel
+    let batteryPercent: Int?
+    let isBatteryCharging: Bool
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("实时速率与温度")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(theme.text)
                 Spacer()
-                if let pct = snap?.batteryPercent {
-                    let isCharging = snap?.isBatteryCharging == true
-                    let isLow = pct <= 20 && !isCharging
-                    let badgeColor: Color = isCharging ? theme.green : (isLow ? theme.red : theme.muted)
+                if let pct = batteryPercent {
+                    let isLow = pct <= 20 && !isBatteryCharging
+                    let badgeColor: Color = isBatteryCharging ? theme.green : (isLow ? theme.red : theme.muted)
                     HStack(spacing: 3) {
-                        Image(systemName: isCharging ? "bolt.fill" : (pct <= 20 ? "battery.25" : "battery.100"))
+                        Image(systemName: isBatteryCharging ? "bolt.fill" : (pct <= 20 ? "battery.25" : "battery.100"))
                             .font(.system(size: 10, weight: .semibold))
                         Text("\(pct)%")
                             .font(.system(size: 11, weight: .semibold))
@@ -45,7 +122,7 @@ struct OverviewTabView: View {
                     .padding(.vertical, 2)
                     .background(
                         Capsule()
-                            .fill((isCharging || isLow) ? badgeColor.opacity(0.13) : theme.track)
+                            .fill((isBatteryCharging || isLow) ? badgeColor.opacity(0.13) : theme.track)
                     )
                 }
             }
@@ -54,16 +131,16 @@ struct OverviewTabView: View {
                 speedMetricTile(
                     label: "下行速率",
                     arrowSystemName: "arrow.down",
-                    mbps: snap?.downloadMbps
+                    mbps: downloadMbps
                 )
                 speedMetricTile(
                     label: "上行速率",
                     arrowSystemName: "arrow.up",
-                    mbps: snap?.uploadMbps
+                    mbps: uploadMbps
                 )
                 cpuThermalTile(
-                    tempC: snap?.cpuTempC,
-                    level: snap?.thermalLevel ?? .unknown
+                    tempC: cpuTempC,
+                    level: thermalLevel
                 )
             }
         }
@@ -165,8 +242,27 @@ struct OverviewTabView: View {
         )
     }
 
-    @ViewBuilder
-    private func cellularSignalCard(snap: OverviewSnapshot?) -> some View {
+    private func formatSpeed(_ mbps: Double?) -> String {
+        guard let mbps else { return "—" }
+        if mbps >= 100 {
+            return String(format: "%.0f", mbps)
+        }
+        return String(format: "%.1f", mbps)
+    }
+}
+
+private struct CellularSignalCardView: View, Equatable {
+    let theme: MagpieTheme
+    let rsrp: Double?
+    let rsrpGrade: SignalGrade?
+    let sinr: Double?
+    let sinrGrade: SignalGrade?
+    let rsrq: Double?
+    let rsrqGrade: SignalGrade?
+    let bandAndQciText: String
+    let dlUlQamText: String
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("蜂窝信号")
@@ -178,30 +274,30 @@ struct OverviewTabView: View {
             HStack(spacing: 8) {
                 signalMetricTile(
                     label: "RSRP",
-                    value: snap?.rsrp,
+                    value: rsrp,
                     unit: "dBm",
-                    grade: snap?.rsrpGrade
+                    grade: rsrpGrade
                 )
                 signalMetricTile(
                     label: "SINR",
-                    value: snap?.sinr,
+                    value: sinr,
                     unit: "dB",
-                    grade: snap?.sinrGrade
+                    grade: sinrGrade
                 )
                 signalMetricTile(
                     label: "RSRQ",
-                    value: snap?.rsrq,
+                    value: rsrq,
                     unit: "dB",
-                    grade: snap?.rsrqGrade
+                    grade: rsrqGrade
                 )
             }
 
             HStack(spacing: 0) {
-                Text(resolveBandAndQciFooterText(snap))
+                Text(bandAndQciText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.9)
                 Spacer(minLength: 8)
-                Text(resolveDlUlQamFooterText(snap))
+                Text(dlUlQamText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.9)
             }
@@ -211,40 +307,6 @@ struct OverviewTabView: View {
         }
         .padding(14)
         .magpieCard(cornerRadius: 12)
-    }
-
-    private func resolveBandAndQciFooterText(_ snap: OverviewSnapshot?) -> String {
-        guard let snap else { return "—" }
-        var parts: [String] = []
-        if !snap.bandSummary.isEmpty && snap.bandSummary != "—" {
-            parts.append(snap.bandSummary)
-        }
-        if let qci = snap.qciLabel, !qci.isEmpty {
-            parts.append(qci)
-        } else {
-            let legacyFirst = snap.qciSummary.components(separatedBy: " · ").first ?? ""
-            if legacyFirst.hasPrefix("QCI ") {
-                parts.append(legacyFirst)
-            }
-        }
-        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
-    }
-
-    private func resolveDlUlQamFooterText(_ snap: OverviewSnapshot?) -> String {
-        guard let snap else { return "—" }
-        let raw = snap.modulationSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, raw != "调制 —" else {
-            return "—"
-        }
-        // `modulationSummary` is formatted as `"调制 DL <dl> · UL <ul>"`
-        if raw.hasPrefix("调制 ") {
-            let body = String(raw.dropFirst(3))
-            let converted = body
-                .replacingOccurrences(of: "DL ", with: "下行 ")
-                .replacingOccurrences(of: "UL ", with: "上行 ")
-            return converted
-        }
-        return raw
     }
 
     private func signalMetricTile(
@@ -304,14 +366,35 @@ struct OverviewTabView: View {
         )
     }
 
-    @ViewBuilder
-    private func trafficCard(traffic: SimTrafficSummary) -> some View {
+    private func formatMetricNumber(_ val: Double) -> String {
+        if abs(val.rounded() - val) < 0.05 {
+            return String(format: "%.0f", val)
+        }
+        return String(format: "%.1f", val)
+    }
+}
+
+private struct TrafficSummaryCardView: View, Equatable {
+    let theme: MagpieTheme
+    let traffic: SimTrafficSummary
+    let todayTotalGB: Double
+    let monthTotalGB: Double
+    let supportsSimSwitching: Bool
+    let onOpenSettings: () -> Void
+
+    static func == (lhs: TrafficSummaryCardView, rhs: TrafficSummaryCardView) -> Bool {
+        lhs.theme == rhs.theme
+            && lhs.traffic == rhs.traffic
+            && lhs.todayTotalGB == rhs.todayTotalGB
+            && lhs.monthTotalGB == rhs.monthTotalGB
+            && lhs.supportsSimSwitching == rhs.supportsSimSwitching
+    }
+
+    var body: some View {
         let hasQuota = traffic.quotaGB > 0
-        let todayTotalGB = viewModel.totalTodayTrafficUsedGB
         let todayTotalText = todayTotalGB >= 1000
             ? String(format: "%.1f GB", todayTotalGB)
             : String(format: "%.2f GB", todayTotalGB)
-        let monthTotalGB = viewModel.totalTrafficUsedGB
         let monthTotalText = monthTotalGB >= 1000
             ? String(format: "%.1f GB", monthTotalGB)
             : String(format: "%.2f GB", monthTotalGB)
@@ -346,7 +429,7 @@ struct OverviewTabView: View {
                             .monospacedDigit()
 
                             Button {
-                                viewModel.isSettingsOpen = true
+                                onOpenSettings()
                             } label: {
                                 Text("设置套餐 ›")
                                     .font(.system(size: 11.5, weight: .medium))
@@ -388,7 +471,7 @@ struct OverviewTabView: View {
 
             VStack(spacing: 6) {
                 HStack {
-                    Text(viewModel.supportsSimSwitching ? "今日合计" : "今日已用")
+                    Text(supportsSimSwitching ? "今日合计" : "今日已用")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.muted)
                     Spacer(minLength: 6)
@@ -399,7 +482,7 @@ struct OverviewTabView: View {
                 }
 
                 HStack {
-                    Text(viewModel.supportsSimSwitching ? "本月合计" : "本月已用")
+                    Text(supportsSimSwitching ? "本月合计" : "本月已用")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.muted)
                     Spacer(minLength: 6)
@@ -413,21 +496,6 @@ struct OverviewTabView: View {
             .padding(.vertical, 9.5)
         }
         .magpieCard(cornerRadius: 12)
-    }
-
-    private func formatSpeed(_ mbps: Double?) -> String {
-        guard let mbps else { return "—" }
-        if mbps >= 100 {
-            return String(format: "%.0f", mbps)
-        }
-        return String(format: "%.1f", mbps)
-    }
-
-    private func formatMetricNumber(_ val: Double) -> String {
-        if abs(val.rounded() - val) < 0.05 {
-            return String(format: "%.0f", val)
-        }
-        return String(format: "%.1f", val)
     }
 
     private func formatQuotaNumber(_ gb: Double) -> String {

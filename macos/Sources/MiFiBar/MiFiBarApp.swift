@@ -68,6 +68,7 @@ final class StatusBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var lastStatusItemMidX: CGFloat?
     private var lastRenderedBars: Int?
     private var lastRenderedOnline: Bool?
+    private var isSyncScheduled = false
 
     private var isPanelShown: Bool {
         panel?.isVisible == true
@@ -120,6 +121,7 @@ final class StatusBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             NotificationCenter.default.removeObserver(activeObs)
             appBecomeActiveObserver = nil
         }
+        viewModel.stopMonitoring()
         snapshotPreferredPositionIfPresent()
     }
 
@@ -294,11 +296,14 @@ final class StatusBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func bindViewModel() {
         viewModel.objectWillChange
-            .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                // Defer to next main turn after @Published values update
-                DispatchQueue.main.async {
-                    self?.syncFromViewModel()
+                guard let self, !self.isSyncScheduled else { return }
+                self.isSyncScheduled = true
+                // Coalesce multiple @Published updates within the same turn into a single main-queue sync
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.isSyncScheduled = false
+                    self.syncFromViewModel()
                 }
             }
             .store(in: &cancellables)
@@ -475,7 +480,7 @@ final class StatusBarAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, self.isPanelShown else { return }
                 let mouseLoc = NSEvent.mouseLocation
                 if self.panel.frame.contains(mouseLoc) {

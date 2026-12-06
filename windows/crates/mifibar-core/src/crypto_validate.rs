@@ -2,8 +2,8 @@ use crate::models::{SmsCounterInfo, SmsTag};
 use chrono::{Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Timelike};
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -81,20 +81,19 @@ impl GatewayIPValidator {
         if raw.is_empty() {
             return false;
         }
-        let parts: Vec<&str> = raw.split('.').collect();
-        if parts.len() != 4 {
-            return false;
-        }
-
         let mut octets = [0u8; 4];
-        for (i, part) in parts.iter().enumerate() {
+        let mut count = 0usize;
+        for part in raw.split('.') {
+            if count >= 4 {
+                return false;
+            }
             if !(1..=3).contains(&part.len()) {
                 return false;
             }
             if !part.bytes().all(|b| b.is_ascii_digit()) {
                 return false;
             }
-            if part.len() > 1 && part.starts_with('0') {
+            if part.len() > 1 && part.as_bytes()[0] == b'0' {
                 return false;
             }
             let Ok(val) = part.parse::<u16>() else {
@@ -103,10 +102,10 @@ impl GatewayIPValidator {
             if val > 255 {
                 return false;
             }
-            octets[i] = val as u8;
+            octets[count] = val as u8;
+            count += 1;
         }
-
-        if raw.parse::<Ipv4Addr>().is_err() {
+        if count != 4 {
             return false;
         }
 
@@ -126,16 +125,19 @@ impl SmsComposerHelper {
     pub const MAX_PARTS: usize = 5;
     pub const MAX_CODE_UNITS: usize = 335; // 5 * 67
 
-    pub fn normalize_newlines(text: &str) -> String {
-        if text.contains("\r\n") {
-            text.replace("\r\n", "\n")
-        } else {
-            text.to_string()
+    fn normalize_newlines_cow(text: &str) -> Cow<'_, str> {
+        if !text.contains('\r') {
+            return Cow::Borrowed(text);
         }
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    }
+
+    pub fn normalize_newlines(text: &str) -> String {
+        Self::normalize_newlines_cow(text).into_owned()
     }
 
     pub fn counter_info(text: &str) -> SmsCounterInfo {
-        let normalized = Self::normalize_newlines(text);
+        let normalized = Self::normalize_newlines_cow(text);
         let units = normalized.encode_utf16().count();
         if units <= Self::SINGLE_PART_LIMIT {
             return SmsCounterInfo {
@@ -177,10 +179,9 @@ impl SmsComposerHelper {
 
     /// Encodes SMS body from UTF-16 code units (after `\r\n` -> `\n` normalization) into 4-digit uppercase hex.
     pub fn encode_unicode_hex(text: &str) -> String {
-        let normalized = Self::normalize_newlines(text);
-        let units: Vec<u16> = normalized.encode_utf16().collect();
-        let mut out = String::with_capacity(units.len() * 4);
-        for unit in units {
+        let normalized = Self::normalize_newlines_cow(text);
+        let mut out = String::with_capacity(normalized.len() * 4);
+        for unit in normalized.encode_utf16() {
             use std::fmt::Write;
             let _ = write!(&mut out, "{unit:04X}");
         }
@@ -235,21 +236,12 @@ impl OtpExtractor {
             }
         }
 
-        // Build UTF-8 byte index -> UTF-16 code unit offset table for exact NSString distance parity.
-        let mut byte_to_u16 = vec![0usize; body.len() + 1];
-        let mut u16_pos = 0usize;
-        for (byte_idx, ch) in body.char_indices() {
-            byte_to_u16[byte_idx] = u16_pos;
-            u16_pos += ch.len_utf16();
-        }
-        byte_to_u16[body.len()] = u16_pos;
-        let units: Vec<u16> = body.encode_utf16().collect();
-
-        let kw_ranges_u16: Vec<(usize, usize)> = Self::keyword_regex()
+        // Short-circuit before building UTF-16 offset tables when no keyword or digit run exists.
+        let kw_byte_ranges: Vec<(usize, usize)> = Self::keyword_regex()
             .find_iter(body)
-            .map(|m| (byte_to_u16[m.start()], byte_to_u16[m.end()]))
+            .map(|m| (m.start(), m.end()))
             .collect();
-        if kw_ranges_u16.is_empty() {
+        if kw_byte_ranges.is_empty() {
             return None;
         }
 
@@ -277,6 +269,21 @@ impl OtpExtractor {
         if digit_runs.is_empty() {
             return None;
         }
+
+        // Build UTF-8 byte index -> UTF-16 code unit offset table for exact NSString distance parity.
+        let mut byte_to_u16 = vec![0usize; body.len() + 1];
+        let mut u16_pos = 0usize;
+        for (byte_idx, ch) in body.char_indices() {
+            byte_to_u16[byte_idx] = u16_pos;
+            u16_pos += ch.len_utf16();
+        }
+        byte_to_u16[body.len()] = u16_pos;
+        let units: Vec<u16> = body.encode_utf16().collect();
+
+        let kw_ranges_u16: Vec<(usize, usize)> = kw_byte_ranges
+            .into_iter()
+            .map(|(s, e)| (byte_to_u16[s], byte_to_u16[e]))
+            .collect();
 
         struct Candidate {
             code: String,

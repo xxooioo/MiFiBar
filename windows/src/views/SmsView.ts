@@ -1,6 +1,9 @@
 import { escapeHtml } from "../components/chrome";
 import { renderMagpieScroll } from "../components/scrollbar";
-import type { AppViewStateDto, SmsItem } from "../types";
+import { computeSmsCounterLocal } from "../components/smsCounter";
+import type { AppViewStateDto, SmsCounterInfo, SmsItem } from "../types";
+
+export { computeSmsCounterLocal };
 
 export interface SmsUiState {
   isComposeOpen: boolean;
@@ -9,35 +12,58 @@ export interface SmsUiState {
   pendingCleanupMode: "oldest20" | "allRead" | null;
   confirmDeleteId: string | null;
   copiedSmsId: string | null;
+  draftRecipient: string;
+  draftBody: string;
+  isDraftDirty: boolean;
 }
 
 export function normalizeSmsRecipient(raw: string): string {
   return raw.trim().replace(/[\s-]/g, "");
 }
 
+export function resolveEffectiveSmsDraft(
+  state: AppViewStateDto,
+  ui: SmsUiState,
+): { recipient: string; body: string; counter: SmsCounterInfo } {
+  if (ui.isDraftDirty) {
+    return {
+      recipient: ui.draftRecipient,
+      body: ui.draftBody,
+      counter: computeSmsCounterLocal(ui.draftBody),
+    };
+  }
+  return {
+    recipient: state.smsDraftRecipient,
+    body: state.smsDraftBody,
+    counter: state.smsCounter,
+  };
+}
+
 function renderSmsStatusBadge(tag: number): string {
   if (tag === 2) {
-    return `<span style="font-size:10.5px;color:var(--muted);background:var(--canvas);border:1px solid var(--border);border-radius:4px;padding:1px 5px;white-space:nowrap;flex-shrink:0">已发送</span>`;
+    return `<span class="badge-sms-muted">已发送</span>`;
   }
   if (tag === 3) {
-    return `<span style="font-size:10.5px;color:var(--red);background:var(--red-soft);border-radius:4px;padding:1px 5px;white-space:nowrap;flex-shrink:0">发送失败</span>`;
+    return `<span class="badge-sms-danger">发送失败</span>`;
   }
   if (tag === 4) {
-    return `<span style="font-size:10.5px;color:var(--muted);background:var(--canvas);border:1px solid var(--border);border-radius:4px;padding:1px 5px;white-space:nowrap;flex-shrink:0">草稿</span>`;
+    return `<span class="badge-sms-muted">草稿</span>`;
   }
   return "";
 }
 
 function renderSmsCard(
   item: SmsItem,
-  state: AppViewStateDto,
-  ui: SmsUiState,
+  locked: boolean,
+  confirmDeleteId: string | null,
+  copiedSmsId: string | null,
 ): string {
-  const locked = state.isWriteBusy;
   const isUnread = item.tag === 1;
   const isSentOrFailed = item.tag === 2 || item.tag === 3;
-  const isConfirmingDelete = ui.confirmDeleteId === item.id;
-  const isJustCopied = ui.copiedSmsId === item.id;
+  const isConfirmingDelete = confirmDeleteId === item.id;
+  const isJustCopied = copiedSmsId === item.id;
+  const safeId = escapeHtml(item.id);
+  const safeRawDate = escapeHtml(item.rawDate);
 
   const headerNumber = item.number
     ? isSentOrFailed
@@ -45,7 +71,7 @@ function renderSmsCard(
       : item.number
     : "未知号码";
   const unreadDotHtml = isUnread
-    ? `<span class="status-dot" style="color:var(--accent)"></span>`
+    ? `<span class="status-dot" data-key="unread-dot" style="color:var(--accent)"></span>`
     : "";
   const statusBadgeHtml = renderSmsStatusBadge(item.tag);
 
@@ -54,29 +80,29 @@ function renderSmsCard(
   const cleanBody = item.body.replace(/^\r?\n+|\r?\n+$/g, "");
 
   const otpBtnHtml = item.otpCode
-    ? `<button type="button" class="btn btn-accent-soft tabular" data-action="copy-otp" data-id="${escapeHtml(item.id)}" data-code="${escapeHtml(item.otpCode)}" style="padding:3px 9px;border-radius:6px;font-size:11.5px;font-weight:600">${isJustCopied ? `✓ 已复制 ${escapeHtml(item.otpCode)}` : `复制验证码 ${escapeHtml(item.otpCode)}`}</button>`
+    ? `<button type="button" class="btn btn-accent-soft tabular" data-action="copy-otp" data-id="${safeId}" data-code="${escapeHtml(item.otpCode)}" style="padding:3px 9px;border-radius:6px;font-size:11.5px;font-weight:600">${isJustCopied ? `✓ 已复制 ${escapeHtml(item.otpCode)}` : `复制验证码 ${escapeHtml(item.otpCode)}`}</button>`
     : "";
 
   const markReadBtnHtml = isUnread
-    ? `<button type="button" class="btn btn-canvas" data-action="mark-sms-read" data-id="${escapeHtml(item.id)}" style="padding:2.5px 8px;border-radius:6px;font-size:11.5px;font-weight:400" ${locked ? "disabled" : ""}>标为已读</button>`
+    ? `<button type="button" class="btn btn-canvas btn-chip" data-action="mark-sms-read" data-id="${safeId}" ${locked ? "disabled" : ""}>标为已读</button>`
     : "";
 
   const confirmDeleteHtml = isConfirmingDelete
-    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px;border-radius:8px;background:var(--red-soft);border:1px solid var(--red-border)">
-        <span style="font-size:11.5px;color:var(--text)">确认永久删除此短信？</span>
-        <div style="display:flex;gap:5px;flex-shrink:0">
-          <button type="button" class="btn btn-card" data-action="cancel-sms-delete" style="padding:2.5px 8px;border-radius:5px;font-size:11.5px;font-weight:400">取消</button>
-          <button type="button" class="btn btn-danger-solid" data-action="confirm-delete-sms" data-id="${escapeHtml(item.id)}" style="padding:2.5px 8px;border-radius:5px;font-size:11.5px" ${locked ? "disabled" : ""}>${locked ? "删除中…" : "删除"}</button>
+    ? `<div class="confirm-box confirm-box-danger" data-key="sms-confirm-del">
+        <span class="confirm-text">确认永久删除此短信？</span>
+        <div class="row-actions-sm">
+          <button type="button" class="btn btn-card btn-confirm-sms" data-action="cancel-sms-delete" style="font-weight:400">取消</button>
+          <button type="button" class="btn btn-danger-solid btn-confirm-sms" data-action="confirm-delete-sms" data-id="${safeId}" ${locked ? "disabled" : ""}>${locked ? "删除中…" : "删除"}</button>
         </div>
       </div>`
     : "";
 
   return `
-    <article class="magpie-card" style="padding:10px;display:flex;flex-direction:column;gap:6px">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <div style="display:flex;align-items:center;gap:6px;min-width:0">
+    <article class="magpie-card list-card" data-key="sms:${safeId}:${safeRawDate}">
+      <div class="row-between">
+        <div class="row-inline">
           ${unreadDotHtml}
-          <span class="tabular" style="font-size:12px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(headerNumber)}</span>
+          <span class="tabular item-title">${escapeHtml(headerNumber)}</span>
           ${statusBadgeHtml}
         </div>
         <span class="tabular" style="font-size:11.5px;color:var(--muted);flex-shrink:0;white-space:nowrap">${escapeHtml(item.displayTime)}</span>
@@ -84,14 +110,76 @@ function renderSmsCard(
       <div class="sms-body-text">${escapeHtml(cleanBody)}</div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:1px">
         <div style="display:flex;align-items:center;gap:6px">${otpBtnHtml}</div>
-        <div style="display:flex;align-items:center;gap:5px;margin-left:auto">
+        <div class="row-actions-sm" style="margin-left:auto">
           ${markReadBtnHtml}
-          <button type="button" class="btn btn-sms-delete ${isConfirmingDelete ? "active" : ""}" data-action="prompt-delete-sms" data-id="${escapeHtml(item.id)}" ${locked ? "disabled" : ""}>删除</button>
+          <button type="button" class="btn btn-sms-delete ${isConfirmingDelete ? "active" : ""}" data-action="prompt-delete-sms" data-id="${safeId}" ${locked ? "disabled" : ""}>删除</button>
         </div>
       </div>
       ${confirmDeleteHtml}
     </article>
   `;
+}
+
+// Region-level memo cache for the SMS card list (skips rebuilding up to 100 cards on 2s polls).
+interface SmsListCache {
+  items: SmsItem[];
+  locked: boolean;
+  confirmDeleteId: string | null;
+  copiedSmsId: string | null;
+  html: string;
+}
+
+let smsListCache: SmsListCache | null = null;
+
+function areSmsItemsEqual(a: SmsItem[], b: SmsItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.tag !== y.tag ||
+      x.rawDate !== y.rawDate ||
+      x.displayTime !== y.displayTime ||
+      x.number !== y.number ||
+      x.otpCode !== y.otpCode ||
+      x.body !== y.body
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function renderSmsListMemoized(
+  items: SmsItem[],
+  locked: boolean,
+  confirmDeleteId: string | null,
+  copiedSmsId: string | null,
+): string {
+  if (
+    smsListCache &&
+    smsListCache.locked === locked &&
+    smsListCache.confirmDeleteId === confirmDeleteId &&
+    smsListCache.copiedSmsId === copiedSmsId &&
+    areSmsItemsEqual(smsListCache.items, items)
+  ) {
+    return smsListCache.html;
+  }
+  const html = `
+    <div class="scroll-stack" style="gap:8px">
+      ${
+        items.length === 0
+          ? `<div class="empty-state" data-key="empty-sms">暂无短信记录</div>`
+          : items
+              .map((it) => renderSmsCard(it, locked, confirmDeleteId, copiedSmsId))
+              .join("")
+      }
+    </div>
+  `;
+  smsListCache = { items, locked, confirmDeleteId, copiedSmsId, html };
+  return html;
 }
 
 export function renderSmsView(
@@ -140,9 +228,9 @@ export function renderSmsView(
   const alertColor = isFull ? "var(--red)" : "var(--orange)";
   const alertHtml =
     isFull || isNearFull
-      ? `<div style="padding:0 16px 8px 16px;flex-shrink:0">
+      ? `<div class="toolbar-pad" data-key="sms-alert">
            <div class="inline-banner ${isFull ? "error" : "warn"}" style="justify-content:space-between;border-radius:9px;padding:6px 10px">
-             <span class="tabular" style="font-size:11px;color:${isFull ? "var(--red)" : "var(--text)"}">${isFull ? `短信存储已满（${used}/${total}），无法收发新短信` : `短信空间仅剩 ${remaining} 条（${used}/${total}），建议及时清理`}</span>
+             <span class="tabular sms-capacity-text" style="color:${isFull ? "var(--red)" : "var(--text)"}">${isFull ? `短信存储已满（${used}/${total}），无法收发新短信` : `短信空间仅剩 ${remaining} 条（${used}/${total}），建议及时清理`}</span>
              ${
                !ui.isCleanupOpen && hasAnySms
                  ? `<button type="button" class="link-btn" data-action="open-sms-cleanup" style="font-size:11px;font-weight:600;color:${alertColor}">立即清理 ›</button>`
@@ -153,7 +241,7 @@ export function renderSmsView(
       : "";
 
   const esimNoticeHtml = isBuiltInEsim
-    ? `<div style="padding:0 16px 8px 16px;flex-shrink:0">
+    ? `<div class="toolbar-pad" data-key="sms-esim">
          <div class="inline-banner warn" style="border-radius:9px;padding:6px 10px;font-size:11px;color:var(--muted);align-items:flex-start">
            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" style="color:var(--orange);flex-shrink:0;margin-top:1.5px" aria-hidden="true">
              <circle cx="8" cy="8" r="6.4" stroke="currentColor" stroke-width="1.35"/>
@@ -182,8 +270,8 @@ export function renderSmsView(
     }
 
     cleanupHtml = `
-      <div style="padding:0 16px 8px 16px;flex-shrink:0">
-        <div class="magpie-card" style="padding:10px;display:flex;flex-direction:column;gap:8px">
+      <div class="toolbar-pad" data-key="sms-cleanup">
+        <div class="magpie-card list-card-lg">
           <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)">
             <span>删除操作将自动保留未读短信</span>
             ${hasUnread ? `<span class="tabular" style="font-size:11px;color:var(--accent)">未读 ${state.unreadSmsListCount} 条</span>` : ""}
@@ -215,16 +303,15 @@ export function renderSmsView(
           </div>
           ${
             ui.pendingCleanupMode
-              ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px;border-radius:8px;background:var(--red-soft);border:1px solid var(--red-border)">
-                   <span class="tabular" style="font-size:11.5px;color:var(--text)">${escapeHtml(confirmTitle)}</span>
-                   <div style="display:flex;gap:5px;flex-shrink:0">
-                     <button type="button" class="btn btn-card" data-action="cancel-sms-cleanup-confirm" style="padding:3px 8px;border-radius:5px;font-size:11.5px;font-weight:400">取消</button>
+              ? `<div class="confirm-box confirm-box-danger" data-key="sms-cleanup-confirm">
+                   <span class="tabular confirm-text">${escapeHtml(confirmTitle)}</span>
+                   <div class="row-actions-sm">
+                     <button type="button" class="btn btn-card btn-confirm-xs" data-action="cancel-sms-cleanup-confirm" style="font-weight:400">取消</button>
                      <button
                        type="button"
-                       class="btn btn-danger-solid"
+                       class="btn btn-danger-solid btn-confirm-xs"
                        data-action="confirm-sms-cleanup"
                        data-mode="${ui.pendingCleanupMode}"
-                       style="padding:3px 8px;border-radius:5px;font-size:11.5px"
                        ${locked ? "disabled" : ""}
                      >${locked ? "清理中…" : "确认删除"}</button>
                    </div>
@@ -238,17 +325,18 @@ export function renderSmsView(
 
   let composeHtml = "";
   if (ui.isComposeOpen && !isBuiltInEsim) {
-    const cnt = state.smsCounter;
-    const cleanRecipient = normalizeSmsRecipient(state.smsDraftRecipient);
+    const draft = resolveEffectiveSmsDraft(state, ui);
+    const cnt = draft.counter;
+    const cleanRecipient = normalizeSmsRecipient(draft.recipient);
     const simLabel = activeSlot?.shortTitle || "当前 SIM";
     // Preserve leading `\n` across HTML5 `<textarea>` innerHTML parsing.
-    const safeTextareaBody = state.smsDraftBody.startsWith("\n")
-      ? `\n${state.smsDraftBody}`
-      : state.smsDraftBody;
+    const safeTextareaBody = draft.body.startsWith("\n")
+      ? `\n${draft.body}`
+      : draft.body;
 
     composeHtml = `
-      <div style="padding:0 16px 8px 16px;flex-shrink:0">
-        <div class="magpie-card" style="padding:10px;display:flex;flex-direction:column;gap:8px">
+      <div class="toolbar-pad" data-key="sms-compose">
+        <div class="magpie-card list-card-lg">
           <div class="input-box">
             <input
               id="sms-recipient-input"
@@ -257,8 +345,10 @@ export function renderSmsView(
               style="padding:6px 10px"
               data-ascii="true"
               data-field="sms-recipient"
+              autocomplete="off"
+              spellcheck="false"
               placeholder="收件人号码（如 10001）"
-              value="${escapeHtml(state.smsDraftRecipient)}"
+              value="${escapeHtml(draft.recipient)}"
             />
           </div>
           <div class="input-box">
@@ -270,9 +360,10 @@ export function renderSmsView(
               placeholder="输入短信内容（Enter 仅换行，防误发）"
             >${escapeHtml(safeTextareaBody)}</textarea>
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div class="row-between">
             <span id="sms-counter-label" class="tabular" style="font-size:11.5px;color:${cnt.isOverLimit ? "var(--red)" : "var(--muted)"}">${cnt.codeUnits} / ${cnt.currentCap} 字符 (${cnt.parts} 条)</span>
             <button
+              id="sms-send-btn"
               type="button"
               class="btn btn-primary"
               data-action="prompt-send-sms"
@@ -282,10 +373,10 @@ export function renderSmsView(
           </div>
           ${
             ui.isConfirmingSend
-              ? `<div style="display:flex;flex-direction:column;gap:8px;padding:9px;border-radius:8px;background:var(--orange-soft);border:1px solid var(--orange-border)">
-                   <div style="font-size:11.5px;color:var(--text)">确认经 ${escapeHtml(simLabel)} 发往 ${escapeHtml(cleanRecipient)}（${cnt.parts} 条）？</div>
+              ? `<div class="confirm-box-warn" data-key="sms-confirm-send">
+                   <div class="confirm-text">确认经 ${escapeHtml(simLabel)} 发往 ${escapeHtml(cleanRecipient)}（${cnt.parts} 条）？</div>
                    <div style="display:flex;justify-content:flex-end;gap:6px">
-                     <button type="button" class="btn btn-card" data-action="cancel-send-sms" style="padding:3px 8px;border-radius:5px;font-size:11.5px;font-weight:400">取消</button>
+                     <button type="button" class="btn btn-card btn-confirm-xs" data-action="cancel-send-sms" style="font-weight:400">取消</button>
                      <button
                        type="button"
                        class="btn btn-primary"
@@ -302,20 +393,17 @@ export function renderSmsView(
     `;
   }
 
-  const listInnerHtml = `
-    <div class="scroll-stack" style="gap:8px">
-      ${
-        state.smsItems.length === 0
-          ? `<div style="text-align:center;color:var(--muted);padding:44px 0;font-size:12px">暂无短信记录</div>`
-          : state.smsItems.map((it) => renderSmsCard(it, state, ui)).join("")
-      }
-    </div>
-  `;
+  const listInnerHtml = renderSmsListMemoized(
+    state.smsItems,
+    locked,
+    ui.confirmDeleteId,
+    ui.copiedSmsId,
+  );
 
   return `
-    <div style="display:flex;flex-direction:column;flex:1;min-height:0">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:0 16px 8px 16px;flex-shrink:0">
-        <span class="tabular" style="font-size:12px;color:${countColor};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">已存 ${used} / ${total} 条 · ${escapeHtml(simSuffix)}</span>
+    <div class="view-col" data-key="view:sms">
+      <div class="toolbar-pad" data-key="sms-toolbar" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <span class="tabular text-ellipsis" style="font-size:12px;color:${countColor}">已存 ${used} / ${total} 条 · ${escapeHtml(simSuffix)}</span>
         <div style="display:flex;gap:6px;flex-shrink:0">
           <button
             type="button"

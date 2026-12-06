@@ -14,7 +14,7 @@
   - **通用兼容模式**：其他采用中兴 `/goform/` 协议栈的随身 Wi-Fi 默认开启安全只读监控，支持在设置页按需开启实验性写权限或一键复制递归脱敏适配快照。
 - **系统要求**：
   - **macOS**：macOS 13.0 及以上，原生包含 Apple Silicon（`arm64`）与 Intel（`x86_64`）双架构。
-  - **Windows**（`v1.1.1` 预览版起提供）：支持 Windows 10 / 11 `x64`（Intel / AMD），以及 Windows 11 `ARM64`（通过系统内置 x64 转译运行，不支持 Windows 10 ARM64）。
+  - **Windows**：支持 Windows 10 / 11 `x64`（Intel / AMD），以及 Windows 11 `ARM64`（通过系统内置 x64 转译运行，不支持 Windows 10 ARM64）。
 
 ## 主要功能
 
@@ -38,9 +38,9 @@
      xattr -cr /Applications/MiFiBar.app
      ```
 
-### Windows（预览版已上线）
+### Windows
 
-1. 前往 [CNB 发行版列表](https://cnb.cool/xxooioo/MiFiBar/-/releases)（国内高速推荐）或 [GitHub Releases](https://github.com/xxooioo/MiFiBar/releases)，在最新的 `v1.1.1` 预览版中下载 `MiFiBar-Windows-x64-setup.exe` 安装程序。
+1. 下载 `MiFiBar-Windows-x64-setup.exe` 安装程序（稳定版可直接走 [CNB 最新稳定版](https://cnb.cool/xxooioo/MiFiBar/-/releases/latest) 或 [GitHub 最新稳定版](https://github.com/xxooioo/MiFiBar/releases/latest)，如需体验最新预发布版本可前往 [CNB 发行版列表](https://cnb.cool/xxooioo/MiFiBar/-/releases) 或 [GitHub Releases](https://github.com/xxooioo/MiFiBar/releases) 下载）。
 2. 双击运行安装程序，无需管理员权限（默认安装至当前用户目录，也支持自定义安装路径），若首次打开弹出 Windows SmartScreen 提示，点击 **更多信息 > 仍要运行** 即可完成安装。
 
 ### 后台密码说明

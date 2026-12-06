@@ -11,8 +11,8 @@ pub use crypto_validate::{
     OtpExtractor, SmsComposerHelper, ZteCrypto, ZteDateFormatter,
 };
 pub use ledger::{
-    CardRecord, InMemoryPreferencesStore, PreferencesStore, TrafficLedgerStore,
-    APPLE_REFERENCE_EPOCH_UNIX,
+    CardRecord, InMemoryPreferencesStore, LedgerBatchSnapshot, PreferencesStore,
+    TrafficLedgerStore, APPLE_REFERENCE_EPOCH_UNIX,
 };
 pub use models::{
     AppAppearance, BlockedDevice, ConnectedDevice, FlexibleScalar, LocalNetworkIdentity,
@@ -37,5 +37,5 @@ pub use updater::{
 pub use view_model::{
     pref_keys, BackgroundSamplingConfig, GatewayRouteMonitor, InMemoryLoginItemController,
     InMemoryPlatformHooks, LoginItemControlling, LoginItemError, LoginItemStatus, MiFiViewModel,
-    MiFiViewModelOptions, PlatformHooks,
+    MiFiViewModelOptions, PlatformHooks, ViewStateSnapshot,
 };

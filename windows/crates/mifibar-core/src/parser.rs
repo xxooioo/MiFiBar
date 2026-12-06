@@ -5,7 +5,8 @@ use crate::models::{
     ZteDeviceFamily, ZteDeviceProfile,
 };
 use base64::Engine;
-use serde::Deserialize;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -129,6 +130,250 @@ impl AclWireResponse {
     }
 }
 
+struct StationListField(Option<Vec<RawStationEntry>>);
+
+impl<'de> Deserialize<'de> for StationListField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StationListVisitor;
+
+        impl<'de> Visitor<'de> for StationListVisitor {
+            type Value = StationListField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional array of station entries")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                struct LenientStation(Option<RawStationEntry>);
+                impl<'de> Deserialize<'de> for LenientStation {
+                    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+                    where
+                        D: Deserializer<'de>,
+                    {
+                        struct LenientStationVisitor;
+                        impl<'de> Visitor<'de> for LenientStationVisitor {
+                            type Value = LenientStation;
+                            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                f.write_str("a station object or ignored value")
+                            }
+                            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+                            where
+                                M: MapAccess<'de>,
+                            {
+                                let mut mac_addr = None;
+                                let mut hostname = None;
+                                let mut ip_addr = None;
+                                while let Some(k) = map.next_key::<String>()? {
+                                    match k.as_str() {
+                                        "mac_addr" => mac_addr = Some(map.next_value::<FlexibleScalar>()?),
+                                        "hostname" => hostname = Some(map.next_value::<FlexibleScalar>()?),
+                                        "ip_addr" => ip_addr = Some(map.next_value::<FlexibleScalar>()?),
+                                        _ => {
+                                            let _ = map.next_value::<IgnoredAny>()?;
+                                        }
+                                    }
+                                }
+                                Ok(LenientStation(Some(RawStationEntry {
+                                    mac_addr,
+                                    hostname,
+                                    ip_addr,
+                                })))
+                            }
+                            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_some<D>(self, d: D) -> Result<Self::Value, D::Error>
+                            where
+                                D: Deserializer<'de>,
+                            {
+                                d.deserialize_any(self)
+                            }
+                            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                                Ok(LenientStation(None))
+                            }
+                            fn visit_seq<S>(self, mut s: S) -> Result<Self::Value, S::Error>
+                            where
+                                S: SeqAccess<'de>,
+                            {
+                                while s.next_element::<IgnoredAny>()?.is_some() {}
+                                Ok(LenientStation(None))
+                            }
+                        }
+                        deserializer.deserialize_any(LenientStationVisitor)
+                    }
+                }
+
+                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(LenientStation(item)) = seq.next_element::<LenientStation>()? {
+                    if let Some(entry) = item {
+                        entries.push(entry);
+                    }
+                }
+                Ok(StationListField(Some(entries)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(StationListField(None))
+            }
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(StationListField(None))
+            }
+        }
+
+        deserializer.deserialize_any(StationListVisitor)
+    }
+}
+
+enum NetworkInfoField {
+    Map(HashMap<String, FlexibleScalar>),
+    Scalar(FlexibleScalar),
+}
+
+impl<'de> Deserialize<'de> for NetworkInfoField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NetInfoVisitor;
+
+        impl<'de> Visitor<'de> for NetInfoVisitor {
+            type Value = NetworkInfoField;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a network_information object or scalar")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, v)) = map.next_entry::<String, FlexibleScalar>()? {
+                    out.insert(k, v);
+                }
+                Ok(NetworkInfoField::Map(out))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new("", true)))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new("", true)))
+            }
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(
+                    if v { "1" } else { "0" },
+                    false,
+                )))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(
+                    v.to_string(),
+                    false,
+                )))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(
+                    v.to_string(),
+                    false,
+                )))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                let s = if v.is_finite()
+                    && v.fract() == 0.0
+                    && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v)
+                {
+                    (v as i64).to_string()
+                } else if v.is_finite()
+                    && v.fract() == 0.0
+                    && (0.0..18_446_744_073_709_551_616.0).contains(&v)
+                {
+                    (v as u64).to_string()
+                } else {
+                    v.to_string()
+                };
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(s, false)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(v, false)))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new(v, false)))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NetworkInfoField::Scalar(FlexibleScalar::new("", true)))
+            }
+        }
+
+        deserializer.deserialize_any(NetInfoVisitor)
+    }
+}
+
 struct OverviewWirePayload {
     station_list: Option<Vec<RawStationEntry>>,
     lan_station_list: Option<Vec<RawStationEntry>>,
@@ -136,48 +381,68 @@ struct OverviewWirePayload {
     scalars: HashMap<String, FlexibleScalar>,
 }
 
-impl OverviewWirePayload {
-    fn from_slice(data: &[u8]) -> Result<Self, ParseError> {
-        let root: Value = serde_json::from_slice(data).map_err(|_| ParseError::InvalidJson)?;
-        let Value::Object(map) = root else {
-            return Err(ParseError::InvalidJson);
-        };
+impl<'de> Deserialize<'de> for OverviewWirePayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OverviewPayloadVisitor;
 
-        let mut station_list = None;
-        let mut lan_station_list = None;
-        let mut network_information = None;
-        let mut scalars = HashMap::with_capacity(map.len());
+        impl<'de> Visitor<'de> for OverviewPayloadVisitor {
+            type Value = OverviewWirePayload;
 
-        for (k, v) in map {
-            match k.as_str() {
-                "station_list" => {
-                    station_list = serde_json::from_value::<Vec<RawStationEntry>>(v).ok();
-                }
-                "lan_station_list" => {
-                    lan_station_list = serde_json::from_value::<Vec<RawStationEntry>>(v).ok();
-                }
-                "network_information" => {
-                    if v.is_object() {
-                        network_information =
-                            serde_json::from_value::<HashMap<String, FlexibleScalar>>(v).ok();
-                    } else if let Ok(sc) = serde_json::from_value::<FlexibleScalar>(v) {
-                        scalars.insert(k, sc);
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object containing router overview telemetry")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut station_list = None;
+                let mut lan_station_list = None;
+                let mut network_information = None;
+                let mut scalars = HashMap::with_capacity(map.size_hint().unwrap_or(32));
+
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "station_list" => {
+                            station_list = map.next_value::<StationListField>()?.0;
+                        }
+                        "lan_station_list" => {
+                            lan_station_list = map.next_value::<StationListField>()?.0;
+                        }
+                        "network_information" => match map.next_value::<NetworkInfoField>()? {
+                            NetworkInfoField::Map(net_map) => {
+                                network_information = Some(net_map);
+                            }
+                            NetworkInfoField::Scalar(sc) => {
+                                scalars.insert(k, sc);
+                            }
+                        },
+                        _ => {
+                            let sc = map.next_value::<FlexibleScalar>()?;
+                            scalars.insert(k, sc);
+                        }
                     }
                 }
-                _ => {
-                    if let Ok(sc) = serde_json::from_value::<FlexibleScalar>(v) {
-                        scalars.insert(k, sc);
-                    }
-                }
+
+                Ok(OverviewWirePayload {
+                    station_list,
+                    lan_station_list,
+                    network_information,
+                    scalars,
+                })
             }
         }
 
-        Ok(Self {
-            station_list,
-            lan_station_list,
-            network_information,
-            scalars,
-        })
+        deserializer.deserialize_map(OverviewPayloadVisitor).map_err(de::Error::custom)
+    }
+}
+
+impl OverviewWirePayload {
+    fn from_slice(data: &[u8]) -> Result<Self, ParseError> {
+        serde_json::from_slice::<Self>(data).map_err(|_| ParseError::InvalidJson)
     }
 
     fn scalar(&self, key: &str) -> Option<&FlexibleScalar> {
@@ -317,6 +582,12 @@ impl TelemetryParser {
         let upper_wa = wa_version.to_uppercase();
         let cr_version = wire.string("cr_version");
         let upper_cr = cr_version.to_uppercase();
+        let hw_version = wire.string("hardware_version");
+        let resolved_hw = if !hw_version.is_empty() {
+            Some(hw_version.to_string())
+        } else {
+            fallback_profile.and_then(|p| p.cached_hardware_version.clone())
+        };
         let imei = wire.string("imei");
 
         // Step 0: MU3356 fast-path absolute priority
@@ -335,7 +606,8 @@ impl TelemetryParser {
                 false,
                 Some(cards),
                 Some("MU3356".to_string()),
-            ));
+            )
+            .with_cached_hardware_version(resolved_hw));
         }
 
         // Step 1: Reject explicit foreign routers & contradictory spoofed model names
@@ -357,8 +629,8 @@ impl TelemetryParser {
 
         // Step 2: Match 7 verified ZTE families (longest prefix first: F50Pro > F50, U30Pro > U30)
         let matched: Option<(ZteDeviceFamily, String, bool)> = if upper_model == "MU3353"
-            || upper_market == "F50 PRO"
-            || upper_market == "F50PRO"
+            || upper_market.contains("F50 PRO")
+            || upper_market.contains("F50PRO")
             || upper_wa.contains("F50PRO")
             || upper_wa.contains("MU3356")
             || upper_wa.contains("MU3353")
@@ -464,7 +736,8 @@ impl TelemetryParser {
                 req_read_auth,
                 Some(cards),
                 probed,
-            ));
+            )
+            .with_cached_hardware_version(resolved_hw));
         }
 
         // Step 3a: Auth subset fallback
@@ -474,7 +747,7 @@ impl TelemetryParser {
             && wa_version.is_empty()
         {
             if let Some(fp) = fallback_profile {
-                return Ok(fp.clone());
+                return Ok(fp.clone().with_cached_hardware_version(resolved_hw));
             }
         }
 
@@ -534,7 +807,8 @@ impl TelemetryParser {
                         fp.requires_auth_for_read,
                         Some(cards),
                         probed,
-                    ));
+                    )
+                    .with_cached_hardware_version(resolved_hw));
                 }
             }
         }
@@ -570,7 +844,8 @@ impl TelemetryParser {
             false,
             Some(cards),
             probed,
-        ))
+        )
+        .with_cached_hardware_version(resolved_hw))
     }
 
     fn resolve_sim_slot_scheme(
@@ -584,11 +859,11 @@ impl TelemetryParser {
             || wire.string("is_support_esim_ct") == "1"
             || wire.string("is_support_esim_cu") == "1";
         let is_live_11_or_12 = sim_slot == "11" || sim_slot == "12";
-        let has_explicit_cap_keys = wire.has_key("dual_sim_support")
-            || wire.has_key("is_support_psim")
-            || wire.has_key("is_support_esim_cm")
-            || wire.has_key("is_support_esim_ct")
-            || wire.has_key("is_support_esim_cu");
+        let has_explicit_cap_keys = !dual_sim.is_empty()
+            || !wire.string("is_support_psim").is_empty()
+            || !wire.string("is_support_esim_cm").is_empty()
+            || !wire.string("is_support_esim_ct").is_empty()
+            || !wire.string("is_support_esim_cu").is_empty();
 
         if family == ZteDeviceFamily::V50 {
             return if sim_slot == "12" {
@@ -926,7 +1201,14 @@ impl TelemetryParser {
                 unread_sms_count: 0,
                 firmware_version: wire.string("wa_inner_version").to_string(),
                 cr_version: wire.string("cr_version").to_string(),
-                hardware_version: wire.string("hardware_version").to_string(),
+                hardware_version: {
+                    let hw = wire.string("hardware_version");
+                    if !hw.is_empty() {
+                        hw.to_string()
+                    } else {
+                        profile.cached_hardware_version.clone().unwrap_or_default()
+                    }
+                },
                 model_name: effective_model_name,
                 is_dual_sim_smart_switch_on: false,
                 supported_cards: cards,
@@ -1096,7 +1378,14 @@ impl TelemetryParser {
             unread_sms_count: unread_sms,
             firmware_version: wire.string("wa_inner_version").to_string(),
             cr_version: wire.string("cr_version").to_string(),
-            hardware_version: wire.string("hardware_version").to_string(),
+            hardware_version: {
+                let hw = wire.string("hardware_version");
+                if !hw.is_empty() {
+                    hw.to_string()
+                } else {
+                    profile.cached_hardware_version.clone().unwrap_or_default()
+                }
+            },
             model_name: effective_model_name,
             is_dual_sim_smart_switch_on: is_smart_switch,
             supported_cards: cards,
@@ -1180,9 +1469,16 @@ impl TelemetryParser {
             {
                 false
             } else {
-                let lte_ca = Self::clean_metric_token(wire.string("Lte_ca_status"));
+                let lte_ca = Self::clean_metric_token_str(wire.string("Lte_ca_status"));
+                let lte_ca_active = !lte_ca.is_empty()
+                    && !lte_ca.eq_ignore_ascii_case("0")
+                    && !lte_ca.eq_ignore_ascii_case("off")
+                    && !lte_ca.eq_ignore_ascii_case("deactivated")
+                    && !lte_ca.eq_ignore_ascii_case("ca_deactivated")
+                    && !lte_ca.eq_ignore_ascii_case("false")
+                    && !lte_ca.eq_ignore_ascii_case("inactive");
                 let upper_wan = wan_band_raw.to_uppercase();
-                !lte_ca.is_empty() || upper_wan.contains("ENDC") || upper_wan.contains("NSA")
+                lte_ca_active || upper_wan.contains("ENDC") || upper_wan.contains("NSA")
             };
             let badge = if is_nsa { "5G NSA" } else { "5G SA" }.to_string();
 
@@ -1561,40 +1857,43 @@ impl TelemetryParser {
         }
     }
 
-    pub fn clean_metric_token(raw: &str) -> String {
+    fn clean_metric_token_str(raw: &str) -> &str {
         let t = raw.trim();
         if t.is_empty()
             || matches!(t, "--" | "—" | "— —" | "- -")
             || t.eq_ignore_ascii_case("none")
             || t.eq_ignore_ascii_case("null")
         {
-            String::new()
+            ""
         } else {
-            t.to_string()
+            t
         }
     }
 
+    pub fn clean_metric_token(raw: &str) -> String {
+        Self::clean_metric_token_str(raw).to_string()
+    }
+
     fn clean_arfcn_token(raw: &str) -> String {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         if c.is_empty() || c == "0" || c == "-1" {
             String::new()
         } else {
-            c
+            c.to_string()
         }
     }
 
     fn clean_cell_id_token(raw: &str) -> String {
-        let c = Self::clean_metric_token(raw);
-        let lower = c.to_ascii_lowercase();
+        let c = Self::clean_metric_token_str(raw);
         if c.is_empty()
             || c == "0"
             || c == "-1"
-            || lower == "ffffffff"
-            || lower == "0xffffffff"
+            || c.eq_ignore_ascii_case("ffffffff")
+            || c.eq_ignore_ascii_case("0xffffffff")
         {
             String::new()
         } else {
-            c
+            c.to_string()
         }
     }
 
@@ -1603,27 +1902,33 @@ impl TelemetryParser {
             .split([',', ';', '+'])
             .map(str::trim)
             .find(|s| !s.is_empty())?;
-        let mut s = Self::clean_metric_token(first_seg).to_uppercase();
-        if s.is_empty() {
+        let cleaned = Self::clean_metric_token_str(first_seg);
+        if cleaned.is_empty() {
             return None;
         }
+        let upper = cleaned.to_uppercase();
         let upper_prefix = prefix.to_uppercase();
-        let strip_list: [&str; 17] = [
-            "FDD-LTE", "TDD-LTE", "FDD_LTE", "TDD_LTE", "NR5G-NSA", "NR5G-SA", "NR5G",
-            "LTE-NSA", "LTE_CA", "LTE_A", "LTE", "5G-NSA", "5G-SA", "5G", "4G", "NR", "BAND",
+        const STRIP_LIST: [&str; 21] = [
+            "FDD-LTE", "TDD-LTE", "FDD_LTE", "TDD_LTE", "NR5G-NSA", "NR5G-SA", "NR5G_NSA",
+            "NR5G_SA", "NR5G", "LTE-NSA", "LTE_CA", "LTE_A", "LTE", "5G-NSA", "5G-SA", "5G_NSA",
+            "5G_SA", "5G", "4G", "NR", "BAND",
         ];
 
+        let mut s: &str = &upper;
         loop {
-            let trimmed = s
-                .trim_matches(|c: char| c.is_whitespace() || c == '_' || c == ':')
-                .to_string();
-            s = trimmed;
+            s = s.trim_matches(|c: char| c.is_whitespace() || c == '_' || c == ':');
             let mut made_progress = false;
-            for pfx in strip_list.iter().copied().chain(std::iter::once(upper_prefix.as_str())) {
-                if !pfx.is_empty() && s.starts_with(pfx) {
-                    s = s[pfx.len()..].to_string();
-                    made_progress = true;
-                    break;
+            for pfx in STRIP_LIST
+                .iter()
+                .copied()
+                .chain(std::iter::once(upper_prefix.as_str()))
+            {
+                if !pfx.is_empty() {
+                    if let Some(rest) = s.strip_prefix(pfx) {
+                        s = rest;
+                        made_progress = true;
+                        break;
+                    }
                 }
             }
             if !made_progress {
@@ -1666,6 +1971,17 @@ impl TelemetryParser {
                 }
             }
         }
+        // Reject pure LTE / 4G / B-band tokens before falling back to generic NR parsing.
+        let upper_raw = raw.to_uppercase();
+        let trimmed_raw = upper_raw.trim();
+        if trimmed_raw.contains("LTE")
+            || trimmed_raw.contains("4G")
+            || trimmed_raw.contains("FDD")
+            || trimmed_raw.contains("TDD")
+            || (trimmed_raw.starts_with('B') && !trimmed_raw.starts_with("BAND"))
+        {
+            return None;
+        }
         Self::normalize_band_token(raw, "N")
     }
 
@@ -1691,8 +2007,12 @@ impl TelemetryParser {
     }
 
     fn parse_secondary_ca_bands(raw_bands: &str, ca_status: &str, prefix: &str) -> Vec<String> {
-        let status = Self::clean_metric_token(ca_status).to_ascii_lowercase();
-        if !matches!(status.as_str(), "on" | "1" | "ca_activated" | "activated") {
+        let status = Self::clean_metric_token_str(ca_status);
+        if !(status.eq_ignore_ascii_case("on")
+            || status == "1"
+            || status.eq_ignore_ascii_case("ca_activated")
+            || status.eq_ignore_ascii_case("activated"))
+        {
             return Vec::new();
         }
         raw_bands
@@ -1743,7 +2063,7 @@ impl TelemetryParser {
     }
 
     pub fn parse_rsrp(raw: &str) -> Option<f64> {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         let v = c.parse::<f64>().ok()?;
         if v.is_finite() && (-150.0..0.0).contains(&v) {
             Some(v)
@@ -1753,7 +2073,7 @@ impl TelemetryParser {
     }
 
     pub fn parse_rsrq(raw: &str) -> Option<f64> {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         let v = c.parse::<f64>().ok()?;
         if v.is_finite() && (-40.0..0.0).contains(&v) {
             Some(v)
@@ -1763,7 +2083,7 @@ impl TelemetryParser {
     }
 
     pub fn parse_sinr(raw: &str, has_valid_carrier: bool) -> Option<f64> {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         let v = c.parse::<f64>().ok()?;
         if !v.is_finite() || !(-30.0..=60.0).contains(&v) {
             return None;
@@ -1831,7 +2151,7 @@ impl TelemetryParser {
     }
 
     fn parse_valid_temperature(raw: &str) -> Option<i32> {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         let t = c.parse::<i32>().ok()?;
         if t > -30 && t < 130 {
             Some(t)
@@ -1841,7 +2161,7 @@ impl TelemetryParser {
     }
 
     fn parse_multi_model_temperature(raw: &str) -> Option<i32> {
-        let c = Self::clean_metric_token(raw);
+        let c = Self::clean_metric_token_str(raw);
         if c.is_empty() {
             return None;
         }
@@ -2293,7 +2613,7 @@ impl TelemetryParser {
 
     // MARK: - Recursive Case-Insensitive Diagnostic Redaction (§3.10)
 
-    const REDACTED_SUBSTRINGS: [&'static str; 16] = [
+    const REDACTED_SUBSTRINGS: [&'static str; 18] = [
         "iccid",
         "imei",
         "imsi",
@@ -2310,6 +2630,8 @@ impl TelemetryParser {
         "psk",
         "passphrase",
         "password",
+        "passwd",
+        "zsidn",
     ];
 
     const REDACTED_EXACT_TOKENS: [&'static str; 3] = ["ld", "rd", "ad"];
@@ -2365,41 +2687,45 @@ impl TelemetryParser {
 }
 
 fn natural_case_insensitive_cmp(a: &str, b: &str) -> Ordering {
-    let mut ca = a.chars().peekable();
-    let mut cb = b.chars().peekable();
+    let mut ca = a.char_indices().peekable();
+    let mut cb = b.char_indices().peekable();
 
-    while let (Some(&xa), Some(&xb)) = (ca.peek(), cb.peek()) {
+    while let (Some(&(ia, xa)), Some(&(ib, xb))) = (ca.peek(), cb.peek()) {
         if xa.is_ascii_digit() && xb.is_ascii_digit() {
-            let mut sa = String::new();
-            while let Some(&d) = ca.peek() {
+            let start_a = ia;
+            let mut end_a = ia + xa.len_utf8();
+            ca.next();
+            while let Some(&(idx, d)) = ca.peek() {
                 if d.is_ascii_digit() {
-                    sa.push(d);
+                    end_a = idx + d.len_utf8();
                     ca.next();
                 } else {
                     break;
                 }
             }
-            let mut sb = String::new();
-            while let Some(&d) = cb.peek() {
+
+            let start_b = ib;
+            let mut end_b = ib + xb.len_utf8();
+            cb.next();
+            while let Some(&(idx, d)) = cb.peek() {
                 if d.is_ascii_digit() {
-                    sb.push(d);
+                    end_b = idx + d.len_utf8();
                     cb.next();
                 } else {
                     break;
                 }
             }
-            let ta = sa.trim_start_matches('0');
-            let tb = sb.trim_start_matches('0');
+
+            let ta = a[start_a..end_a].trim_start_matches('0');
+            let tb = b[start_b..end_b].trim_start_matches('0');
             match ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)) {
                 Ordering::Equal => continue,
                 non_eq => return non_eq,
             }
         } else {
-            let la = xa.to_lowercase().to_string();
-            let lb = xb.to_lowercase().to_string();
             ca.next();
             cb.next();
-            match la.cmp(&lb) {
+            match xa.to_lowercase().cmp(xb.to_lowercase()) {
                 Ordering::Equal => continue,
                 non_eq => return non_eq,
             }

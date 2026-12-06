@@ -5,6 +5,7 @@ import SwiftUI
 struct PopoverRootView: View {
     @ObservedObject var viewModel: MiFiViewModel
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var hoverResetToken: UInt64 = 0
 
     private var theme: MagpieTheme {
         MagpieTheme.resolve(
@@ -33,6 +34,15 @@ struct PopoverRootView: View {
         )
         .foregroundColor(theme.text)
         .environment(\.magpieTheme, theme)
+        .environment(\.magpieHoverResetToken, hoverResetToken)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            hoverResetToken &+= 1
+        }
+        .onChange(of: viewModel.isPopoverOpen) { isOpen in
+            if !isOpen {
+                hoverResetToken &+= 1
+            }
+        }
         .onChange(of: viewModel.isSettingsOpen) { _ in
             NSApp.keyWindow?.makeFirstResponder(nil)
         }
@@ -457,7 +467,9 @@ struct PopoverRootView: View {
             if let snapUnread = viewModel.snapshot?.unreadSmsCount, snapUnread > 0 {
                 return snapUnread
             }
-            return viewModel.smsItems.filter { $0.tag == .unread }.count
+            return viewModel.smsItems.reduce(into: 0) { count, item in
+                if item.tag == .unread { count += 1 }
+            }
         }()
         let isSmsFull = viewModel.smsTotalCapacity > 0 && viewModel.smsUsedCount >= viewModel.smsTotalCapacity
         let smsBadgeText: String? = {
@@ -653,6 +665,7 @@ private struct MagpieRefreshButton: View {
     @State private var spinTurns: Int = 0
     @State private var isSpinLoopActive: Bool = false
     @State private var activeManualRefreshes: Int = 0
+    @State private var spinGeneration: UInt64 = 0
     @State private var spinTask: Task<Void, Never>?
 
     var body: some View {
@@ -690,6 +703,7 @@ private struct MagpieRefreshButton: View {
         .onChange(of: viewModel.isPopoverOpen) { isOpen in
             if !isOpen {
                 isHovered = false
+                spinGeneration &+= 1
                 spinTask?.cancel()
                 spinTask = nil
                 isSpinLoopActive = false
@@ -699,6 +713,7 @@ private struct MagpieRefreshButton: View {
             }
         }
         .onDisappear {
+            spinGeneration &+= 1
             spinTask?.cancel()
             spinTask = nil
             isSpinLoopActive = false
@@ -710,27 +725,40 @@ private struct MagpieRefreshButton: View {
 
     private func triggerSpinAndRefresh(runAction: Bool) {
         let vm = viewModel
-        if runAction {
-            activeManualRefreshes += 1
-            Task { @MainActor in
-                defer { activeManualRefreshes = max(0, activeManualRefreshes - 1) }
-                await vm.refreshNow()
+        if !isSpinLoopActive {
+            isSpinLoopActive = true
+            spinGeneration &+= 1
+            let loopGen = spinGeneration
+
+            spinTask = Task { @MainActor in
+                let stepNs = UInt64(turnDuration * 1_000_000_000)
+                repeat {
+                    withAnimation(.linear(duration: turnDuration)) {
+                        spinTurns += 1
+                    }
+                    try? await Task.sleep(nanoseconds: stepNs)
+                } while !Task.isCancelled
+                    && spinGeneration == loopGen
+                    && (activeManualRefreshes > 0 || vm.isConnecting)
+                    && vm.isPopoverOpen
+
+                if spinGeneration == loopGen {
+                    isSpinLoopActive = false
+                    spinTask = nil
+                }
             }
         }
-        guard !isSpinLoopActive else { return }
-        isSpinLoopActive = true
-
-        spinTask = Task { @MainActor in
-            let stepNs = UInt64(turnDuration * 1_000_000_000)
-            repeat {
-                withAnimation(.linear(duration: turnDuration)) {
-                    spinTurns += 1
+        if runAction {
+            let refreshGen = spinGeneration
+            activeManualRefreshes += 1
+            Task { @MainActor in
+                defer {
+                    if spinGeneration == refreshGen {
+                        activeManualRefreshes = max(0, activeManualRefreshes - 1)
+                    }
                 }
-                try? await Task.sleep(nanoseconds: stepNs)
-            } while !Task.isCancelled && (activeManualRefreshes > 0 || vm.isConnecting) && vm.isPopoverOpen
-
-            isSpinLoopActive = false
-            spinTask = nil
+                await vm.refreshNow()
+            }
         }
     }
 }

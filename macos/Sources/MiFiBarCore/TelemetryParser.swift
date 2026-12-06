@@ -175,7 +175,7 @@ public enum TelemetryParser {
         "station_list"
     ].joined(separator: ",")
 
-    private struct OverviewWirePayload: Decodable {
+    internal struct OverviewWirePayload: Decodable {
         var station_list: [RawStationEntry]?
         var lan_station_list: [RawStationEntry]?
         var network_information: [String: FlexibleScalar]?
@@ -191,6 +191,7 @@ public enum TelemetryParser {
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: DynamicKey.self)
             var map: [String: FlexibleScalar] = [:]
+            map.reserveCapacity(container.allKeys.count)
             var stations: [RawStationEntry]? = nil
             var lanStations: [RawStationEntry]? = nil
             var nestedNet: [String: FlexibleScalar]? = nil
@@ -286,11 +287,25 @@ public enum TelemetryParser {
         return false
     }
 
+    internal static func decodeOverviewWire(
+        data: Data,
+        decoder: JSONDecoder = JSONDecoder()
+    ) throws -> OverviewWirePayload {
+        guard let wire = try? decoder.decode(OverviewWirePayload.self, from: data) else {
+            throw ParseError.invalidJSON
+        }
+        return wire
+    }
+
+    internal static func hasUnauthenticatedZteHint(wire: OverviewWirePayload) -> Bool {
+        !wire.string("wa_inner_version").isEmpty || !wire.string("cr_version").isEmpty
+    }
+
     public static func hasUnauthenticatedZteHint(data: Data) -> Bool {
-        guard let wire = try? JSONDecoder().decode(OverviewWirePayload.self, from: data) else {
+        guard let wire = try? decodeOverviewWire(data: data) else {
             return false
         }
-        return !wire.string("wa_inner_version").isEmpty || !wire.string("cr_version").isEmpty
+        return hasUnauthenticatedZteHint(wire: wire)
     }
 
     public static func identifyProfile(
@@ -298,13 +313,11 @@ public enum TelemetryParser {
         allowAuthSubset: Bool = false,
         fallbackProfile: ZteDeviceProfile? = nil
     ) throws -> ZteDeviceProfile {
-        guard let wire = try? JSONDecoder().decode(OverviewWirePayload.self, from: data) else {
-            throw ParseError.invalidJSON
-        }
+        let wire = try decodeOverviewWire(data: data)
         return try identifyProfile(from: wire, allowAuthSubset: allowAuthSubset, fallbackProfile: fallbackProfile)
     }
 
-    private static func identifyProfile(
+    internal static func identifyProfile(
         from wire: OverviewWirePayload,
         allowAuthSubset: Bool = false,
         fallbackProfile: ZteDeviceProfile? = nil
@@ -313,6 +326,8 @@ public enum TelemetryParser {
         let marketName = wire.string("device_market_name")
         let waVersion = wire.string("wa_inner_version")
         let crVersion = wire.string("cr_version")
+        let hardwareVersion = wire.string("hardware_version")
+        let resolvedHwVersion: String? = !hardwareVersion.isEmpty ? hardwareVersion : fallbackProfile?.hardwareVersion
         let imei = wire.string("imei")
 
         let upperModel = modelName.uppercased()
@@ -330,7 +345,8 @@ public enum TelemetryParser {
                 writeSupportTier: .verified,
                 requiresAuthForRead: false,
                 defaultSupportedCards: cards,
-                probedModelName: "MU3356"
+                probedModelName: "MU3356",
+                hardwareVersion: resolvedHwVersion
             )
         }
 
@@ -347,7 +363,7 @@ public enum TelemetryParser {
         // 2. Match the 7 verified ZTE families in strict longest-prefix-first order (`F50Pro` before `F50`, `U30Pro` before `U30`)
         let matchedFamilyAndName: (ZteDeviceFamily, String, WriteSupportTier, Bool)? = {
             if upperModel == "MU3353"
-                || upperMarket == "F50 PRO" || upperMarket == "F50PRO"
+                || upperMarket.contains("F50 PRO") || upperMarket.contains("F50PRO")
                 || upperWa.contains("F50PRO") || upperWa.contains("MU3356") || upperWa.contains("MU3353")
                 || upperCr.contains("MU3356") || upperCr.contains("MU3353") {
                 return (.f50Pro, "F50 Pro", .verified, false)
@@ -414,7 +430,8 @@ public enum TelemetryParser {
                 writeSupportTier: tier,
                 requiresAuthForRead: requiresReadAuth,
                 defaultSupportedCards: cards,
-                probedModelName: !modelName.isEmpty ? modelName : fallbackProfile?.probedModelName
+                probedModelName: !modelName.isEmpty ? modelName : fallbackProfile?.probedModelName,
+                hardwareVersion: resolvedHwVersion
             )
         }
 
@@ -464,7 +481,8 @@ public enum TelemetryParser {
                 writeSupportTier: fallbackProfile.writeSupportTier,
                 requiresAuthForRead: fallbackProfile.requiresAuthForRead,
                 defaultSupportedCards: cards,
-                probedModelName: !modelName.isEmpty ? modelName : fallbackProfile.probedModelName
+                probedModelName: !modelName.isEmpty ? modelName : fallbackProfile.probedModelName,
+                hardwareVersion: resolvedHwVersion
             )
         }
 
@@ -478,7 +496,8 @@ public enum TelemetryParser {
             writeSupportTier: .unverifiedReadOnly,
             requiresAuthForRead: false,
             defaultSupportedCards: cards,
-            probedModelName: !modelName.isEmpty ? modelName : fallbackProfile?.probedModelName
+            probedModelName: !modelName.isEmpty ? modelName : fallbackProfile?.probedModelName,
+            hardwareVersion: resolvedHwVersion
         )
     }
 
@@ -489,16 +508,17 @@ public enum TelemetryParser {
     ) -> SimSlotScheme {
         let simSlot = wire.string("sim_slot")
         let dualSim = wire.string("dual_sim_support")
+        let psimFlag = wire.string("is_support_psim")
         let cmFlag = wire.string("is_support_esim_cm")
         let ctFlag = wire.string("is_support_esim_ct")
         let cuFlag = wire.string("is_support_esim_cu")
         let hasAnyEsimEnabled = (cmFlag == "1" || ctFlag == "1" || cuFlag == "1")
         let isLiveSlot11Or12 = (simSlot == "11" || simSlot == "12")
-        let hasExplicitCapabilityKeys = wire.hasKey("dual_sim_support")
-            || wire.hasKey("is_support_psim")
-            || wire.hasKey("is_support_esim_cm")
-            || wire.hasKey("is_support_esim_ct")
-            || wire.hasKey("is_support_esim_cu")
+        let hasExplicitCapabilityKeys = !dualSim.isEmpty
+            || !psimFlag.isEmpty
+            || !cmFlag.isEmpty
+            || !ctFlag.isEmpty
+            || !cuFlag.isEmpty
 
         // Live self-correction: any model reporting `sim_slot` `11` or `12` uses the `11/12` slot scheme
         if family == .v50 {
@@ -599,10 +619,14 @@ public enum TelemetryParser {
         data: Data,
         expectedProfile: ZteDeviceProfile? = nil
     ) throws -> ParsedOverviewResult {
-        guard let wire = try? JSONDecoder().decode(OverviewWirePayload.self, from: data) else {
-            throw ParseError.invalidJSON
-        }
+        let wire = try decodeOverviewWire(data: data)
+        return try parseOverview(wire: wire, expectedProfile: expectedProfile)
+    }
 
+    internal static func parseOverview(
+        wire: OverviewWirePayload,
+        expectedProfile: ZteDeviceProfile? = nil
+    ) throws -> ParsedOverviewResult {
         let modelName = wire.string("model_name")
 
         // =========================================================================
@@ -744,7 +768,10 @@ public enum TelemetryParser {
 
         let firmwareVersion = wire.string("wa_inner_version")
         let crVersion = wire.string("cr_version")
-        let hardwareVersion = wire.string("hardware_version")
+        let rawHardwareVersion = wire.string("hardware_version")
+        let hardwareVersion = !rawHardwareVersion.isEmpty
+            ? rawHardwareVersion
+            : (profile.hardwareVersion ?? expectedProfile?.hardwareVersion ?? "")
         let marketName = wire.string("device_market_name")
         let effectiveModelName = !modelName.isEmpty ? modelName : (!marketName.isEmpty ? marketName : profile.displayName)
         let simSlotRaw = wire.string("sim_slot")
@@ -969,6 +996,7 @@ public enum TelemetryParser {
     private static let nsaSet: Set<String> = ["ENDC", "NR5G-NSA", "5G-NSA", "NSA"]
     // Note: ZTE `network_info.js` places "LTE-NSA" in 4G array (`Nr_*` are empty when idle on LTE anchor!)
     private static let lteSet: Set<String> = ["LTE", "LTE_CA", "LTE_A", "LTE-NSA", "EHRPD", "4G", "FDD-LTE", "TDD-LTE", "LTE+"]
+    private static let inactiveCaStatusSet: Set<String> = ["0", "off", "deactivated", "ca_deactivated", "false", "inactive"]
 
     private static func parseRadioMetrics(wire: OverviewWirePayload, isMU3356FastPath: Bool) -> RadioMetrics {
         let rawType = wire.string("network_type")
@@ -1003,11 +1031,12 @@ public enum TelemetryParser {
                 if isMU3356FastPath { return false }
                 if upperType == "SA" || upperType == "NR5G-SA" || upperType == "5G-SA" { return false }
                 // Non-MU3356 conservative 5G split (`§3.8`): only classify generic `"5G"` as `"5G NSA"`
-                // when `Lte_ca_status` is non-empty or `wan_active_band` explicitly signals ENDC/NSA
-                // (never misclassify 5G SA due to stale residual `lte_rsrp`).
+                // when `Lte_ca_status` is genuinely active (excluding `"0"`/`"off"`/`"deactivated"`/`"false"`/`"inactive"`)
+                // or `wan_active_band` explicitly signals ENDC/NSA (never misclassify 5G SA due to stale residual `lte_rsrp`).
                 let lteCa = cleanMetricToken(wire.string("Lte_ca_status"))
+                let isLteCaActive = !lteCa.isEmpty && !inactiveCaStatusSet.contains(lteCa.lowercased())
                 let upperWanBand = wanBandRaw.uppercased()
-                return !lteCa.isEmpty || upperWanBand.contains("ENDC") || upperWanBand.contains("NSA")
+                return isLteCaActive || upperWanBand.contains("ENDC") || upperWanBand.contains("NSA")
             }()
             let badge = isNSA ? "5G NSA" : "5G SA"
 
@@ -1290,18 +1319,21 @@ public enum TelemetryParser {
     }
 
     private static func normalizeBandToken(_ raw: String, prefix: String) -> String? {
-        guard let firstSub = raw.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "+" }).first else {
+        guard let firstSub = raw
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "+" })
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) else {
             return nil
         }
-        var s = cleanMetricToken(String(firstSub)).uppercased()
+        var s = cleanMetricToken(firstSub).uppercased()
         guard !s.isEmpty else { return nil }
 
         let upperPrefix = prefix.uppercased()
         let prefixesToStrip = [
             "FDD-LTE", "TDD-LTE", "FDD_LTE", "TDD_LTE",
-            "NR5G-NSA", "NR5G-SA", "NR5G",
+            "NR5G-NSA", "NR5G-SA", "NR5G_NSA", "NR5G_SA", "NR5G",
             "LTE-NSA", "LTE_CA", "LTE_A", "LTE",
-            "5G-NSA", "5G-SA", "5G", "4G",
+            "5G-NSA", "5G-SA", "5G_NSA", "5G_SA", "5G", "4G",
             "NR", "BAND", upperPrefix
         ]
         var madeProgress = true
@@ -1423,6 +1455,14 @@ public enum TelemetryParser {
                     return norm
                 }
             }
+        }
+        let upperRaw = raw.uppercased()
+        let trimmedRaw = upperRaw.trimmingCharacters(in: .whitespaces)
+        if upperRaw.contains("LTE") || upperRaw.contains("4G") || upperRaw.contains("FDD") || upperRaw.contains("TDD") {
+            return nil
+        }
+        if trimmedRaw.hasPrefix("B") && !trimmedRaw.hasPrefix("BAND") {
+            return nil
         }
         return normalizeBandToken(raw, prefix: "N")
     }
@@ -1641,11 +1681,16 @@ public enum TelemetryParser {
     }
 
     public static func parseHostNameMap(data: Data) -> [String: String] {
-        guard let decoded = try? JSONDecoder().decode(HostNameWireResponse.self, from: data),
+        parseHostNameMap(data: data, decoder: JSONDecoder())
+    }
+
+    internal static func parseHostNameMap(data: Data, decoder: JSONDecoder) -> [String: String] {
+        guard let decoded = try? decoder.decode(HostNameWireResponse.self, from: data),
               let entries = decoded.devices else {
             return [:]
         }
         var map: [String: String] = [:]
+        map.reserveCapacity(entries.count)
         for entry in entries {
             guard let macRaw = entry.mac?.trimmed,
                   let norm = MacAddressHelper.normalize(macRaw) else { continue }
@@ -1756,7 +1801,11 @@ public enum TelemetryParser {
     }
 
     public static func parseSmsCapacity(data: Data) -> (used: Int, total: Int)? {
-        guard let wire = try? JSONDecoder().decode(SmsCapacityWireResponse.self, from: data) else {
+        parseSmsCapacity(data: data, decoder: JSONDecoder())
+    }
+
+    internal static func parseSmsCapacity(data: Data, decoder: JSONDecoder) -> (used: Int, total: Int)? {
+        guard let wire = try? decoder.decode(SmsCapacityWireResponse.self, from: data) else {
             return nil
         }
         let rawTotal = wire.sms_nv_total?.intValue
@@ -1772,12 +1821,19 @@ public enum TelemetryParser {
     }
 
     public static func parseSmsList(data: Data, now: Date = Date()) -> [SmsItem] {
-        guard let wire = try? JSONDecoder().decode(SmsListWireResponse.self, from: data),
+        parseSmsList(data: data, now: now, decoder: JSONDecoder())
+    }
+
+    internal static func parseSmsList(data: Data, now: Date = Date(), decoder: JSONDecoder) -> [SmsItem] {
+        guard let wire = try? decoder.decode(SmsListWireResponse.self, from: data),
               let rawMsgs = wire.messages else {
             return []
         }
         var items: [SmsItem] = []
+        items.reserveCapacity(rawMsgs.count)
         var seenIds = Set<String>()
+        seenIds.reserveCapacity(rawMsgs.count)
+        let timeCtx = ZteDateFormatter.DisplayTimeContext(now: now, calendar: .current)
 
         for m in rawMsgs {
             // Skip incomplete concatenated SMS fragments
@@ -1802,7 +1858,7 @@ public enum TelemetryParser {
             let b64 = m.content?.stringValue ?? ""
             let body = decodeSmsContent(b64)
             let rawDate = m.date?.trimmed ?? ""
-            let displayTime = ZteDateFormatter.formatDisplayTime(rawDate, now: now)
+            let displayTime = ZteDateFormatter.formatDisplayTime(rawDate, context: timeCtx)
             let number = m.number?.trimmed ?? "未知号码"
             let otp = OtpExtractor.extractCode(from: body, tag: tag)
 
@@ -1866,7 +1922,7 @@ public enum TelemetryParser {
         "iccid", "imei", "imsi", "msisdn",
         "wan_ip", "ipaddr", "ip_addr", "ipv6", "user_ip",
         "mac", "station_list", "lan_station_list",
-        "ssid", "psk", "passphrase", "password"
+        "ssid", "psk", "passphrase", "password", "passwd", "zsidn"
     ]
 
     private static let redactedExactTokens: Set<String> = ["ld", "rd", "ad"]

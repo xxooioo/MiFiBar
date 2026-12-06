@@ -1,5 +1,7 @@
 use mifibar_core::{AppAppearance, MiFiViewModel};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::tray::TrayIcon;
@@ -21,18 +23,26 @@ const BLUR_CLOSE_DEBOUNCE: Duration = Duration::from_millis(250);
 const SINGLE_INSTANCE_FOCUS_IMMUNITY: Duration = Duration::from_millis(500);
 const IDLE_WEBVIEW_SUSPEND_DELAY: Duration = Duration::from_secs(30);
 
+type FlyoutLifecycleHook = Arc<dyn Fn(&AppHandle, &MiFiViewModel) + Send + Sync>;
+
 struct FlyoutState {
     last_tray_rect: Option<Rect>,
+    prefer_cursor_anchor: bool,
     closed_by_blur_at: Option<Instant>,
     focus_immunity_until: Option<Instant>,
+    is_open: bool,
     is_frontend_ready: bool,
     pending_show_when_ready: bool,
     is_webview_suspended: bool,
+    suspend_gen: u64,
     idle_suspend_abort: Option<AbortHandle>,
+    last_applied_dark: Option<bool>,
+    on_before_open: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_revealed: Option<FlyoutLifecycleHook>,
 }
 
 /// Coordinates tray click toggling, 250ms blur-close debounce, multi-monitor DPI positioning,
-/// zero-white-flash first-frame reveal, and 30-second idle WebView2 suspension.
+/// zero-white-flash first-frame reveal, and race-free 30-second idle WebView2 suspension.
 #[derive(Clone)]
 pub struct FlyoutController {
     inner: Arc<Mutex<FlyoutState>>,
@@ -49,18 +59,54 @@ impl FlyoutController {
         Self {
             inner: Arc::new(Mutex::new(FlyoutState {
                 last_tray_rect: None,
+                prefer_cursor_anchor: false,
                 closed_by_blur_at: None,
                 focus_immunity_until: None,
+                is_open: false,
                 is_frontend_ready: false,
                 pending_show_when_ready: false,
                 is_webview_suspended: false,
+                suspend_gen: 0,
                 idle_suspend_abort: None,
+                last_applied_dark: None,
+                on_before_open: None,
+                on_revealed: None,
             })),
         }
     }
 
+    pub fn set_lifecycle_hooks(
+        &self,
+        on_before_open: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_revealed: Option<FlyoutLifecycleHook>,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.on_before_open = on_before_open;
+        g.on_revealed = on_revealed;
+    }
+
     pub fn record_tray_rect(&self, rect: Rect) {
         self.inner.lock().unwrap().last_tray_rect = Some(rect);
+    }
+
+    pub fn mark_initial_theme_applied(&self, is_dark: bool) {
+        self.inner.lock().unwrap().last_applied_dark = Some(is_dark);
+    }
+
+    pub fn sync_window_theme(&self, window: &WebviewWindow, is_dark: bool) {
+        let changed = {
+            let mut g = self.inner.lock().unwrap();
+            if g.last_applied_dark == Some(is_dark) {
+                false
+            } else {
+                g.last_applied_dark = Some(is_dark);
+                true
+            }
+        };
+        if changed {
+            apply_dwm_flyout_style(window, is_dark);
+            sync_webview_background_color(window, is_dark);
+        }
     }
 
     pub fn mark_frontend_ready(&self, app: &AppHandle, vm: &MiFiViewModel) {
@@ -72,7 +118,7 @@ impl FlyoutController {
             pending
         };
         if should_show {
-            self.reveal_flyout_now(app, vm);
+            self.reveal_flyout_now(app, vm, false);
         } else {
             self.arm_idle_suspend_timer(app.clone());
         }
@@ -103,15 +149,24 @@ impl FlyoutController {
             }
         }
 
-        self.open_flyout(app, vm, false);
+        self.open_flyout(app, vm, false, false);
     }
 
-    pub fn open_flyout(&self, app: &AppHandle, vm: &MiFiViewModel, grant_focus_immunity: bool) {
-        let (is_ready, was_suspended) = {
+    pub fn open_flyout(
+        &self,
+        app: &AppHandle,
+        vm: &MiFiViewModel,
+        grant_focus_immunity: bool,
+        prefer_cursor_anchor: bool,
+    ) {
+        let (is_ready, was_suspended, before_open_hook) = {
             let mut g = self.inner.lock().unwrap();
             if let Some(ah) = g.idle_suspend_abort.take() {
                 ah.abort();
             }
+            g.suspend_gen = g.suspend_gen.wrapping_add(1);
+            g.is_open = true;
+            g.prefer_cursor_anchor = prefer_cursor_anchor;
             if grant_focus_immunity {
                 g.focus_immunity_until = Some(Instant::now() + SINGLE_INSTANCE_FOCUS_IMMUNITY);
             }
@@ -120,8 +175,12 @@ impl FlyoutController {
             if !g.is_frontend_ready {
                 g.pending_show_when_ready = true;
             }
-            (g.is_frontend_ready, suspended)
+            (g.is_frontend_ready, suspended, g.on_before_open.clone())
         };
+
+        if let Some(cb) = before_open_hook {
+            cb();
+        }
 
         if let Some(window) = app.get_webview_window("main") {
             if was_suspended {
@@ -132,7 +191,7 @@ impl FlyoutController {
         vm.popover_did_open();
 
         if is_ready {
-            self.reveal_flyout_now(app, vm);
+            self.reveal_flyout_now(app, vm, true);
         } else {
             // Failsafe: reveal after 240ms even if frontend ready IPC was delayed.
             let ctrl = self.clone();
@@ -142,7 +201,7 @@ impl FlyoutController {
                 tokio::time::sleep(Duration::from_millis(240)).await;
                 let still_pending = {
                     let mut g = ctrl.inner.lock().unwrap();
-                    let p = g.pending_show_when_ready;
+                    let p = g.pending_show_when_ready && g.is_open;
                     if p {
                         g.pending_show_when_ready = false;
                         g.is_frontend_ready = true;
@@ -150,35 +209,52 @@ impl FlyoutController {
                     p
                 };
                 if still_pending {
-                    ctrl.reveal_flyout_now(&app_clone, &vm_clone);
+                    ctrl.reveal_flyout_now(&app_clone, &vm_clone, true);
                 }
             });
         }
     }
 
-    fn reveal_flyout_now(&self, app: &AppHandle, vm: &MiFiViewModel) {
+    fn reveal_flyout_now(&self, app: &AppHandle, vm: &MiFiViewModel, emit_revealed: bool) {
         let Some(window) = app.get_webview_window("main") else {
             return;
         };
         let is_dark = resolve_effective_dark(vm.appearance());
-        apply_dwm_flyout_style(&window, is_dark);
-        sync_webview_background_color(&window, is_dark);
+        self.sync_window_theme(&window, is_dark);
 
-        let anchor = self.inner.lock().unwrap().last_tray_rect;
-        position_flyout_near_tray(&window, anchor);
+        let (anchor, prefer_cursor, revealed_hook) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.last_tray_rect,
+                g.prefer_cursor_anchor,
+                g.on_revealed.clone(),
+            )
+        };
+        position_flyout_near_tray(&window, anchor, prefer_cursor);
 
         let _ = window.show();
         let _ = window.set_focus();
+        if emit_revealed {
+            if let Some(cb) = revealed_hook {
+                cb(app, vm);
+            }
+        }
     }
 
     pub fn handle_window_blur(&self, app: &AppHandle, vm: &MiFiViewModel) {
         {
             let g = self.inner.lock().unwrap();
+            if !g.is_open {
+                return;
+            }
             if let Some(until) = g.focus_immunity_until {
                 if Instant::now() < until {
                     return;
                 }
             }
+        }
+        if !vm.is_popover_open() {
+            return;
         }
         self.close_flyout(app, vm, true);
     }
@@ -186,6 +262,7 @@ impl FlyoutController {
     pub fn close_flyout(&self, app: &AppHandle, vm: &MiFiViewModel, from_blur: bool) {
         {
             let mut g = self.inner.lock().unwrap();
+            g.is_open = false;
             g.pending_show_when_ready = false;
             if from_blur {
                 g.closed_by_blur_at = Some(Instant::now());
@@ -204,31 +281,63 @@ impl FlyoutController {
     }
 
     fn arm_idle_suspend_timer(&self, app: AppHandle) {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(ah) = g.idle_suspend_abort.take() {
-            ah.abort();
-        }
+        let my_gen = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(ah) = g.idle_suspend_abort.take() {
+                ah.abort();
+            }
+            g.suspend_gen = g.suspend_gen.wrapping_add(1);
+            g.suspend_gen
+        };
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(IDLE_WEBVIEW_SUSPEND_DELAY).await;
             let Some(window) = app.get_webview_window("main") else {
                 return;
             };
-            if window.is_visible().unwrap_or(false) {
-                return;
-            }
             {
                 let mut sg = inner.lock().unwrap();
+                if sg.suspend_gen != my_gen || sg.is_open {
+                    return;
+                }
+                if window.is_visible().unwrap_or(false) {
+                    return;
+                }
                 sg.is_webview_suspended = true;
                 sg.idle_suspend_abort = None;
             }
-            suspend_webview_for_idle(&window);
+            let inner_check = inner.clone();
+            let should_suspend = Arc::new(move || {
+                let sg = inner_check.lock().unwrap();
+                sg.suspend_gen == my_gen && sg.is_webview_suspended && !sg.is_open
+            });
+            suspend_webview_for_idle(&window, should_suspend);
         });
-        g.idle_suspend_abort = Some(handle.abort_handle());
+        let mut g = self.inner.lock().unwrap();
+        if g.suspend_gen == my_gen && !g.is_open {
+            g.idle_suspend_abort = Some(handle.abort_handle());
+        } else {
+            handle.abort();
+        }
     }
 }
 
-/// Resolves whether the app UI should render in Dark mode based on `AppAppearance` + Windows Personalize registry.
+// MARK: - Cached Windows Personalize Theme State (0 registry reads on poll hot path)
+
+static CACHED_APP_DARK: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = light, 2 = dark
+static CACHED_TASKBAR_LIGHT: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = dark, 2 = light
+
+/// Refreshes cached `AppsUseLightTheme` and `SystemUsesLightTheme` values from the Windows registry.
+/// Call once at startup and upon `WM_SETTINGCHANGE("ImmersiveColorSet")`.
+pub fn refresh_system_theme_cache() -> (bool, bool) {
+    let app_dark = query_system_app_dark_live();
+    let taskbar_light = query_system_taskbar_light_live();
+    CACHED_APP_DARK.store(if app_dark { 2 } else { 1 }, Ordering::Relaxed);
+    CACHED_TASKBAR_LIGHT.store(if taskbar_light { 2 } else { 1 }, Ordering::Relaxed);
+    (app_dark, taskbar_light)
+}
+
+/// Resolves whether the app UI should render in Dark mode based on `AppAppearance` + cached Windows Personalize registry.
 pub fn resolve_effective_dark(appearance: AppAppearance) -> bool {
     match appearance {
         AppAppearance::Light => false,
@@ -238,6 +347,30 @@ pub fn resolve_effective_dark(appearance: AppAppearance) -> bool {
 }
 
 pub fn is_system_app_dark() -> bool {
+    match CACHED_APP_DARK.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = query_system_app_dark_live();
+            CACHED_APP_DARK.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+pub fn is_system_taskbar_light() -> bool {
+    match CACHED_TASKBAR_LIGHT.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = query_system_taskbar_light_live();
+            CACHED_TASKBAR_LIGHT.store(if v { 2 } else { 1 }, Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+fn query_system_app_dark_live() -> bool {
     #[cfg(target_os = "windows")]
     {
         read_personalize_dword("AppsUseLightTheme").unwrap_or(1) == 0
@@ -248,7 +381,7 @@ pub fn is_system_app_dark() -> bool {
     }
 }
 
-pub fn is_system_taskbar_light() -> bool {
+fn query_system_taskbar_light_live() -> bool {
     #[cfg(target_os = "windows")]
     {
         // Win11 default has dark taskbar (`SystemUsesLightTheme == 0`).
@@ -293,36 +426,83 @@ fn read_personalize_dword(value_name: &str) -> Option<u32> {
     }
 }
 
-/// Syncs tray icon artwork, tooltip, and auto-hide visibility with `MiFiViewModel`.
-pub fn sync_tray_visuals(tray: &TrayIcon, vm: &MiFiViewModel) {
-    let should_show = vm.should_show_status_item();
-    let is_online = vm.is_online();
-    let bars = vm
-        .snapshot()
-        .map(|s| s.signal_bars_4.clamp(0, 4))
-        .unwrap_or(4);
-    let light_taskbar = is_system_taskbar_light();
+// MARK: - Cached Tray Icon, Tooltip & Visibility Sync
 
-    let icon = render_tray_signal_icon(32, is_online, bars, light_taskbar);
-    let tooltip = if is_online {
-        format!("MiFiBar 信号 {bars} 格")
-    } else {
-        "MiFiBar 未连接".to_string()
-    };
-
-    let _ = tray.set_icon(Some(icon));
-    let _ = tray.set_tooltip(Some(&tooltip));
-    let _ = tray.set_visible(should_show);
+#[derive(Default)]
+struct TrayVisualCache {
+    last_visible: Option<bool>,
+    last_icon_key: Option<(bool, i32, bool)>,
+    last_tooltip_key: Option<(bool, i32)>,
+    icon_rgba_cache: HashMap<(bool, i32, bool), Vec<u8>>,
 }
 
-/// Renders the 4-bar stepped signal icon (`MenuBarIconRenderer.swift` `18 × 14` reference geometry)
-/// into an anti-aliased RGBA buffer for crisp Windows notification-area rendering.
-pub fn render_tray_signal_icon(
+fn tray_visual_cache() -> &'static Mutex<TrayVisualCache> {
+    static CACHE: OnceLock<Mutex<TrayVisualCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TrayVisualCache::default()))
+}
+
+/// Syncs tray icon artwork, tooltip, and auto-hide visibility with `MiFiViewModel`,
+/// skipping redundant SDF redraws, GDI `HICON` rebuilds, and `Shell_NotifyIconW` IPC when unchanged.
+pub fn sync_tray_visuals(tray: &TrayIcon, vm: &MiFiViewModel) {
+    let (should_show, is_online, bars) = vm.tray_visual_state();
+    let light_taskbar = is_system_taskbar_light();
+    let effective_bars = if is_online { bars } else { 0 };
+    let icon_key = (is_online, effective_bars, light_taskbar);
+    let tooltip_key = (is_online, effective_bars);
+
+    let (next_icon, next_tooltip, next_visible) = {
+        let mut cache = tray_visual_cache().lock().unwrap();
+
+        let next_icon = if cache.last_icon_key != Some(icon_key) {
+            cache.last_icon_key = Some(icon_key);
+            let rgba = cache
+                .icon_rgba_cache
+                .entry(icon_key)
+                .or_insert_with(|| render_tray_signal_rgba(32, is_online, effective_bars, light_taskbar))
+                .clone();
+            Some(Image::new_owned(rgba, 32, 32))
+        } else {
+            None
+        };
+
+        let next_tooltip = if cache.last_tooltip_key != Some(tooltip_key) {
+            cache.last_tooltip_key = Some(tooltip_key);
+            Some(if is_online {
+                format!("MiFiBar 信号 {effective_bars} 格")
+            } else {
+                "MiFiBar 未连接".to_string()
+            })
+        } else {
+            None
+        };
+
+        let next_visible = if cache.last_visible != Some(should_show) {
+            cache.last_visible = Some(should_show);
+            Some(should_show)
+        } else {
+            None
+        };
+
+        (next_icon, next_tooltip, next_visible)
+    };
+
+    if let Some(icon) = next_icon {
+        let _ = tray.set_icon(Some(icon));
+    }
+    if let Some(tooltip) = next_tooltip {
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+    if let Some(visible) = next_visible {
+        let _ = tray.set_visible(visible);
+    }
+}
+
+fn render_tray_signal_rgba(
     size_px: u32,
     is_online: bool,
     signal_bars_4: i32,
     light_taskbar: bool,
-) -> Image<'static> {
+) -> Vec<u8> {
     let s = size_px.max(16) as f64;
     let clamped_bars = signal_bars_4.clamp(0, 4) as usize;
     let (fg_r, fg_g, fg_b) = if light_taskbar {
@@ -382,7 +562,18 @@ pub fn render_tray_signal_icon(
             }
         }
     }
+    rgba
+}
 
+/// Renders the 4-bar stepped signal icon (`MenuBarIconRenderer.swift` `18 × 14` reference geometry)
+/// into an anti-aliased RGBA buffer for crisp Windows notification-area rendering.
+pub fn render_tray_signal_icon(
+    size_px: u32,
+    is_online: bool,
+    signal_bars_4: i32,
+    light_taskbar: bool,
+) -> Image<'static> {
+    let rgba = render_tray_signal_rgba(size_px, is_online, signal_bars_4, light_taskbar);
     Image::new_owned(rgba, size_px, size_px)
 }
 
@@ -421,21 +612,29 @@ pub fn apply_dwm_flyout_style(window: &WebviewWindow, is_dark: bool) {
 }
 
 /// Positions the `380 × 512` (DIP) flyout adjacent to the Windows taskbar tray icon,
-/// clamping strictly inside the target monitor's `rcWork` and applying `set_position` BEFORE `set_size`
-/// to avoid cross-monitor mixed-DPI (`WM_DPICHANGED`) size jumps.
-pub fn position_flyout_near_tray(window: &WebviewWindow, anchor_rect: Option<Rect>) {
+/// clamping strictly inside the target monitor's `rcWork` and locking physical position & size
+/// across mixed-DPI monitors (`WM_DPICHANGED`-safe).
+pub fn position_flyout_near_tray(
+    window: &WebviewWindow,
+    anchor_rect: Option<Rect>,
+    prefer_cursor_anchor: bool,
+) {
     #[cfg(target_os = "windows")]
     {
-        win32_position_flyout(window, anchor_rect);
+        win32_position_flyout(window, anchor_rect, prefer_cursor_anchor);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (window, anchor_rect);
+        let _ = (window, anchor_rect, prefer_cursor_anchor);
     }
 }
 
 #[cfg(target_os = "windows")]
-fn win32_position_flyout(window: &WebviewWindow, anchor_rect: Option<Rect>) {
+fn win32_position_flyout(
+    window: &WebviewWindow,
+    anchor_rect: Option<Rect>,
+    prefer_cursor_anchor: bool,
+) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -449,22 +648,18 @@ fn win32_position_flyout(window: &WebviewWindow, anchor_rect: Option<Rect>) {
     };
 
     let win_scale = window.scale_factor().unwrap_or(1.0);
-    let (ax_left, ax_top, ax_right, ax_bottom) = if let Some(rect) = anchor_rect {
-        let (px, py) = match rect.position {
-            Position::Physical(p) => (p.x, p.y),
-            Position::Logical(l) => (
-                (l.x * win_scale).round() as i32,
-                (l.y * win_scale).round() as i32,
-            ),
-        };
-        let (pw, ph) = match rect.size {
-            Size::Physical(s) => (s.width as i32, s.height as i32),
-            Size::Logical(l) => (
-                (l.width * win_scale).round() as i32,
-                (l.height * win_scale).round() as i32,
-            ),
-        };
-        (px, py, px + pw.max(1), py + ph.max(1))
+    let (ax_left, ax_top, ax_right, ax_bottom) = if prefer_cursor_anchor {
+        // Right-click tray menu on any monitor (including secondary monitors) uses live cursor point.
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            (pt.x, pt.y, pt.x + 1, pt.y + 1)
+        } else if let Some(rect) = anchor_rect {
+            rect_to_physical_bounds(rect, win_scale)
+        } else {
+            (0, 0, 1, 1)
+        }
+    } else if let Some(rect) = anchor_rect {
+        rect_to_physical_bounds(rect, win_scale)
     } else if let Some(r) = unsafe {
         let shell_cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
         let notify_cls: Vec<u16> = "TrayNotifyWnd\0".encode_utf16().collect();
@@ -564,17 +759,31 @@ fn win32_position_flyout(window: &WebviewWindow, anchor_rect: Option<Rect>) {
     }
 
     let (raw_x, raw_y) = if has_tb && abd.uEdge == ABE_TOP {
-        (center_pt.x - flyout_w / 2, work.top.max(ax_bottom) + gap)
+        let top_edge = if prefer_cursor_anchor {
+            work.top
+        } else {
+            work.top.max(ax_bottom)
+        };
+        (center_pt.x - flyout_w / 2, top_edge + gap)
     } else if has_tb && abd.uEdge == ABE_LEFT {
-        (work.left.max(ax_right) + gap, center_pt.y - flyout_h / 2)
+        let left_edge = if prefer_cursor_anchor {
+            work.left
+        } else {
+            work.left.max(ax_right)
+        };
+        (left_edge + gap, center_pt.y - flyout_h / 2)
     } else if has_tb && abd.uEdge == ABE_RIGHT {
-        (
-            work.right.min(ax_left) - flyout_w - gap,
-            center_pt.y - flyout_h / 2,
-        )
+        let right_edge = if prefer_cursor_anchor {
+            work.right
+        } else {
+            work.right.min(ax_left)
+        };
+        (right_edge - flyout_w - gap, center_pt.y - flyout_h / 2)
     } else {
-        // Standard bottom taskbar (Win10/Win11 default)
-        let bottom_limit = if ax_top > work.top + flyout_h / 2 {
+        // Standard bottom taskbar (Win10/Win11 default).
+        // For right-click menu clicks (`prefer_cursor_anchor`), anchor to `work.bottom` directly
+        // so elevated menu-item cursor Y does not lift the flyout away from the taskbar.
+        let bottom_limit = if !prefer_cursor_anchor && ax_top > work.top + flyout_h / 2 {
             work.bottom.min(ax_top)
         } else {
             work.bottom
@@ -590,7 +799,10 @@ fn win32_position_flyout(window: &WebviewWindow, anchor_rect: Option<Rect>) {
     let clamped_x = raw_x.clamp(min_x, max_x);
     let clamped_y = raw_y.clamp(min_y, max_y);
 
-    // Move onto target monitor FIRST, then lock physical pixel size!
+    // Move onto target monitor FIRST, lock physical client size via Tauri `set_size`
+    // (which preserves Win11 non-client frame insets via `AdjustWindowRectExForDpi`),
+    // then re-lock position with `set_position` (`SWP_NOSIZE`) so any cross-DPI
+    // `WM_DPICHANGED` adjustment cannot shift the final coordinates or shrink the client area.
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(
         clamped_x, clamped_y,
     )));
@@ -598,4 +810,26 @@ fn win32_position_flyout(window: &WebviewWindow, anchor_rect: Option<Rect>) {
         flyout_w as u32,
         flyout_h as u32,
     )));
+    let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+        clamped_x, clamped_y,
+    )));
+}
+
+#[cfg(target_os = "windows")]
+fn rect_to_physical_bounds(rect: Rect, win_scale: f64) -> (i32, i32, i32, i32) {
+    let (px, py) = match rect.position {
+        Position::Physical(p) => (p.x, p.y),
+        Position::Logical(l) => (
+            (l.x * win_scale).round() as i32,
+            (l.y * win_scale).round() as i32,
+        ),
+    };
+    let (pw, ph) = match rect.size {
+        Size::Physical(s) => (s.width as i32, s.height as i32),
+        Size::Logical(l) => (
+            (l.width * win_scale).round() as i32,
+            (l.height * win_scale).round() as i32,
+        ),
+    };
+    (px, py, px + pw.max(1), py + ph.max(1))
 }

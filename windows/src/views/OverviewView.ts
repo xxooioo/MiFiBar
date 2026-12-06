@@ -90,7 +90,7 @@ function renderBatteryPill(
         Math.min(7.8, (pct / 100) * 7.8),
       ).toFixed(1)}" height="4.2" rx="0.7" fill="currentColor"/></svg>`;
 
-  return `<span class="battery-pill ${cls}">${boltSvg}<span>${pct}%</span></span>`;
+  return `<span class="battery-pill ${cls}" data-key="ov-battery">${boltSvg}<span>${pct}%</span></span>`;
 }
 
 function renderSpeedArrowSvg(direction: "down" | "up"): string {
@@ -159,11 +159,13 @@ export function renderOverviewView(state: AppViewStateDto): string {
 
   const todayLabel = state.supportsSimSwitching ? "今日合计" : "今日已用";
   const monthLabel = state.supportsSimSwitching ? "本月合计" : "本月已用";
+  const bandQci = resolveBandAndQciFooter(state);
+  const modFooter = resolveModulationFooter(state);
 
   const stackHtml = `
     <div class="scroll-stack">
       <!-- Card 1: Speed & CPU Temperature -->
-      <section class="magpie-card" style="padding:12px 14px">
+      <section class="magpie-card" data-key="ov-speed" style="padding:12px 14px">
         <div class="card-header-row">
           <span class="card-title">实时速率与温度</span>
           ${renderBatteryPill(
@@ -216,7 +218,7 @@ export function renderOverviewView(state: AppViewStateDto): string {
       </section>
 
       <!-- Card 2: Cellular Signal -->
-      <section class="magpie-card" style="padding:12px 14px">
+      <section class="magpie-card" data-key="ov-signal" style="padding:12px 14px">
         <div class="card-header-row">
           <span class="card-title">蜂窝信号</span>
         </div>
@@ -226,17 +228,13 @@ export function renderOverviewView(state: AppViewStateDto): string {
           ${renderSignalTile("RSRQ", snap?.rsrq ?? null, "dB", snap?.rsrqGrade ?? null)}
         </div>
         <div class="radio-footer-row">
-          <span title="${escapeHtml(resolveBandAndQciFooter(state))}">${escapeHtml(
-            resolveBandAndQciFooter(state),
-          )}</span>
-          <span title="${escapeHtml(resolveModulationFooter(state))}">${escapeHtml(
-            resolveModulationFooter(state),
-          )}</span>
+          <span title="${escapeHtml(bandQci)}">${escapeHtml(bandQci)}</span>
+          <span title="${escapeHtml(modFooter)}">${escapeHtml(modFooter)}</span>
         </div>
       </section>
 
       <!-- Card 3: Local Traffic Ledger -->
-      <section class="magpie-card">
+      <section class="magpie-card" data-key="ov-traffic">
         <div class="traffic-top">
           <div class="card-header-row">
             <span class="card-title">本卡流量</span>
@@ -244,7 +242,7 @@ export function renderOverviewView(state: AppViewStateDto): string {
           </div>
           ${
             hasQuota
-              ? `<div class="progress-track"><div class="progress-fill ${fillCls}" style="${fillStyle}"></div></div>`
+              ? `<div class="progress-track" data-key="ov-progress"><div class="progress-fill ${fillCls}" style="${fillStyle}"></div></div>`
               : ""
           }
         </div>

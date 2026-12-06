@@ -409,7 +409,7 @@ button[data-action] * {
   border-radius: 999px;
   background-color: var(--scrollbar-thumb);
   transition: width 0.12s ease-out, background-color 0.12s ease-out;
-  will-change: transform, height;
+  will-change: transform;
 }
 
 .magpie-scrollbar-rail:hover .magpie-scrollbar-thumb,
@@ -685,7 +685,7 @@ button[data-action] * {
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.12s ease-out, color 0.12s ease-out,
-    opacity 0.12s ease-out, transform 0.12s ease-out, filter 0.12s ease-out;
+    opacity 0.12s ease-out, transform 0.12s ease-out;
 }
 
 .btn:active:not(:disabled) {
@@ -703,7 +703,7 @@ button[data-action] * {
   color: var(--on-accent);
 }
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.05);
+  background: color-mix(in srgb, var(--accent) 90%, white);
 }
 
 .btn-card {
@@ -745,7 +745,7 @@ button[data-action] * {
   color: #ffffff;
 }
 .btn-danger-solid:hover:not(:disabled) {
-  filter: brightness(0.93);
+  background: color-mix(in srgb, var(--red) 90%, black);
 }
 
 .btn-ghost {
@@ -1183,4 +1183,195 @@ button[data-action] * {
 
 .quit-btn:hover {
   color: var(--text);
+}
+
+/* Shared Semantic Layout & Card Utilities (zero visual delta vs previous inline styles) */
+.view-col {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.toolbar-pad {
+  padding: 0 16px 8px 16px;
+  flex-shrink: 0;
+}
+
+.list-card {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.list-card-lg {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.row-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.row-actions-sm {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.text-ellipsis {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.empty-state {
+  text-align: center;
+  color: var(--muted);
+  padding: 44px 0;
+  font-size: 12px;
+}
+
+.badge-self {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--green-soft);
+  color: var(--green);
+  flex-shrink: 0;
+}
+
+.badge-sms-muted {
+  font-size: 10.5px;
+  color: var(--muted);
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.badge-sms-danger {
+  font-size: 10.5px;
+  color: var(--red);
+  background: var(--red-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-chip {
+  padding: 2.5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.btn-confirm-xs {
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+}
+
+.btn-confirm-sms {
+  padding: 2.5px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+}
+
+.confirm-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+}
+
+.confirm-box-danger {
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+}
+
+.confirm-box-accent {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+
+.confirm-box-warn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: 8px;
+  background: var(--orange-soft);
+  border: 1px solid var(--orange-border);
+}
+
+.confirm-text {
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.sms-capacity-text {
+  font-size: 11px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.settings-card-col {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.settings-field-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-field-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.settings-sub-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.btn-repo-chip {
+  padding: 3.5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 400;
 }

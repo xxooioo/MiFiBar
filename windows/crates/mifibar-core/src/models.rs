@@ -246,6 +246,7 @@ pub struct ZteDeviceProfile {
     pub requires_auth_for_read: bool,
     pub default_supported_cards: Option<Vec<SimCardOption>>,
     pub probed_model_name: Option<String>,
+    pub cached_hardware_version: Option<String>,
 }
 
 impl ZteDeviceProfile {
@@ -266,7 +267,13 @@ impl ZteDeviceProfile {
             requires_auth_for_read,
             default_supported_cards,
             probed_model_name,
+            cached_hardware_version: None,
         }
+    }
+
+    pub fn with_cached_hardware_version(mut self, hw: Option<String>) -> Self {
+        self.cached_hardware_version = hw.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn f50_pro_default() -> Self {
@@ -278,6 +285,7 @@ impl ZteDeviceProfile {
             requires_auth_for_read: false,
             default_supported_cards: None,
             probed_model_name: Some("MU3356".to_string()),
+            cached_hardware_version: None,
         }
     }
 }

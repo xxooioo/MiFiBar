@@ -1,5 +1,7 @@
 use crate::crypto_validate::{CivilTimeZone, DeviceNameValidator, GatewayIPValidator};
-use crate::ledger::{time_interval_since, PreferencesStore, TrafficLedgerStore};
+use crate::ledger::{
+    time_interval_since, LedgerBatchSnapshot, PreferencesStore, TrafficLedgerStore,
+};
 use crate::models::{
     AppAppearance, BlockedDevice, ConnectedDevice, LocalNetworkIdentity, MainTab,
     OverviewSnapshot, PresetAccent, SimCardOption, SimSlotScheme, SimTrafficSummary, SmsItem,
@@ -12,7 +14,7 @@ use chrono::Duration as ChronoDuration;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
@@ -155,6 +157,7 @@ struct RouteMonitorInner {
     router_ips_override: Option<RouterIpsHook>,
     reachable_override: Option<ReachableHook>,
     local_identity_override: Option<LocalIdentityHook>,
+    fresh_local_identity_override: Option<LocalIdentityHook>,
     on_network_change: Option<RouteEventCallback>,
     on_will_sleep: Option<RouteEventCallback>,
     on_sleep_or_wake: Option<RouteEventCallback>,
@@ -175,6 +178,7 @@ impl GatewayRouteMonitor {
                 router_ips_override,
                 reachable_override,
                 local_identity_override: None,
+                fresh_local_identity_override: None,
                 on_network_change: None,
                 on_will_sleep: None,
                 on_sleep_or_wake: None,
@@ -187,6 +191,15 @@ impl GatewayRouteMonitor {
         local_identity_override: Arc<dyn Fn() -> LocalNetworkIdentity + Send + Sync>,
     ) -> Self {
         self.inner.lock().unwrap().local_identity_override = Some(local_identity_override);
+        self
+    }
+
+    pub fn with_fresh_local_identity_override(
+        self,
+        fresh_local_identity_override: Arc<dyn Fn() -> LocalNetworkIdentity + Send + Sync>,
+    ) -> Self {
+        self.inner.lock().unwrap().fresh_local_identity_override =
+            Some(fresh_local_identity_override);
         self
     }
 
@@ -254,6 +267,24 @@ impl GatewayRouteMonitor {
     pub fn active_local_identity(&self) -> LocalNetworkIdentity {
         let cb = self.inner.lock().unwrap().local_identity_override.clone();
         if let Some(cb) = cb {
+            return cb();
+        }
+        LocalNetworkIdentity::default()
+    }
+
+    /// Always fetches an uncached live local network identity (used by `block_device` self-block protection).
+    pub fn fresh_local_identity(&self) -> LocalNetworkIdentity {
+        let (fresh_cb, cached_cb) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.fresh_local_identity_override.clone(),
+                g.local_identity_override.clone(),
+            )
+        };
+        if let Some(cb) = fresh_cb {
+            return cb();
+        }
+        if let Some(cb) = cached_cb {
             return cb();
         }
         LocalNetworkIdentity::default()
@@ -450,6 +481,13 @@ struct ViewModelState {
     sms_draft_recipient: String,
     sms_draft_body: String,
 
+    last_persisted_supported_cards_raw: Option<Vec<String>>,
+    last_persisted_sim_slot_scheme_raw: Option<String>,
+    last_persisted_cached_snapshot: Option<OverviewSnapshot>,
+    last_persisted_cached_snapshot_ip: Option<String>,
+    pending_cached_snapshot_to_flush: Option<(OverviewSnapshot, String)>,
+    last_cached_snapshot_persisted_at: Option<SystemTime>,
+
     last_raw_stations: Vec<RawStationEntry>,
     last_user_ip_addr: String,
     last_active_cell_radio: Option<ActiveCellRadioCache>,
@@ -477,6 +515,7 @@ struct ViewModelState {
     active_tab_detail_abort: Option<(u64, AbortHandle)>,
     toast_dismiss_abort: Option<(u64, AbortHandle)>,
     grace_timer_abort: Option<(u64, AbortHandle)>,
+    update_action_generation: u64,
     update_action_abort: Option<(u64, AbortHandle)>,
     auto_update_check_abort: Option<(u64, AbortHandle)>,
     periodic_update_loop_abort: Option<(u64, AbortHandle)>,
@@ -498,8 +537,64 @@ struct ViewModelInner {
     platform_hooks: Arc<dyn PlatformHooks>,
     background_sampling: BackgroundSamplingConfig,
     now_provider: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    rt_handle: Mutex<Option<tokio::runtime::Handle>>,
     on_state_changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     state: Mutex<ViewModelState>,
+}
+
+/// Atomic UI snapshot exported under a single `ViewModelState` + single `TrafficLedgerStore` lock.
+#[derive(Debug, Clone)]
+pub struct ViewStateSnapshot {
+    pub appearance: AppAppearance,
+    pub preset_accent: PresetAccent,
+    pub custom_accent_hex: Option<String>,
+    pub gateway_ip: String,
+    pub launch_at_login: bool,
+    pub needs_login_item_approval: bool,
+    pub auto_hide_when_disconnected: bool,
+    pub auto_check_updates: bool,
+    pub include_prerelease_updates: bool,
+    pub allow_unverified_zte_writes: bool,
+    pub is_exporting_diagnostic: bool,
+
+    pub selected_tab: MainTab,
+    pub is_settings_open: bool,
+    pub is_online: bool,
+    pub is_connecting: bool,
+    pub is_on_target_network: bool,
+    pub is_initial_bootstrap_pending: bool,
+    pub is_write_busy: bool,
+    pub switching_target_sim: Option<SimCardOption>,
+
+    pub snapshot: Option<OverviewSnapshot>,
+    pub current_sim_slot_scheme: SimSlotScheme,
+    pub supported_cards: Vec<SimCardOption>,
+    pub supports_sim_switching: bool,
+    pub ledger: LedgerBatchSnapshot,
+
+    pub online_devices: Vec<ConnectedDevice>,
+    pub blocked_devices: Vec<BlockedDevice>,
+    pub acl_mode: String,
+
+    pub sms_items: Vec<SmsItem>,
+    pub sms_used_count: usize,
+    pub sms_total_capacity: usize,
+    pub unread_sms_list_count: usize,
+    pub deletable_sms_count: usize,
+    pub oldest_20_deletable_count: usize,
+    pub sms_draft_recipient: String,
+    pub sms_draft_body: String,
+
+    pub toast_text: Option<String>,
+    pub toast_shows_open_settings: bool,
+    pub connection_feedback_text: Option<String>,
+    pub connection_feedback_is_error: bool,
+    pub footer_status_text: String,
+
+    pub app_version: String,
+    pub can_perform_in_place_update: bool,
+    pub has_available_update_badge: bool,
+    pub update_state: AppUpdateState,
 }
 
 impl Drop for ViewModelInner {
@@ -562,6 +657,7 @@ impl Default for MiFiViewModelOptions {
 
 impl MiFiViewModel {
     pub const DEFAULT_GATEWAY_IP: &'static str = "192.168.0.1";
+    pub const CACHED_SNAPSHOT_COALESCE_INTERVAL: f64 = 60.0;
     pub const AUTO_UPDATE_CHECK_INTERVAL: f64 = 24.0 * 3600.0;
     pub const DEFAULT_TOAST_DURATION: f64 = 2.6;
     pub const ACTION_TOAST_DURATION: f64 = 3.0;
@@ -623,8 +719,11 @@ impl MiFiViewModel {
             .get_string(pref_keys::SMS_DRAFT_BODY)
             .unwrap_or_default();
 
-        let snapshot = if prefs.get_string(pref_keys::CACHED_SNAPSHOT_IP).as_deref()
-            == Some(gateway_ip.as_str())
+        let last_persisted_supported_cards_raw = prefs.get_string_array(pref_keys::SUPPORTED_CARDS);
+        let last_persisted_sim_slot_scheme_raw = prefs.get_string(pref_keys::SIM_SLOT_SCHEME);
+        let last_persisted_cached_snapshot_ip = prefs.get_string(pref_keys::CACHED_SNAPSHOT_IP);
+
+        let snapshot = if last_persisted_cached_snapshot_ip.as_deref() == Some(gateway_ip.as_str())
         {
             prefs
                 .get_bytes(pref_keys::CACHED_SNAPSHOT)
@@ -637,6 +736,7 @@ impl MiFiViewModel {
         } else {
             None
         };
+        let last_persisted_cached_snapshot = snapshot.clone();
 
         let state = ViewModelState {
             appearance,
@@ -678,6 +778,13 @@ impl MiFiViewModel {
             sms_draft_recipient,
             sms_draft_body,
 
+            last_persisted_supported_cards_raw,
+            last_persisted_sim_slot_scheme_raw,
+            last_persisted_cached_snapshot,
+            last_persisted_cached_snapshot_ip,
+            pending_cached_snapshot_to_flush: None,
+            last_cached_snapshot_persisted_at: None,
+
             last_raw_stations: Vec::new(),
             last_user_ip_addr: String::new(),
             last_active_cell_radio: None,
@@ -704,6 +811,7 @@ impl MiFiViewModel {
             active_tab_detail_abort: None,
             toast_dismiss_abort: None,
             grace_timer_abort: None,
+            update_action_generation: 0,
             update_action_abort: None,
             auto_update_check_abort: None,
             periodic_update_loop_abort: None,
@@ -726,9 +834,21 @@ impl MiFiViewModel {
                 platform_hooks: options.platform_hooks,
                 background_sampling: options.background_sampling,
                 now_provider: options.now_provider,
+                rt_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
                 on_state_changed: Mutex::new(None),
                 state: Mutex::new(state),
             }),
+        }
+    }
+
+    fn spawn_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else if let Some(handle) = self.inner.rt_handle.lock().unwrap().clone() {
+            handle.spawn(fut);
         }
     }
 
@@ -815,16 +935,20 @@ impl MiFiViewModel {
     }
 
     pub fn set_selected_tab(&self, tab: MainTab) {
-        let should_refresh = {
+        let (changed, should_refresh) = {
             let mut g = self.inner.state.lock().unwrap();
             let changed = g.selected_tab != tab;
-            g.selected_tab = tab;
-            changed && g.is_popover_open && g.is_online
+            if changed {
+                g.selected_tab = tab;
+            }
+            (changed, changed && g.is_popover_open && g.is_online)
         };
-        self.notify_changed();
+        if changed {
+            self.notify_changed();
+        }
         if should_refresh {
             let vm = self.clone();
-            tokio::spawn(async move {
+            self.spawn_task(async move {
                 vm.refresh_active_tab_details().await;
             });
         }
@@ -835,8 +959,9 @@ impl MiFiViewModel {
     }
 
     pub fn set_is_settings_open(&self, open: bool) {
-        {
+        let changed = {
             let mut g = self.inner.state.lock().unwrap();
+            let mut ch = g.is_settings_open != open;
             g.is_settings_open = open;
             if open && g.toast_shows_open_settings {
                 if let Some((_, ah)) = g.toast_dismiss_abort.take() {
@@ -844,9 +969,13 @@ impl MiFiViewModel {
                 }
                 g.toast_text = None;
                 g.toast_shows_open_settings = false;
+                ch = true;
             }
+            ch
+        };
+        if changed {
+            self.notify_changed();
         }
-        self.notify_changed();
     }
 
     pub fn is_popover_open(&self) -> bool {
@@ -888,6 +1017,233 @@ impl MiFiViewModel {
 
     pub fn snapshot(&self) -> Option<OverviewSnapshot> {
         self.inner.state.lock().unwrap().snapshot.clone()
+    }
+
+    pub fn signal_bars_4(&self) -> i32 {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .map(|s| s.signal_bars_4.clamp(0, 4))
+            .unwrap_or(4)
+    }
+
+    /// Single-lock, zero-allocation tray visual state `(should_show, is_online, signal_bars_4)`.
+    pub fn tray_visual_state(&self) -> (bool, bool, i32) {
+        let g = self.inner.state.lock().unwrap();
+        let should_show = !g.auto_hide_when_disconnected
+            || g.is_popover_open
+            || g.is_write_busy
+            || g.is_in_grace_period
+            || g.is_on_target_network;
+        let bars = g
+            .snapshot
+            .as_ref()
+            .map(|s| s.signal_bars_4.clamp(0, 4))
+            .unwrap_or(4);
+        (should_show, g.is_online, bars)
+    }
+
+    /// Exports an atomic UI state snapshot under a single `ViewModelState` lock + single `TrafficLedgerStore` lock,
+    /// computing SMS counts in one pass with zero extra `Vec<SmsItem>` clones.
+    pub fn export_view_state_snapshot(&self) -> ViewStateSnapshot {
+        let (
+            appearance,
+            preset_accent,
+            custom_accent_hex,
+            gateway_ip,
+            launch_at_login,
+            needs_login_item_approval,
+            auto_hide_when_disconnected,
+            auto_check_updates,
+            include_prerelease_updates,
+            allow_unverified_zte_writes,
+            is_exporting_diagnostic,
+            selected_tab,
+            is_settings_open,
+            is_online,
+            is_connecting,
+            is_on_target_network,
+            is_initial_bootstrap_pending,
+            is_write_busy,
+            switching_target_sim,
+            snapshot,
+            current_sim_slot_scheme,
+            supported_cards,
+            supports_sim_switching,
+            live_active_raw_bytes,
+            online_devices,
+            blocked_devices,
+            acl_mode,
+            sms_items,
+            sms_used_count,
+            sms_total_capacity,
+            unread_sms_list_count,
+            deletable_sms_count,
+            sms_draft_recipient,
+            sms_draft_body,
+            toast_text,
+            toast_shows_open_settings,
+            connection_feedback_text,
+            connection_feedback_is_error,
+            footer_status_text,
+            has_available_update_badge,
+            update_state,
+        ) = {
+            let g = self.inner.state.lock().unwrap();
+            let scheme = self.current_sim_slot_scheme_locked(&g);
+            let cards = self.supported_cards_locked(&g);
+            let supports_sim_switching =
+                scheme != SimSlotScheme::SinglePhysical && cards.len() > 1;
+            let live_raw = if g.is_online {
+                g.snapshot.as_ref().and_then(|s| {
+                    if s.has_valid_device_raw_bytes == Some(false) {
+                        None
+                    } else {
+                        Some(s.device_raw_used_bytes)
+                    }
+                })
+            } else {
+                None
+            };
+
+            let mut unread_count = 0usize;
+            let mut deletable_count = 0usize;
+            for item in &g.sms_items {
+                if item.tag == SmsTag::Unread {
+                    unread_count += 1;
+                }
+                if item.tag.is_batch_deletable() {
+                    deletable_count += 1;
+                }
+            }
+
+            let footer = if let Some(target) = g.switching_target_sim {
+                format!("正在切换至 {}…", target.short_title_for(scheme))
+            } else if g.is_write_busy {
+                "正在执行操作…".to_string()
+            } else if g.is_connecting && !g.is_online {
+                "正在同步…".to_string()
+            } else if !g.is_online {
+                "未连接到设备".to_string()
+            } else {
+                String::new()
+            };
+
+            let has_badge = matches!(
+                g.update_state,
+                AppUpdateState::Available(_)
+                    | AppUpdateState::Downloading { .. }
+                    | AppUpdateState::Verifying(_)
+                    | AppUpdateState::Installing(_)
+                    | AppUpdateState::Failed {
+                        fallback_release: Some(_),
+                        ..
+                    }
+            );
+
+            (
+                g.appearance,
+                g.preset_accent,
+                g.custom_accent_hex.clone(),
+                g.gateway_ip.clone(),
+                g.launch_at_login,
+                g.needs_login_item_approval,
+                g.auto_hide_when_disconnected,
+                g.auto_check_updates,
+                g.include_prerelease_updates,
+                g.allow_unverified_zte_writes,
+                g.is_exporting_diagnostic,
+                g.selected_tab,
+                g.is_settings_open,
+                g.is_online,
+                g.is_connecting,
+                g.is_on_target_network,
+                g.is_initial_bootstrap_pending,
+                g.is_write_busy,
+                g.switching_target_sim,
+                g.snapshot.clone(),
+                scheme,
+                cards,
+                supports_sim_switching,
+                live_raw,
+                g.online_devices.clone(),
+                g.blocked_devices.clone(),
+                g.acl_mode.clone(),
+                g.sms_items.clone(),
+                g.sms_used_count,
+                g.sms_total_capacity,
+                unread_count,
+                deletable_count,
+                g.sms_draft_recipient.clone(),
+                g.sms_draft_body.clone(),
+                g.toast_text.clone(),
+                g.toast_shows_open_settings,
+                g.connection_feedback_text.clone(),
+                g.connection_feedback_is_error,
+                footer,
+                has_badge,
+                g.update_state.clone(),
+            )
+        };
+
+        let active_sim = snapshot.as_ref().and_then(|s| s.active_sim);
+        let ledger = self.inner.ledger_store.batch_ui_snapshot(
+            &supported_cards,
+            current_sim_slot_scheme,
+            active_sim,
+            live_active_raw_bytes,
+            self.now(),
+        );
+
+        ViewStateSnapshot {
+            appearance,
+            preset_accent,
+            custom_accent_hex,
+            gateway_ip,
+            launch_at_login,
+            needs_login_item_approval,
+            auto_hide_when_disconnected,
+            auto_check_updates,
+            include_prerelease_updates,
+            allow_unverified_zte_writes,
+            is_exporting_diagnostic,
+            selected_tab,
+            is_settings_open,
+            is_online,
+            is_connecting,
+            is_on_target_network,
+            is_initial_bootstrap_pending,
+            is_write_busy,
+            switching_target_sim,
+            snapshot,
+            current_sim_slot_scheme,
+            supported_cards,
+            supports_sim_switching,
+            ledger,
+            online_devices,
+            blocked_devices,
+            acl_mode,
+            sms_items,
+            sms_used_count,
+            sms_total_capacity,
+            unread_sms_list_count,
+            deletable_sms_count,
+            oldest_20_deletable_count: deletable_sms_count.min(20),
+            sms_draft_recipient,
+            sms_draft_body,
+            toast_text,
+            toast_shows_open_settings,
+            connection_feedback_text,
+            connection_feedback_is_error,
+            footer_status_text,
+            app_version: self.inner.app_updater.current_version().to_string(),
+            can_perform_in_place_update: self.inner.app_updater.can_update_in_place(),
+            has_available_update_badge,
+            update_state,
+        }
     }
 
     pub fn online_devices(&self) -> Vec<ConnectedDevice> {
@@ -970,11 +1326,21 @@ impl MiFiViewModel {
 
     pub fn set_sms_draft_recipient(&self, val: impl Into<String>) {
         let v = val.into();
-        self.inner.state.lock().unwrap().sms_draft_recipient = v.clone();
-        self.inner
-            .prefs
-            .set_string(pref_keys::SMS_DRAFT_RECIPIENT, &v);
-        self.notify_changed();
+        let changed = {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.sms_draft_recipient == v {
+                false
+            } else {
+                g.sms_draft_recipient = v.clone();
+                true
+            }
+        };
+        if changed {
+            self.inner
+                .prefs
+                .set_string(pref_keys::SMS_DRAFT_RECIPIENT, &v);
+            self.notify_changed();
+        }
     }
 
     pub fn sms_draft_body(&self) -> String {
@@ -983,9 +1349,48 @@ impl MiFiViewModel {
 
     pub fn set_sms_draft_body(&self, val: impl Into<String>) {
         let v = val.into();
-        self.inner.state.lock().unwrap().sms_draft_body = v.clone();
-        self.inner.prefs.set_string(pref_keys::SMS_DRAFT_BODY, &v);
-        self.notify_changed();
+        let changed = {
+            let mut g = self.inner.state.lock().unwrap();
+            if g.sms_draft_body == v {
+                false
+            } else {
+                g.sms_draft_body = v.clone();
+                true
+            }
+        };
+        if changed {
+            self.inner.prefs.set_string(pref_keys::SMS_DRAFT_BODY, &v);
+            self.notify_changed();
+        }
+    }
+
+    /// Updates recipient and body together, firing at most one `notify_changed()` (and zero if unchanged).
+    pub fn set_sms_draft(&self, recipient: impl Into<String>, body: impl Into<String>) {
+        let r = recipient.into();
+        let b = body.into();
+        let (r_changed, b_changed) = {
+            let mut g = self.inner.state.lock().unwrap();
+            let rc = g.sms_draft_recipient != r;
+            let bc = g.sms_draft_body != b;
+            if rc {
+                g.sms_draft_recipient = r.clone();
+            }
+            if bc {
+                g.sms_draft_body = b.clone();
+            }
+            (rc, bc)
+        };
+        if r_changed {
+            self.inner
+                .prefs
+                .set_string(pref_keys::SMS_DRAFT_RECIPIENT, &r);
+        }
+        if b_changed {
+            self.inner.prefs.set_string(pref_keys::SMS_DRAFT_BODY, &b);
+        }
+        if r_changed || b_changed {
+            self.notify_changed();
+        }
     }
 
     // MARK: - Computed Properties
@@ -1089,9 +1494,170 @@ impl MiFiViewModel {
             .last_offline_hint(&cards, scheme, active_sim, self.now())
     }
 
+    // MARK: - Persistence Coalescing
+
+    fn is_snapshot_core_metadata_equal(a: &OverviewSnapshot, b: &OverviewSnapshot) -> bool {
+        a.device_title == b.device_title
+            && a.model_name == b.model_name
+            && a.device_family == b.device_family
+            && a.device_display_name == b.device_display_name
+            && a.firmware_version == b.firmware_version
+            && a.cr_version == b.cr_version
+            && a.hardware_version == b.hardware_version
+            && a.carrier_name == b.carrier_name
+            && a.network_badge == b.network_badge
+            && a.is_connected == b.is_connected
+            && a.ppp_status_text == b.ppp_status_text
+            && a.active_sim == b.active_sim
+            && a.sim_slot_scheme == b.sim_slot_scheme
+            && a.supported_cards == b.supported_cards
+            && a.write_support_tier == b.write_support_tier
+            && a.requires_auth_for_read == b.requires_auth_for_read
+            && a.is_locked_awaiting_read_password == b.is_locked_awaiting_read_password
+            && a.battery_percent.is_some() == b.battery_percent.is_some()
+    }
+
+    fn persist_snapshot_metadata_and_cache(
+        &self,
+        snap: &OverviewSnapshot,
+        ip: &str,
+        persist_snapshot: bool,
+        force_snapshot_flush: bool,
+    ) {
+        let card_strs: Vec<String> = snap
+            .supported_cards
+            .iter()
+            .map(|c| c.raw_value().to_string())
+            .collect();
+        let scheme_raw = snap.sim_slot_scheme.raw_value().to_string();
+
+        let (write_cards, write_scheme, snapshot_to_write) = {
+            let mut g = self.inner.state.lock().unwrap();
+            let write_cards = g.last_persisted_supported_cards_raw.as_ref() != Some(&card_strs);
+            if write_cards {
+                g.last_persisted_supported_cards_raw = Some(card_strs.clone());
+            }
+            let write_scheme =
+                g.last_persisted_sim_slot_scheme_raw.as_deref() != Some(scheme_raw.as_str());
+            if write_scheme {
+                g.last_persisted_sim_slot_scheme_raw = Some(scheme_raw.clone());
+            }
+
+            let snapshot_to_write = if !persist_snapshot {
+                None
+            } else {
+                let mut cacheable = snap.clone();
+                cacheable.download_mbps = None;
+                cacheable.upload_mbps = None;
+
+                if g.last_persisted_cached_snapshot.as_ref() == Some(&cacheable)
+                    && g.last_persisted_cached_snapshot_ip.as_deref() == Some(ip)
+                {
+                    g.pending_cached_snapshot_to_flush = None;
+                    None
+                } else {
+                    let structural_changed = match (
+                        &g.last_persisted_cached_snapshot,
+                        g.last_persisted_cached_snapshot_ip.as_deref(),
+                    ) {
+                        (Some(prev), Some(prev_ip)) if prev_ip == ip => {
+                            !Self::is_snapshot_core_metadata_equal(prev, &cacheable)
+                        }
+                        _ => true,
+                    };
+
+                    let now = self.now();
+                    let interval_elapsed = match g.last_cached_snapshot_persisted_at {
+                        Some(last_at) => {
+                            time_interval_since(now, last_at).abs()
+                                >= Self::CACHED_SNAPSHOT_COALESCE_INTERVAL
+                        }
+                        None => true,
+                    };
+
+                    if force_snapshot_flush || structural_changed || interval_elapsed {
+                        if let Ok(encoded) = serde_json::to_vec(&cacheable) {
+                            g.last_persisted_cached_snapshot = Some(cacheable);
+                            g.last_persisted_cached_snapshot_ip = Some(ip.to_string());
+                            g.last_cached_snapshot_persisted_at = Some(now);
+                            g.pending_cached_snapshot_to_flush = None;
+                            Some(encoded)
+                        } else {
+                            None
+                        }
+                    } else {
+                        g.pending_cached_snapshot_to_flush = Some((cacheable, ip.to_string()));
+                        None
+                    }
+                }
+            };
+
+            (write_cards, write_scheme, snapshot_to_write)
+        };
+
+        if write_cards {
+            self.inner
+                .prefs
+                .set_string_array(pref_keys::SUPPORTED_CARDS, &card_strs);
+        }
+        if write_scheme {
+            self.inner
+                .prefs
+                .set_string(pref_keys::SIM_SLOT_SCHEME, &scheme_raw);
+        }
+        if let Some(encoded) = snapshot_to_write {
+            self.inner
+                .prefs
+                .set_bytes(pref_keys::CACHED_SNAPSHOT, &encoded);
+            self.inner
+                .prefs
+                .set_string(pref_keys::CACHED_SNAPSHOT_IP, ip);
+        }
+    }
+
+    /// Flushes any coalesced snapshot cache or idle traffic-ledger timestamp update to `PreferencesStore`.
+    pub fn flush_pending_persistence(&self) {
+        let now = self.now();
+        let pending_encoded = {
+            let mut g = self.inner.state.lock().unwrap();
+            let pending = g.pending_cached_snapshot_to_flush.take();
+            if let Some((snap, ip)) = pending {
+                let changed = g.last_persisted_cached_snapshot.as_ref() != Some(&snap)
+                    || g.last_persisted_cached_snapshot_ip.as_deref() != Some(ip.as_str());
+                if changed {
+                    if let Ok(encoded) = serde_json::to_vec(&snap) {
+                        g.last_persisted_cached_snapshot = Some(snap);
+                        g.last_persisted_cached_snapshot_ip = Some(ip.clone());
+                        g.last_cached_snapshot_persisted_at = Some(now);
+                        Some((encoded, ip))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((encoded, ip)) = pending_encoded {
+            self.inner
+                .prefs
+                .set_bytes(pref_keys::CACHED_SNAPSHOT, &encoded);
+            self.inner
+                .prefs
+                .set_string(pref_keys::CACHED_SNAPSHOT_IP, &ip);
+        }
+        self.inner.ledger_store.flush_if_needed(now);
+    }
+
     // MARK: - Monitoring & Network Lifecycle
 
     pub fn start_monitoring(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            *self.inner.rt_handle.lock().unwrap() = Some(handle);
+        }
+
         let ip = self.gateway_ip();
         let reachable = self.inner.route_monitor.check_reachable(&ip);
         let routers = self.inner.route_monitor.active_router_ips();
@@ -1106,8 +1672,9 @@ impl MiFiViewModel {
             .route_monitor
             .set_on_network_change(Some(Arc::new(move || {
                 if let Some(vm) = Self::from_weak(&weak_net) {
-                    tokio::spawn(async move {
-                        vm.handle_network_environment_change();
+                    let vm_task = vm.clone();
+                    vm.spawn_task(async move {
+                        vm_task.handle_network_environment_change();
                     });
                 }
             })));
@@ -1117,18 +1684,21 @@ impl MiFiViewModel {
             .route_monitor
             .set_on_will_sleep(Some(Arc::new(move || {
                 if let Some(vm) = Self::from_weak(&weak_sleep) {
-                    tokio::spawn(async move {
+                    vm.flush_pending_persistence();
+                    let vm_task = vm.clone();
+                    vm.spawn_task(async move {
                         {
-                            let mut g = vm.inner.state.lock().unwrap();
+                            let mut g = vm_task.inner.state.lock().unwrap();
                             g.is_system_sleeping = true;
                             g.session_epoch = g.session_epoch.wrapping_add(1);
                             g.is_foreign_gateway_in_current_epoch = false;
                             g.consecutive_background_failures = 0;
                             g.last_active_cell_radio = None;
                         }
-                        vm.disarm_background_sampling(true);
-                        vm.inner.router_client.reset_session();
-                        vm.notify_changed();
+                        vm_task.disarm_background_sampling(true);
+                        vm_task.flush_pending_persistence();
+                        vm_task.inner.router_client.reset_session();
+                        vm_task.notify_changed();
                     });
                 }
             })));
@@ -1138,12 +1708,17 @@ impl MiFiViewModel {
             .route_monitor
             .set_on_sleep_or_wake(Some(Arc::new(move || {
                 if let Some(vm) = Self::from_weak(&weak_wake) {
-                    tokio::spawn(async move {
-                        let ip = vm.gateway_ip();
-                        let routers = vm.inner.route_monitor.active_router_ips();
-                        let reachable = vm.inner.route_monitor.check_reachable(&ip);
+                    let vm_task = vm.clone();
+                    vm.spawn_task(async move {
+                        vm_task
+                            .inner
+                            .ledger_store
+                            .refresh_system_time_zone_if_following();
+                        let ip = vm_task.gateway_ip();
+                        let routers = vm_task.inner.route_monitor.active_router_ips();
+                        let reachable = vm_task.inner.route_monitor.check_reachable(&ip);
                         let is_open = {
-                            let mut g = vm.inner.state.lock().unwrap();
+                            let mut g = vm_task.inner.state.lock().unwrap();
                             g.is_system_sleeping = false;
                             g.session_epoch = g.session_epoch.wrapping_add(1);
                             g.is_foreign_gateway_in_current_epoch = false;
@@ -1154,14 +1729,18 @@ impl MiFiViewModel {
                             g.is_on_target_network = reachable;
                             g.is_popover_open
                         };
-                        vm.inner.router_client.reset_session();
+                        vm_task.inner.router_client.reset_session();
                         if is_open {
-                            vm.refresh_now().await;
+                            vm_task.refresh_now().await;
                         } else {
-                            vm.reconcile_background_sampling_schedule(true);
+                            vm_task.reconcile_background_sampling_schedule(true);
+                            // Always re-arm midnight timer on wake even if PBT_APMSUSPEND was skipped (Modern Standby).
+                            if vm_task.can_schedule_background_sampling() {
+                                vm_task.arm_midnight_boundary_timer(vm_task.now());
+                            }
                         }
-                        vm.trigger_auto_update_check_if_due();
-                        vm.notify_changed();
+                        vm_task.trigger_auto_update_check_if_due();
+                        vm_task.notify_changed();
                     });
                 }
             })));
@@ -1177,8 +1756,14 @@ impl MiFiViewModel {
     }
 
     pub fn notify_system_clock_or_timezone_changed(&self) {
+        self.inner
+            .ledger_store
+            .refresh_system_time_zone_if_following();
         if self.can_schedule_background_sampling() {
             self.arm_midnight_boundary_timer(self.now());
+        }
+        if self.is_popover_open() {
+            self.notify_changed();
         }
     }
 
@@ -1511,7 +2096,9 @@ impl MiFiViewModel {
             });
             let mut g = self.inner.state.lock().unwrap();
             if self.can_schedule_background_sampling_locked(&g) {
-                g.bg_settle_abort = Some((sid, handle.abort_handle()));
+                if let Some((_, old)) = g.bg_settle_abort.replace((sid, handle.abort_handle())) {
+                    old.abort();
+                }
             } else {
                 handle.abort();
             }
@@ -1686,18 +2273,11 @@ impl MiFiViewModel {
                                     s.requires_auth_for_read = true;
                                 }
                             }
-                            let card_strs: Vec<String> = parsed
-                                .snapshot
-                                .supported_cards
-                                .iter()
-                                .map(|c| c.raw_value().to_string())
-                                .collect();
-                            vm.inner
-                                .prefs
-                                .set_string_array(pref_keys::SUPPORTED_CARDS, &card_strs);
-                            vm.inner.prefs.set_string(
-                                pref_keys::SIM_SLOT_SCHEME,
-                                parsed.snapshot.sim_slot_scheme.raw_value(),
+                            vm.persist_snapshot_metadata_and_cache(
+                                &parsed.snapshot,
+                                &ip,
+                                false,
+                                false,
                             );
                             vm.disarm_background_sampling(false);
                             vm.notify_changed();
@@ -1727,6 +2307,8 @@ impl MiFiViewModel {
                                 merged_snap.sim_slot_scheme,
                                 now,
                             );
+                            // Always flush background checkpoints (especially 23:59:55 / 00:00:02 midnight boundaries) immediately
+                            vm.inner.ledger_store.flush_if_needed(now);
 
                             {
                                 let mut g = vm.inner.state.lock().unwrap();
@@ -1740,24 +2322,7 @@ impl MiFiViewModel {
                                 g.last_user_ip_addr = parsed.user_ip_addr;
                             }
 
-                            let card_strs: Vec<String> = merged_snap
-                                .supported_cards
-                                .iter()
-                                .map(|c| c.raw_value().to_string())
-                                .collect();
-                            vm.inner
-                                .prefs
-                                .set_string_array(pref_keys::SUPPORTED_CARDS, &card_strs);
-                            vm.inner.prefs.set_string(
-                                pref_keys::SIM_SLOT_SCHEME,
-                                merged_snap.sim_slot_scheme.raw_value(),
-                            );
-                            if let Ok(encoded) = serde_json::to_vec(&merged_snap) {
-                                vm.inner
-                                    .prefs
-                                    .set_bytes(pref_keys::CACHED_SNAPSHOT, &encoded);
-                                vm.inner.prefs.set_string(pref_keys::CACHED_SNAPSHOT_IP, &ip);
-                            }
+                            vm.persist_snapshot_metadata_and_cache(&merged_snap, &ip, true, true);
 
                             if vm.inner.ledger_store.has_pending_drop_confirmation(
                                 merged_snap.active_sim,
@@ -1817,6 +2382,9 @@ impl MiFiViewModel {
                     done_rx: done_rx.clone(),
                     done_tx,
                 });
+            } else if !*done_rx.borrow() {
+                handle.abort();
+                let _ = done_tx.send(true);
             }
         }
 
@@ -1837,6 +2405,7 @@ impl MiFiViewModel {
             }
         }
         self.disarm_background_sampling(true);
+        self.inner.router_client.clear_read_auth_latch(None);
         self.sync_launch_at_login_from_system();
 
         let ip = self.gateway_ip();
@@ -1898,6 +2467,7 @@ impl MiFiViewModel {
             )
         };
 
+        self.flush_pending_persistence();
         self.reconcile_background_sampling_schedule(false);
         if self
             .inner
@@ -1947,6 +2517,7 @@ impl MiFiViewModel {
     }
 
     pub async fn refresh_now(&self) {
+        self.inner.router_client.clear_read_auth_latch(None);
         self.inner.state.lock().unwrap().last_synced_sms_epoch = None;
         self.perform_poll_cycle(true, false).await;
     }
@@ -2072,6 +2643,7 @@ impl MiFiViewModel {
                                 &user_ip,
                                 unread,
                                 true,
+                                true,
                                 epoch_at_wait,
                                 close_gen_at_wait,
                             )
@@ -2102,14 +2674,18 @@ impl MiFiViewModel {
         req_seq: u64,
         close_gen: u64,
     ) {
-        let (epoch, initial_ip) = {
+        let (epoch, initial_ip, connecting_changed) = {
             let mut g = self.inner.state.lock().unwrap();
-            if !g.is_online {
+            let mut ch = false;
+            if !g.is_online && !g.is_connecting {
                 g.is_connecting = true;
+                ch = true;
             }
-            (g.session_epoch, g.gateway_ip.clone())
+            (g.session_epoch, g.gateway_ip.clone(), ch)
         };
-        self.notify_changed();
+        if connecting_changed {
+            self.notify_changed();
+        }
 
         match self
             .fetch_overview_with_auto_discovery(&initial_ip, epoch)
@@ -2163,7 +2739,7 @@ impl MiFiViewModel {
                     now,
                 );
 
-                let (still_open_for_bg, run_details) = {
+                let (still_open_for_bg, run_details, stations_changed) = {
                     let mut g = self.inner.state.lock().unwrap();
                     g.is_connecting = false;
                     g.is_initial_bootstrap_pending = false;
@@ -2176,36 +2752,27 @@ impl MiFiViewModel {
                     if !self.supports_sim_switching_locked(&g) && g.selected_tab == MainTab::Sim {
                         g.selected_tab = MainTab::Overview;
                     }
+                    let st_changed = g.last_raw_stations != parsed.raw_stations
+                        || g.last_user_ip_addr != parsed.user_ip_addr;
                     g.last_raw_stations = parsed.raw_stations.clone();
                     g.last_user_ip_addr = parsed.user_ip_addr.clone();
                     (
                         g.is_popover_open,
                         close_gen == g.popover_close_generation,
+                        st_changed,
                     )
                 };
 
-                let card_strs: Vec<String> = merged_snap
-                    .supported_cards
-                    .iter()
-                    .map(|c| c.raw_value().to_string())
-                    .collect();
-                self.inner
-                    .prefs
-                    .set_string_array(pref_keys::SUPPORTED_CARDS, &card_strs);
-                self.inner.prefs.set_string(
-                    pref_keys::SIM_SLOT_SCHEME,
-                    merged_snap.sim_slot_scheme.raw_value(),
+                // Cache snapshot & hardware-supported SIM slots (coalesced >=60s for volatile telemetry to avoid 2.5s disk write amplification).
+                self.persist_snapshot_metadata_and_cache(
+                    &merged_snap,
+                    &resolved_ip,
+                    true,
+                    !still_open_for_bg,
                 );
-                if let Ok(encoded) = serde_json::to_vec(&merged_snap) {
-                    self.inner
-                        .prefs
-                        .set_bytes(pref_keys::CACHED_SNAPSHOT, &encoded);
-                    self.inner
-                        .prefs
-                        .set_string(pref_keys::CACHED_SNAPSHOT_IP, &resolved_ip);
-                }
 
                 if !still_open_for_bg {
+                    self.inner.ledger_store.flush_if_needed(now);
                     self.reconcile_background_sampling_schedule(false);
                 }
                 self.notify_changed();
@@ -2217,6 +2784,7 @@ impl MiFiViewModel {
                         &parsed.user_ip_addr,
                         merged_snap.unread_sms_count,
                         include_tab_details,
+                        stations_changed,
                         epoch,
                         close_gen,
                     )
@@ -2274,10 +2842,11 @@ impl MiFiViewModel {
         user_ip_addr: &str,
         unread_sms_count: usize,
         include_tab_details: bool,
+        stations_changed: bool,
         epoch: u64,
         close_gen: u64,
     ) {
-        let (fetch_devs, selected_tab) = {
+        let (fetch_devs, selected_tab, has_cached_devices) = {
             let g = self.inner.state.lock().unwrap();
             if epoch != g.session_epoch
                 || close_gen != g.popover_close_generation
@@ -2289,11 +2858,12 @@ impl MiFiViewModel {
             }
             let fetch_devs = g.selected_tab == MainTab::Devices
                 || (include_tab_details && g.online_devices.is_empty());
-            (fetch_devs, g.selected_tab)
+            (fetch_devs, g.selected_tab, !g.online_devices.is_empty())
         };
 
-        let local_id = self.inner.route_monitor.active_local_identity();
+        let mut any_changed = false;
         if fetch_devs {
+            let local_id = self.inner.route_monitor.active_local_identity();
             if let Ok(dev_res) = self
                 .inner
                 .router_client
@@ -2302,16 +2872,24 @@ impl MiFiViewModel {
             {
                 let mut g = self.inner.state.lock().unwrap();
                 if epoch == g.session_epoch && close_gen == g.popover_close_generation {
-                    g.online_devices = dev_res.online;
-                    g.blocked_devices = dev_res.blocked;
-                    g.acl_mode = if dev_res.acl.acl_mode.is_empty() {
+                    let new_acl_mode = if dev_res.acl.acl_mode.is_empty() {
                         "2".to_string()
                     } else {
                         dev_res.acl.acl_mode
                     };
+                    if g.online_devices != dev_res.online
+                        || g.blocked_devices != dev_res.blocked
+                        || g.acl_mode != new_acl_mode
+                    {
+                        g.online_devices = dev_res.online;
+                        g.blocked_devices = dev_res.blocked;
+                        g.acl_mode = new_acl_mode;
+                        any_changed = true;
+                    }
                 }
             }
-        } else {
+        } else if stations_changed || !has_cached_devices {
+            let local_id = self.inner.route_monitor.active_local_identity();
             let mut g = self.inner.state.lock().unwrap();
             if epoch == g.session_epoch && close_gen == g.popover_close_generation {
                 let active_blocked: HashSet<String> = if g.acl_mode == "2" {
@@ -2324,7 +2902,7 @@ impl MiFiViewModel {
                     .iter()
                     .map(|d| (d.wire_mac.clone(), d.name.clone()))
                     .collect();
-                g.online_devices = TelemetryParser::parse_connected_devices(
+                let new_online: Vec<ConnectedDevice> = TelemetryParser::parse_connected_devices(
                     raw_stations,
                     &overrides,
                     user_ip_addr,
@@ -2334,6 +2912,10 @@ impl MiFiViewModel {
                 .into_iter()
                 .filter(|d| d.is_self || !active_blocked.contains(&d.wire_mac))
                 .collect();
+                if g.online_devices != new_online {
+                    g.online_devices = new_online;
+                    any_changed = true;
+                }
             }
         }
 
@@ -2365,13 +2947,21 @@ impl MiFiViewModel {
                 let mut g = self.inner.state.lock().unwrap();
                 if epoch == g.session_epoch && close_gen == g.popover_close_generation {
                     g.last_synced_sms_epoch = Some(epoch);
-                    g.sms_items = sms_res.items;
-                    g.sms_used_count = sms_res.used;
-                    g.sms_total_capacity = sms_res.total;
+                    if g.sms_items != sms_res.items
+                        || g.sms_used_count != sms_res.used
+                        || g.sms_total_capacity != sms_res.total
+                    {
+                        g.sms_items = sms_res.items;
+                        g.sms_used_count = sms_res.used;
+                        g.sms_total_capacity = sms_res.total;
+                        any_changed = true;
+                    }
                 }
             }
         }
-        self.notify_changed();
+        if any_changed {
+            self.notify_changed();
+        }
     }
 
     async fn fetch_overview_with_auto_discovery(
@@ -2774,6 +3364,9 @@ impl MiFiViewModel {
             let mut g = self.inner.state.lock().unwrap();
             if g.active_tab_detail_abort.is_none() {
                 g.active_tab_detail_abort = Some((tid, ah));
+            } else {
+                handle.abort();
+                return;
             }
         }
         let _ = handle.await;
@@ -2904,23 +3497,29 @@ impl MiFiViewModel {
 
     pub fn sync_launch_at_login_from_system(&self) {
         let st = self.inner.login_items.status();
-        let mut g = self.inner.state.lock().unwrap();
-        match st {
-            LoginItemStatus::Enabled => {
-                g.needs_login_item_approval = false;
-                g.launch_at_login = true;
+        let changed = {
+            let mut g = self.inner.state.lock().unwrap();
+            let prev_login = g.launch_at_login;
+            let prev_approval = g.needs_login_item_approval;
+            match st {
+                LoginItemStatus::Enabled => {
+                    g.needs_login_item_approval = false;
+                    g.launch_at_login = true;
+                }
+                LoginItemStatus::NotRegistered => {
+                    g.needs_login_item_approval = false;
+                    g.launch_at_login = false;
+                }
+                LoginItemStatus::RequiresApproval => {
+                    g.launch_at_login = false;
+                }
+                LoginItemStatus::NotFound => {}
             }
-            LoginItemStatus::NotRegistered => {
-                g.needs_login_item_approval = false;
-                g.launch_at_login = false;
-            }
-            LoginItemStatus::RequiresApproval => {
-                g.launch_at_login = false;
-            }
-            LoginItemStatus::NotFound => {}
+            g.launch_at_login != prev_login || g.needs_login_item_approval != prev_approval
+        };
+        if changed {
+            self.notify_changed();
         }
-        drop(g);
-        self.notify_changed();
     }
 
     pub fn set_launch_at_login(&self, enabled: bool) -> bool {
@@ -3277,26 +3876,25 @@ impl MiFiViewModel {
         gateway_ip_raw: &str,
         password: Option<&str>,
     ) -> bool {
-        if self.is_write_locked() {
-            let mut g = self.inner.state.lock().unwrap();
-            g.connection_feedback_is_error = true;
-            g.connection_feedback_text = Some("正在执行操作，请稍候再试".to_string());
-            drop(g);
-            self.notify_changed();
-            return false;
-        }
-
         let trimmed_ip = gateway_ip_raw.trim();
-        if !GatewayIPValidator::is_valid_rfc1918(trimmed_ip) {
+        {
             let mut g = self.inner.state.lock().unwrap();
-            g.connection_feedback_is_error = true;
-            g.connection_feedback_text = Some(RouterClientError::InvalidGatewayIP.to_string());
-            drop(g);
-            self.notify_changed();
-            return false;
+            if g.is_write_busy {
+                g.connection_feedback_is_error = true;
+                g.connection_feedback_text = Some("正在执行操作，请稍候再试".to_string());
+                drop(g);
+                self.notify_changed();
+                return false;
+            }
+            if !GatewayIPValidator::is_valid_rfc1918(trimmed_ip) {
+                g.connection_feedback_is_error = true;
+                g.connection_feedback_text = Some(RouterClientError::InvalidGatewayIP.to_string());
+                drop(g);
+                self.notify_changed();
+                return false;
+            }
+            g.is_write_busy = true;
         }
-
-        self.inner.state.lock().unwrap().is_write_busy = true;
         self.cancel_active_background_sample_requests();
         self.extend_grace_period(30.0);
         self.notify_changed();
@@ -3421,19 +4019,7 @@ impl MiFiViewModel {
             self.inner.router_client.clear_rejected_latch(trimmed_ip);
         }
 
-        let card_strs: Vec<String> = parsed
-            .snapshot
-            .supported_cards
-            .iter()
-            .map(|c| c.raw_value().to_string())
-            .collect();
-        self.inner
-            .prefs
-            .set_string_array(pref_keys::SUPPORTED_CARDS, &card_strs);
-        self.inner.prefs.set_string(
-            pref_keys::SIM_SLOT_SCHEME,
-            parsed.snapshot.sim_slot_scheme.raw_value(),
-        );
+        self.persist_snapshot_metadata_and_cache(&parsed.snapshot, trimmed_ip, false, false);
 
         let is_open = {
             let mut g = self.inner.state.lock().unwrap();
@@ -3629,7 +4215,7 @@ impl MiFiViewModel {
                 g.allow_unverified_zte_writes,
             )
         };
-        let local_id = self.inner.route_monitor.active_local_identity();
+        let local_id = self.inner.route_monitor.fresh_local_identity();
         let client = self.inner.router_client.clone();
         let dev_clone = device.clone();
 
@@ -3644,9 +4230,6 @@ impl MiFiViewModel {
             Ok(()) => {
                 let is_open = self.is_popover_open();
                 self.refresh_after_write(is_open).await;
-                if is_open {
-                    self.refresh_active_tab_details().await;
-                }
                 self.show_toast(format!("已将「{}」加入黑名单", device.name), false, None);
                 true
             }
@@ -3672,9 +4255,6 @@ impl MiFiViewModel {
             Ok(()) => {
                 let is_open = self.is_popover_open();
                 self.refresh_after_write(is_open).await;
-                if is_open {
-                    self.refresh_active_tab_details().await;
-                }
                 self.show_toast(format!("已将「{}」移出黑名单", device.name), false, None);
                 true
             }
@@ -3959,9 +4539,6 @@ impl MiFiViewModel {
                     self.set_sms_draft_body("");
                 }
                 self.refresh_after_write(is_open).await;
-                if is_open {
-                    self.refresh_active_tab_details().await;
-                }
                 self.show_toast(format!("短信已发送至 {}", recipient.trim()), false, None);
                 true
             }
@@ -3974,16 +4551,16 @@ impl MiFiViewModel {
     }
 
     pub async fn switch_sim(&self, target: SimCardOption) -> bool {
-        if self.snapshot().and_then(|s| s.active_sim) == Some(target) {
-            return true;
-        }
-        if self.is_write_locked() {
-            self.show_toast("正在执行操作，请稍候", false, None);
-            return false;
-        }
-
         let (ip, scheme, allow_exp) = {
             let mut g = self.inner.state.lock().unwrap();
+            if g.snapshot.as_ref().and_then(|s| s.active_sim) == Some(target) {
+                return true;
+            }
+            if g.is_write_busy {
+                drop(g);
+                self.show_toast("正在执行操作，请稍候", false, None);
+                return false;
+            }
             g.is_write_busy = true;
             g.switching_target_sim = Some(target);
             g.last_active_cell_radio = None;
@@ -4267,11 +4844,13 @@ impl MiFiViewModel {
         let mut g = self.inner.state.lock().unwrap();
         if g.auto_check_updates && g.auto_update_check_abort.is_none() {
             g.auto_update_check_abort = Some((aid, handle.abort_handle()));
+        } else {
+            handle.abort();
         }
     }
 
     pub async fn check_for_updates(&self) {
-        let (uid, include_pre) = {
+        let (uid, action_gen, include_pre) = {
             let mut g = self.inner.state.lock().unwrap();
             if matches!(
                 g.update_state,
@@ -4288,8 +4867,10 @@ impl MiFiViewModel {
             if let Some((_, ah)) = g.update_action_abort.take() {
                 ah.abort();
             }
+            g.update_action_generation = g.update_action_generation.wrapping_add(1);
+            let action_gen = g.update_action_generation;
             g.update_state = AppUpdateState::Checking;
-            (Self::alloc_id(&mut g), g.include_prerelease_updates)
+            (Self::alloc_id(&mut g), action_gen, g.include_prerelease_updates)
         };
         self.notify_changed();
 
@@ -4303,51 +4884,63 @@ impl MiFiViewModel {
                 .unwrap_or_default()
                 .as_secs_f64();
             let mut persist_ts = false;
-            {
+            let should_notify = {
                 let mut g = vm.inner.state.lock().unwrap();
                 if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
                     g.update_action_abort = None;
                 }
-                match res {
-                    Ok(Some(rel)) if g.include_prerelease_updates || !rel.is_prerelease => {
-                        g.has_completed_launch_update_check = true;
-                        g.last_silent_update_failure_at = None;
-                        g.update_state = AppUpdateState::Available(rel);
-                        persist_ts = true;
-                    }
-                    Ok(_) => {
-                        g.has_completed_launch_update_check = true;
-                        g.last_silent_update_failure_at = None;
-                        g.update_state = AppUpdateState::UpToDate {
-                            checked_version: updater.current_version().to_string(),
-                        };
-                        persist_ts = true;
-                    }
-                    Err(AppUpdateError::Cancelled) => {
-                        if matches!(g.update_state, AppUpdateState::Checking) {
-                            g.update_state = AppUpdateState::Idle;
+                if g.update_action_generation != action_gen {
+                    false
+                } else {
+                    match res {
+                        Ok(Some(rel)) if g.include_prerelease_updates || !rel.is_prerelease => {
+                            g.has_completed_launch_update_check = true;
+                            g.last_silent_update_failure_at = None;
+                            g.update_state = AppUpdateState::Available(rel);
+                            persist_ts = true;
+                        }
+                        Ok(_) => {
+                            g.has_completed_launch_update_check = true;
+                            g.last_silent_update_failure_at = None;
+                            g.update_state = AppUpdateState::UpToDate {
+                                checked_version: updater.current_version().to_string(),
+                            };
+                            persist_ts = true;
+                        }
+                        Err(AppUpdateError::Cancelled) => {
+                            if matches!(g.update_state, AppUpdateState::Checking) {
+                                g.update_state = AppUpdateState::Idle;
+                            }
+                        }
+                        Err(err) => {
+                            g.update_state = AppUpdateState::Failed {
+                                message: err.to_string(),
+                                fallback_release: None,
+                            };
                         }
                     }
-                    Err(err) => {
-                        g.update_state = AppUpdateState::Failed {
-                            message: err.to_string(),
-                            fallback_release: None,
-                        };
-                    }
+                    true
                 }
-            }
+            };
             if persist_ts {
                 vm.inner
                     .prefs
                     .set_f64(pref_keys::LAST_UPDATE_CHECK_TIMESTAMP, now_unix);
             }
-            vm.notify_changed();
+            if should_notify {
+                vm.notify_changed();
+            }
         });
 
         {
             let mut g = self.inner.state.lock().unwrap();
-            if matches!(g.update_state, AppUpdateState::Checking) {
-                g.update_action_abort = Some((uid, handle.abort_handle()));
+            if g.update_action_generation == action_gen {
+                if !handle.is_finished() {
+                    g.update_action_abort = Some((uid, handle.abort_handle()));
+                }
+            } else {
+                handle.abort();
+                return;
             }
         }
         let _ = handle.await;
@@ -4380,16 +4973,18 @@ impl MiFiViewModel {
             return;
         }
 
-        let uid = {
+        let (uid, action_gen) = {
             let mut g = self.inner.state.lock().unwrap();
             if let Some((_, ah)) = g.update_action_abort.take() {
                 ah.abort();
             }
+            g.update_action_generation = g.update_action_generation.wrapping_add(1);
+            let action_gen = g.update_action_generation;
             g.update_state = AppUpdateState::Downloading {
                 release: target_release.clone(),
                 progress: 0.0,
             };
-            Self::alloc_id(&mut g)
+            (Self::alloc_id(&mut g), action_gen)
         };
         self.notify_changed();
 
@@ -4397,39 +4992,79 @@ impl MiFiViewModel {
         let vm = self.clone();
         let rel_clone = target_release.clone();
         let handle = tokio::spawn(async move {
+            let vm_guard = vm.clone();
+            let can_proceed = move || {
+                let g = vm_guard.inner.state.lock().unwrap();
+                g.update_action_generation == action_gen && !g.is_write_busy
+            };
             let vm_stage = vm.clone();
+            let last_prog = Arc::new(Mutex::new((-1.0f64, Instant::now())));
             let res = updater
-                .download_verify_and_install(&rel_clone, &move |stage| {
-                    vm_stage.inner.state.lock().unwrap().update_state = stage;
-                    vm_stage.notify_changed();
-                })
+                .download_verify_and_install_with_guard(
+                    &rel_clone,
+                    Some(&can_proceed),
+                    &move |stage| {
+                        if let AppUpdateState::Downloading { progress, .. } = &stage {
+                            let mut lp = last_prog.lock().unwrap();
+                            let now = Instant::now();
+                            let should_emit = lp.0 < 0.0
+                                || *progress >= 1.0
+                                || (*progress - lp.0).abs() >= 0.01
+                                || now.duration_since(lp.1) >= Duration::from_millis(80);
+                            if !should_emit {
+                                return;
+                            }
+                            *lp = (*progress, now);
+                        }
+                        {
+                            let mut g = vm_stage.inner.state.lock().unwrap();
+                            if g.update_action_generation != action_gen {
+                                return;
+                            }
+                            g.update_state = stage;
+                        }
+                        vm_stage.notify_changed();
+                    },
+                )
                 .await;
 
-            {
+            let should_notify = {
                 let mut g = vm.inner.state.lock().unwrap();
                 if g.update_action_abort.as_ref().map(|(id, _)| *id) == Some(uid) {
                     g.update_action_abort = None;
                 }
-                match res {
-                    Ok(()) => {}
-                    Err(AppUpdateError::Cancelled) => {
-                        g.update_state = AppUpdateState::Available(rel_clone);
+                if g.update_action_generation != action_gen {
+                    false
+                } else {
+                    match res {
+                        Ok(()) => {}
+                        Err(AppUpdateError::Cancelled) => {
+                            g.update_state = AppUpdateState::Available(rel_clone);
+                        }
+                        Err(err) => {
+                            g.update_state = AppUpdateState::Failed {
+                                message: err.to_string(),
+                                fallback_release: Some(rel_clone),
+                            };
+                        }
                     }
-                    Err(err) => {
-                        g.update_state = AppUpdateState::Failed {
-                            message: err.to_string(),
-                            fallback_release: Some(rel_clone),
-                        };
-                    }
+                    true
                 }
+            };
+            if should_notify {
+                vm.notify_changed();
             }
-            vm.notify_changed();
         });
 
         {
             let mut g = self.inner.state.lock().unwrap();
-            if matches!(g.update_state, AppUpdateState::Downloading { .. }) {
-                g.update_action_abort = Some((uid, handle.abort_handle()));
+            if g.update_action_generation == action_gen {
+                if !handle.is_finished() {
+                    g.update_action_abort = Some((uid, handle.abort_handle()));
+                }
+            } else {
+                handle.abort();
+                return;
             }
         }
         let _ = handle.await;
@@ -4437,6 +5072,7 @@ impl MiFiViewModel {
 
     pub fn cancel_update_download(&self) {
         let mut g = self.inner.state.lock().unwrap();
+        g.update_action_generation = g.update_action_generation.wrapping_add(1);
         if let Some((_, ah)) = g.update_action_abort.take() {
             ah.abort();
         }

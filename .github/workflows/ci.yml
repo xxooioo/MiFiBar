@@ -26,6 +26,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify macOS version consistency
+        run: |
+          PKG_VER="$(sed -n 's/^VERSION="${VERSION:-\([^"]*\)}"$/\1/p' scripts/package_app.sh)"
+          UPD_APP_VER="$(sed -n 's/.*appVersion: String = "\([^"]*\)".*/\1/p' Sources/MiFiBarCore/AppUpdater.swift)"
+          UPD_FALLBACK_VER="$(sed -n 's/.*fallbackVersion: String = "\([^"]*\)".*/\1/p' Sources/MiFiBarCore/AppUpdater.swift)"
+          echo "macOS versions -> package_app.sh=$PKG_VER, AppUpdater(appVersion)=$UPD_APP_VER, AppUpdater(fallbackVersion)=$UPD_FALLBACK_VER"
+          [[ -n "$PKG_VER" && "$PKG_VER" == "$UPD_APP_VER" && "$PKG_VER" == "$UPD_FALLBACK_VER" ]]
+
       - name: Run unit tests
         run: swift test
 

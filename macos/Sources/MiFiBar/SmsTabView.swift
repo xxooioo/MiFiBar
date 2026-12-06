@@ -29,9 +29,8 @@ struct SmsTabView: View {
         let isStorageFull = totalCap > 0 && usedCount >= totalCap
         let remainingSlots = max(0, totalCap - usedCount)
         let isNearFull = totalCap > 0 && !isStorageFull && remainingSlots <= 10
-        let unread = viewModel.unreadSmsItems
-        let nonUnread = viewModel.nonUnreadSmsItems
         let hasAnySms = !viewModel.smsItems.isEmpty
+        let hasNonUnread = viewModel.smsItems.contains { $0.tag.isBatchDeletable }
         let canOpenCleanup = hasAnySms && !locked
         let cleanupHelpText: String = {
             if isCleanupOpen { return "收起批量清理面板" }
@@ -181,6 +180,8 @@ struct SmsTabView: View {
 
             // Collapsible Batch Cleanup Card
             if isCleanupOpen && hasAnySms {
+                let unread = viewModel.unreadSmsItems
+                let nonUnread = viewModel.nonUnreadSmsItems
                 cleanupCard(unread: unread, nonUnread: nonUnread, locked: locked)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -204,8 +205,34 @@ struct SmsTabView: View {
                             .padding(.vertical, 44)
                     } else {
                         ForEach(viewModel.smsItems) { item in
-                            smsCard(item: item, locked: locked)
-                                .id("sms:\(item.id):\(item.rawDate)")
+                            SmsCardView(
+                                item: item,
+                                theme: theme,
+                                locked: locked,
+                                isWriteBusy: viewModel.isWriteBusy,
+                                isConfirmingDelete: confirmDeleteID == item.id,
+                                isJustCopied: copiedSmsID == item.id,
+                                onCopyOtp: { code in
+                                    triggerCopyOtp(item: item, code: code)
+                                },
+                                onMarkRead: {
+                                    Task { await viewModel.markSmsRead(item) }
+                                },
+                                onToggleConfirmDelete: {
+                                    confirmDeleteID = (confirmDeleteID == item.id) ? nil : item.id
+                                },
+                                onCancelDelete: {
+                                    confirmDeleteID = nil
+                                },
+                                onConfirmDelete: {
+                                    Task {
+                                        let ok = await viewModel.deleteSms(item)
+                                        if ok { confirmDeleteID = nil }
+                                    }
+                                }
+                            )
+                            .equatable()
+                            .id("sms:\(item.id):\(item.rawDate)")
                         }
                     }
                 }
@@ -226,8 +253,8 @@ struct SmsTabView: View {
                 pendingCleanupMode = nil
             }
         }
-        .onChange(of: nonUnread.isEmpty) { isEmpty in
-            if isEmpty {
+        .onChange(of: hasNonUnread) { hasDeletable in
+            if !hasDeletable {
                 pendingCleanupMode = nil
             }
         }
@@ -235,7 +262,7 @@ struct SmsTabView: View {
 
     @ViewBuilder
     private func cleanupCard(unread: [SmsItem], nonUnread: [SmsItem], locked: Bool) -> some View {
-        let oldest20 = viewModel.oldestNonUnreadSmsItems(limit: 20)
+        let oldest20 = Array(nonUnread.suffix(20))
         let hasUnread = !unread.isEmpty
         let hasNonUnread = !nonUnread.isEmpty
         let clearReadTitle = hasNonUnread ? "清空已读 (\(nonUnread.count))" : "清空已读"
@@ -479,10 +506,67 @@ struct SmsTabView: View {
         .magpieCard(cornerRadius: 12)
     }
 
-    @ViewBuilder
-    private func smsCard(item: SmsItem, locked: Bool) -> some View {
-        let isConfirmingDelete = confirmDeleteID == item.id
-        let isJustCopied = copiedSmsID == item.id
+    private func triggerCopyOtp(item: SmsItem, code: String) {
+        copyFeedbackGeneration &+= 1
+        let gen = copyFeedbackGeneration
+        copiedSmsID = item.id
+        Task { @MainActor in
+            await viewModel.copyOtp(item, code: code)
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if copyFeedbackGeneration == gen, copiedSmsID == item.id {
+                copiedSmsID = nil
+            }
+        }
+    }
+
+    private func normalizedRecipient(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+    }
+
+    private func validateAndAskSend(counter: SmsCounterInfo) {
+        let to = normalizedRecipient(viewModel.smsDraftRecipient)
+        let bodyTrimmed = viewModel.smsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !to.isEmpty, !bodyTrimmed.isEmpty else {
+            viewModel.showToast("请先填写收件人号码和短信内容")
+            return
+        }
+        guard SmsComposerHelper.isValidRecipient(to) else {
+            viewModel.showToast("收件人号码格式不正确（1~20 位数字或 + 号）")
+            return
+        }
+        guard !counter.isOverLimit else {
+            viewModel.showToast("短信长度超出上限（最多 5 条 / 335 字符）")
+            return
+        }
+        isConfirmingSend = true
+    }
+}
+
+private struct SmsCardView: View, Equatable {
+    let item: SmsItem
+    let theme: MagpieTheme
+    let locked: Bool
+    let isWriteBusy: Bool
+    let isConfirmingDelete: Bool
+    let isJustCopied: Bool
+    let onCopyOtp: (String) -> Void
+    let onMarkRead: () -> Void
+    let onToggleConfirmDelete: () -> Void
+    let onCancelDelete: () -> Void
+    let onConfirmDelete: () -> Void
+
+    static func == (lhs: SmsCardView, rhs: SmsCardView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.theme == rhs.theme
+            && lhs.locked == rhs.locked
+            && lhs.isWriteBusy == rhs.isWriteBusy
+            && lhs.isConfirmingDelete == rhs.isConfirmingDelete
+            && lhs.isJustCopied == rhs.isJustCopied
+    }
+
+    var body: some View {
         let headerNumber = (item.tag == .sent || item.tag == .failed) ? "发往 \(item.number)" : item.number
 
         VStack(alignment: .leading, spacing: 6) {
@@ -528,7 +612,7 @@ struct SmsTabView: View {
             HStack(spacing: 6) {
                 if let code = item.otpCode {
                     MagpieHoverFillButton(kind: .accentSoft(cornerRadius: 6)) {
-                        triggerCopyOtp(item: item, code: code)
+                        onCopyOtp(code)
                     } label: { _ in
                         Text(isJustCopied ? "✓ 已复制 \(code)" : "复制验证码 \(code)")
                             .font(.system(size: 11.5, weight: .semibold))
@@ -545,7 +629,7 @@ struct SmsTabView: View {
                 HStack(spacing: 5) {
                     if item.tag == .unread {
                         MagpieHoverFillButton(kind: .canvas(cornerRadius: 6)) {
-                            Task { await viewModel.markSmsRead(item) }
+                            onMarkRead()
                         } label: { _ in
                             Text("标为已读")
                                 .font(.system(size: 11.5))
@@ -558,7 +642,7 @@ struct SmsTabView: View {
                     }
 
                     MagpieHoverFillButton(kind: .ghostDanger(cornerRadius: 6)) {
-                        confirmDeleteID = isConfirmingDelete ? nil : item.id
+                        onToggleConfirmDelete()
                     } label: { isHovered in
                         Text("删除")
                             .font(.system(size: 11.5))
@@ -580,7 +664,7 @@ struct SmsTabView: View {
                     Spacer(minLength: 4)
                     HStack(spacing: 5) {
                         MagpieHoverFillButton(kind: .card(cornerRadius: 5)) {
-                            confirmDeleteID = nil
+                            onCancelDelete()
                         } label: { _ in
                             Text("取消")
                                 .font(.system(size: 11.5))
@@ -590,12 +674,9 @@ struct SmsTabView: View {
                         }
 
                         MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 5)) {
-                            Task {
-                                let ok = await viewModel.deleteSms(item)
-                                if ok { confirmDeleteID = nil }
-                            }
+                            onConfirmDelete()
                         } label: { _ in
-                            Text(viewModel.isWriteBusy ? "删除中…" : "删除")
+                            Text(isWriteBusy ? "删除中…" : "删除")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 8)
@@ -620,19 +701,6 @@ struct SmsTabView: View {
         .magpieCard(cornerRadius: 12)
     }
 
-    private func triggerCopyOtp(item: SmsItem, code: String) {
-        copyFeedbackGeneration &+= 1
-        let gen = copyFeedbackGeneration
-        copiedSmsID = item.id
-        Task { @MainActor in
-            await viewModel.copyOtp(item, code: code)
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            if copyFeedbackGeneration == gen, copiedSmsID == item.id {
-                copiedSmsID = nil
-            }
-        }
-    }
-
     private func smsTagBadge(text: String, textColor: Color, bgColor: Color, hasBorder: Bool) -> some View {
         Text(text)
             .font(.system(size: 10.5))
@@ -649,30 +717,5 @@ struct SmsTabView: View {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .strokeBorder(hasBorder ? theme.border : Color.clear, lineWidth: 1)
             )
-    }
-
-    private func normalizedRecipient(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "-", with: "")
-    }
-
-    private func validateAndAskSend(counter: SmsCounterInfo) {
-        let to = normalizedRecipient(viewModel.smsDraftRecipient)
-        let bodyTrimmed = viewModel.smsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !to.isEmpty, !bodyTrimmed.isEmpty else {
-            viewModel.showToast("请先填写收件人号码和短信内容")
-            return
-        }
-        let validChars = CharacterSet(charactersIn: "+*#0123456789")
-        guard to.count <= 20, to.unicodeScalars.allSatisfy({ validChars.contains($0) }) else {
-            viewModel.showToast("收件人号码格式不正确（1~20 位数字或 + 号）")
-            return
-        }
-        guard !counter.isOverLimit else {
-            viewModel.showToast("短信长度超出上限（最多 5 条 / 335 字符）")
-            return
-        }
-        isConfirmingSend = true
     }
 }

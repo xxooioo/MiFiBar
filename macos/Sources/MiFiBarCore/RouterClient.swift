@@ -77,6 +77,11 @@ public final class EphemeralRouterHTTPTransport: RouterHTTPTransport, @unchecked
             }
         }
     }
+
+    deinit {
+        readSession.finishTasksAndInvalidate()
+        writeSession.finishTasksAndInvalidate()
+    }
 }
 
 // MARK: - Router Errors
@@ -201,7 +206,9 @@ public enum RFC3986FormEncoder {
 public actor RouterClient {
     private let transport: RouterHTTPTransport
     private let credentials: CredentialStoring
+    private let jsonDecoder = JSONDecoder()
     private var rejectedPasswordDigestByIP: [String: String] = [:]
+    private var latchedReadAuthErrorByIP: [String: String] = [:]
     private var cachedProfileByIP: [String: ZteDeviceProfile] = [:]
     private var sessionCookieHeaderByIP: [String: String] = [:]
     private var hasActiveReadSessionByIP: [String: Bool] = [:]
@@ -209,6 +216,18 @@ public actor RouterClient {
     private var activeAuthBarrierByIP: [String: Task<Void, Never>] = [:]
     private var sessionGeneration: UInt64 = 0
     private let pollSleepNs: UInt64
+
+    private struct CachedSmsResult {
+        var ip: String
+        var listData: Data
+        var capData: Data?
+        var dayKey: Int
+        var tzOffsetSeconds: Int
+        var items: [SmsItem]
+        var used: Int
+        var total: Int
+    }
+    private var cachedSmsResult: CachedSmsResult?
 
     public init(
         transport: RouterHTTPTransport = EphemeralRouterHTTPTransport(),
@@ -222,9 +241,15 @@ public actor RouterClient {
 
     public func clearRejectedLatch(for ip: String) {
         rejectedPasswordDigestByIP.removeValue(forKey: ip)
+        latchedReadAuthErrorByIP.removeValue(forKey: ip)
+    }
+
+    public func clearReadAuthLatch(for ip: String) {
+        latchedReadAuthErrorByIP.removeValue(forKey: ip)
     }
 
     public func resetSession(preservingIP: String? = nil) {
+        cachedSmsResult = nil
         if let keepIP = preservingIP {
             for key in Array(cachedProfileByIP.keys) where key != keepIP {
                 cachedProfileByIP.removeValue(forKey: key)
@@ -234,6 +259,9 @@ public actor RouterClient {
             }
             for key in Array(hasActiveReadSessionByIP.keys) where key != keepIP {
                 hasActiveReadSessionByIP.removeValue(forKey: key)
+            }
+            for key in Array(latchedReadAuthErrorByIP.keys) where key != keepIP {
+                latchedReadAuthErrorByIP.removeValue(forKey: key)
             }
             for (key, task) in inFlightAuthTaskByIP where key != keepIP {
                 task.cancel()
@@ -251,6 +279,7 @@ public actor RouterClient {
         cachedProfileByIP.removeAll()
         sessionCookieHeaderByIP.removeAll()
         hasActiveReadSessionByIP.removeAll()
+        latchedReadAuthErrorByIP.removeAll()
     }
 
     // MARK: - URL Construction
@@ -346,6 +375,37 @@ public actor RouterClient {
         throw RouterClientError.networkFailure("无法连接 \(ip)（请检查网络连接或本地网络权限）")
     }
 
+    private func sendPost(
+        ip: String,
+        pairs: [(String, String)],
+        tolerateDisconnectReset: Bool = false
+    ) async throws -> (Data, HTTPURLResponse)? {
+        let postReq = try makePostRequest(ip: ip, pairs: pairs)
+        do {
+            // Never auto-retry non-idempotent POSTs
+            return try await transport.send(postReq, isWrite: true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
+        } catch let urlErr as URLError where tolerateDisconnectReset && (urlErr.code == .networkConnectionLost || urlErr.code == .timedOut) {
+            // First-time `AclMode: "0" -> "2"` reloads hostapd and briefly resets the Wi-Fi TCP socket
+            return nil
+        } catch let e as RouterClientError {
+            throw e
+        } catch let urlErr as URLError {
+            if urlErr.code == .timedOut {
+                throw RouterClientError.operationTimedOut
+            }
+            if urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost || urlErr.code == .cannotConnectToHost {
+                throw RouterClientError.networkFailure("无法连接 \(ip)（请检查网络连接或本地网络权限）")
+            }
+            throw RouterClientError.networkFailure(urlErr.localizedDescription)
+        } catch {
+            throw RouterClientError.networkFailure(error.localizedDescription)
+        }
+    }
+
     private func optionalGetPropagatingCancel(ip: String, query: String) async throws -> Data? {
         do {
             return try await sendGet(ip: ip, query: query)
@@ -378,16 +438,51 @@ public actor RouterClient {
         }
     }
 
+    private func parseOverviewUsingDecoder(
+        data: Data,
+        expectedProfile: ZteDeviceProfile?
+    ) throws -> ParsedOverviewResult {
+        let wire = try TelemetryParser.decodeOverviewWire(data: data, decoder: jsonDecoder)
+        return try TelemetryParser.parseOverview(wire: wire, expectedProfile: expectedProfile)
+    }
+
+    private static func makeUpdatedProfile(
+        from parsed: ParsedOverviewResult,
+        previous: ZteDeviceProfile
+    ) -> ZteDeviceProfile {
+        let hw = !parsed.snapshot.hardwareVersion.isEmpty
+            ? parsed.snapshot.hardwareVersion
+            : previous.hardwareVersion
+        return ZteDeviceProfile(
+            family: parsed.snapshot.deviceFamily,
+            displayName: parsed.snapshot.deviceDisplayName,
+            simSlotScheme: parsed.snapshot.simSlotScheme,
+            writeSupportTier: parsed.snapshot.writeSupportTier,
+            requiresAuthForRead: parsed.snapshot.requiresAuthForRead,
+            defaultSupportedCards: parsed.snapshot.supportedCards,
+            probedModelName: previous.probedModelName,
+            hardwareVersion: hw
+        )
+    }
+
     private func fetchF40Overview(
         ip: String,
         profile: ZteDeviceProfile,
         allowSessionAuth: Bool,
-        initialRawData: Data? = nil
+        initialRawData: Data? = nil,
+        initialWire: TelemetryParser.OverviewWirePayload? = nil
     ) async throws -> ParsedOverviewResult {
         // Background sampling (`allowSessionAuth == false`) MUST NEVER trigger `LOGIN`!
         if !allowSessionAuth {
+            if let initialWire,
+               let initialParsed = try? TelemetryParser.parseOverview(wire: initialWire, expectedProfile: profile) {
+                if initialParsed.snapshot.isLockedAwaitingReadPassword {
+                    hasActiveReadSessionByIP[ip] = false
+                }
+                return initialParsed
+            }
             if let initialRawData,
-               let initialParsed = try? TelemetryParser.parseOverview(data: initialRawData, expectedProfile: profile) {
+               let initialParsed = try? parseOverviewUsingDecoder(data: initialRawData, expectedProfile: profile) {
                 if initialParsed.snapshot.isLockedAwaitingReadPassword {
                     hasActiveReadSessionByIP[ip] = false
                 }
@@ -395,7 +490,7 @@ public actor RouterClient {
             }
             let data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
             do {
-                let parsed = try TelemetryParser.parseOverview(data: data, expectedProfile: profile)
+                let parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: profile)
                 if parsed.snapshot.isLockedAwaitingReadPassword {
                     hasActiveReadSessionByIP[ip] = false
                 }
@@ -414,7 +509,7 @@ public actor RouterClient {
             let data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
             let parsed: ParsedOverviewResult
             do {
-                parsed = try TelemetryParser.parseOverview(data: data, expectedProfile: profile)
+                parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: profile)
             } catch TelemetryParser.ParseError.modelMismatch(let found) {
                 cachedProfileByIP.removeValue(forKey: ip)
                 throw RouterClientError.notF50Pro(found: found)
@@ -423,22 +518,16 @@ public actor RouterClient {
             }
 
             if !parsed.snapshot.isLockedAwaitingReadPassword {
-                cachedProfileByIP[ip] = ZteDeviceProfile(
-                    family: parsed.snapshot.deviceFamily,
-                    displayName: parsed.snapshot.deviceDisplayName,
-                    simSlotScheme: parsed.snapshot.simSlotScheme,
-                    writeSupportTier: parsed.snapshot.writeSupportTier,
-                    requiresAuthForRead: parsed.snapshot.requiresAuthForRead,
-                    defaultSupportedCards: parsed.snapshot.supportedCards,
-                    probedModelName: profile.probedModelName
-                )
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: profile)
                 return parsed
             }
 
             // Session cookie expired (`wa_inner_version` present while `network_type` & `ppp_status` emptied):
-            // Clear stale session and perform a single reactive re-login if a saved password exists.
+            // Clear stale session & cookie jar and perform a single reactive re-login if a saved password exists.
             hasActiveReadSessionByIP[ip] = false
             sessionCookieHeaderByIP.removeValue(forKey: ip)
+            transport.resetCookies()
             guard let savedPwd = credentials.readPassword(for: ip), !savedPwd.isEmpty else {
                 return parsed
             }
@@ -449,35 +538,69 @@ public actor RouterClient {
                     hasActiveReadSessionByIP[ip] = true
                 }
             } catch let authErr as RouterClientError where Self.isNonFatalReadAuthError(authErr) {
+                let errMsg = authErr.errorDescription ?? authErr.localizedDescription
+                if genBeforeReauth == sessionGeneration {
+                    latchedReadAuthErrorByIP[ip] = errMsg
+                }
                 var lockedWithErr = parsed
-                lockedWithErr.snapshot.readAuthErrorMessage = authErr.errorDescription
+                lockedWithErr.snapshot.readAuthErrorMessage = errMsg
                 return lockedWithErr
             }
             let retryData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
-            let retryParsed: ParsedOverviewResult
+            var retryParsed: ParsedOverviewResult
             do {
-                retryParsed = try TelemetryParser.parseOverview(data: retryData, expectedProfile: profile)
+                retryParsed = try parseOverviewUsingDecoder(data: retryData, expectedProfile: profile)
             } catch TelemetryParser.ParseError.modelMismatch(let found) {
                 cachedProfileByIP.removeValue(forKey: ip)
                 throw RouterClientError.notF50Pro(found: found)
             } catch {
                 throw RouterClientError.networkFailure(error.localizedDescription)
             }
-            if !retryParsed.snapshot.isLockedAwaitingReadPassword, genBeforeReauth == sessionGeneration {
-                cachedProfileByIP[ip] = ZteDeviceProfile(
-                    family: retryParsed.snapshot.deviceFamily,
-                    displayName: retryParsed.snapshot.deviceDisplayName,
-                    simSlotScheme: retryParsed.snapshot.simSlotScheme,
-                    writeSupportTier: retryParsed.snapshot.writeSupportTier,
-                    requiresAuthForRead: retryParsed.snapshot.requiresAuthForRead,
-                    defaultSupportedCards: retryParsed.snapshot.supportedCards,
-                    probedModelName: profile.probedModelName
-                )
+            if retryParsed.snapshot.isLockedAwaitingReadPassword {
+                // Login returned ok but device still rejected telemetry read: reset active flag, clear stale cookie header, and latch to prevent 2.5s LOGIN loops.
+                if genBeforeReauth == sessionGeneration {
+                    hasActiveReadSessionByIP[ip] = false
+                    sessionCookieHeaderByIP.removeValue(forKey: ip)
+                    let msg = "登录成功但设备仍拒绝读取状态，请手动刷新或检查网页后台"
+                    latchedReadAuthErrorByIP[ip] = msg
+                    retryParsed.snapshot.readAuthErrorMessage = msg
+                }
+            } else if genBeforeReauth == sessionGeneration {
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: retryParsed, previous: profile)
             }
             return retryParsed
         }
 
-        // 2. No active read session yet:
+        // 2. If a previous foreground read-auth attempt already failed (e.g. duplicateUser / lcdBusy / wrong password),
+        //    keep showing the original error message WITHOUT hammering `POST LOGIN` every 2.5s until the user refreshes or edits password.
+        if let latchedMsg = latchedReadAuthErrorByIP[ip] {
+            let genAtStart = sessionGeneration
+            let data: Data
+            if let initialRawData {
+                data = (try? await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")) ?? initialRawData
+            } else {
+                data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
+            }
+            do {
+                var parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: profile)
+                if !parsed.snapshot.isLockedAwaitingReadPassword, genAtStart == sessionGeneration {
+                    latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                    hasActiveReadSessionByIP[ip] = true
+                    cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: profile)
+                } else {
+                    parsed.snapshot.readAuthErrorMessage = latchedMsg
+                }
+                return parsed
+            } catch TelemetryParser.ParseError.modelMismatch(let found) {
+                cachedProfileByIP.removeValue(forKey: ip)
+                throw RouterClientError.notF50Pro(found: found)
+            } catch {
+                throw RouterClientError.networkFailure(error.localizedDescription)
+            }
+        }
+
+        // 3. No active read session yet:
         //    - If no saved password exists: 0 `LOGIN` POSTs, return locked F40 snapshot immediately.
         guard let savedPwd = credentials.readPassword(for: ip), !savedPwd.isEmpty else {
             let genAtStart = sessionGeneration
@@ -489,7 +612,7 @@ public actor RouterClient {
                 data = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
             }
             do {
-                let parsed = try TelemetryParser.parseOverview(data: data, expectedProfile: profile)
+                let parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: profile)
                 if !parsed.snapshot.isLockedAwaitingReadPassword, genAtStart == sessionGeneration {
                     hasActiveReadSessionByIP[ip] = true
                 }
@@ -510,16 +633,22 @@ public actor RouterClient {
                 hasActiveReadSessionByIP[ip] = true
             }
         } catch let authErr as RouterClientError where Self.isNonFatalReadAuthError(authErr) {
-            let fallbackData: Data
-            if let initialRawData {
-                fallbackData = initialRawData
-            } else {
-                fallbackData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
+            let errMsg = authErr.errorDescription ?? authErr.localizedDescription
+            if genBeforeAuth == sessionGeneration {
+                latchedReadAuthErrorByIP[ip] = errMsg
             }
             do {
-                var locked = try TelemetryParser.parseOverview(data: fallbackData, expectedProfile: profile)
+                var locked: ParsedOverviewResult
+                if let initialWire {
+                    locked = try TelemetryParser.parseOverview(wire: initialWire, expectedProfile: profile)
+                } else if let initialRawData {
+                    locked = try parseOverviewUsingDecoder(data: initialRawData, expectedProfile: profile)
+                } else {
+                    let fallbackData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
+                    locked = try parseOverviewUsingDecoder(data: fallbackData, expectedProfile: profile)
+                }
                 locked.snapshot.isLockedAwaitingReadPassword = true
-                locked.snapshot.readAuthErrorMessage = authErr.errorDescription
+                locked.snapshot.readAuthErrorMessage = errMsg
                 return locked
             } catch TelemetryParser.ParseError.modelMismatch(let found) {
                 cachedProfileByIP.removeValue(forKey: ip)
@@ -531,17 +660,18 @@ public actor RouterClient {
 
         let unlockedData = try await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.f40RedCapCmdList)&multi_data=1")
         do {
-            let parsed = try TelemetryParser.parseOverview(data: unlockedData, expectedProfile: profile)
-            if !parsed.snapshot.isLockedAwaitingReadPassword {
-                cachedProfileByIP[ip] = ZteDeviceProfile(
-                    family: parsed.snapshot.deviceFamily,
-                    displayName: parsed.snapshot.deviceDisplayName,
-                    simSlotScheme: parsed.snapshot.simSlotScheme,
-                    writeSupportTier: parsed.snapshot.writeSupportTier,
-                    requiresAuthForRead: parsed.snapshot.requiresAuthForRead,
-                    defaultSupportedCards: parsed.snapshot.supportedCards,
-                    probedModelName: profile.probedModelName
-                )
+            var parsed = try parseOverviewUsingDecoder(data: unlockedData, expectedProfile: profile)
+            if parsed.snapshot.isLockedAwaitingReadPassword {
+                if genBeforeAuth == sessionGeneration {
+                    hasActiveReadSessionByIP[ip] = false
+                    sessionCookieHeaderByIP.removeValue(forKey: ip)
+                    let msg = "登录成功但设备仍拒绝读取状态，请手动刷新或检查网页后台"
+                    latchedReadAuthErrorByIP[ip] = msg
+                    parsed.snapshot.readAuthErrorMessage = msg
+                }
+            } else if genBeforeAuth == sessionGeneration {
+                latchedReadAuthErrorByIP.removeValue(forKey: ip)
+                cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: profile)
             }
             return parsed
         } catch TelemetryParser.ParseError.modelMismatch(let found) {
@@ -560,17 +690,9 @@ public actor RouterClient {
             let query = "isTest=false&cmd=\(cmdList(for: cached))&multi_data=1"
             let data = try await sendGet(ip: ip, query: query)
             do {
-                let parsed = try TelemetryParser.parseOverview(data: data, expectedProfile: cached)
+                let parsed = try parseOverviewUsingDecoder(data: data, expectedProfile: cached)
                 if parsed.snapshot.deviceFamily == cached.family {
-                    cachedProfileByIP[ip] = ZteDeviceProfile(
-                        family: parsed.snapshot.deviceFamily,
-                        displayName: parsed.snapshot.deviceDisplayName,
-                        simSlotScheme: parsed.snapshot.simSlotScheme,
-                        writeSupportTier: parsed.snapshot.writeSupportTier,
-                        requiresAuthForRead: parsed.snapshot.requiresAuthForRead,
-                        defaultSupportedCards: parsed.snapshot.supportedCards,
-                        probedModelName: cached.probedModelName
-                    )
+                    cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: cached)
                     return parsed
                 }
                 // Device at `ip` changed to a different ZTE family: invalidate cache and fall through to re-identify
@@ -583,18 +705,30 @@ public actor RouterClient {
             }
         }
 
-        // Cold-start first GET: ALWAYS send the 37-field `overviewCmdList` (`MU3356` 1-RTT fast path!)
+        // Cold-start first GET: ALWAYS send the 37-field `overviewCmdList` (`MU3356` / `MU3353` 1-RTT single-decode fast path!)
         let firstQuery = "isTest=false&cmd=\(TelemetryParser.overviewCmdList)&multi_data=1"
         let firstData = try await sendGet(ip: ip, query: firstQuery)
 
+        let firstWire: TelemetryParser.OverviewWirePayload
+        do {
+            firstWire = try TelemetryParser.decodeOverviewWire(data: firstData, decoder: jsonDecoder)
+        } catch {
+            throw RouterClientError.networkFailure(error.localizedDescription)
+        }
+        let coldStartHardwareVersion = firstWire.string("hardware_version")
+
         let initialProfile: ZteDeviceProfile
         do {
-            initialProfile = try TelemetryParser.identifyProfile(data: firstData)
+            initialProfile = try TelemetryParser.identifyProfile(from: firstWire)
         } catch TelemetryParser.ParseError.modelMismatch(let found) {
             if found.isEmpty,
-               TelemetryParser.hasUnauthenticatedZteHint(data: firstData),
+               TelemetryParser.hasUnauthenticatedZteHint(wire: firstWire),
                let probeData = try? await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.probeCmdList)&multi_data=1"),
-               let probed = try? TelemetryParser.identifyProfile(data: probeData) {
+               let probeWire = try? TelemetryParser.decodeOverviewWire(data: probeData, decoder: jsonDecoder),
+               var probed = try? TelemetryParser.identifyProfile(from: probeWire) {
+                if (probed.hardwareVersion ?? "").isEmpty && !coldStartHardwareVersion.isEmpty {
+                    probed.hardwareVersion = coldStartHardwareVersion
+                }
                 initialProfile = probed
             } else {
                 throw RouterClientError.notF50Pro(found: found)
@@ -603,11 +737,10 @@ public actor RouterClient {
             throw RouterClientError.networkFailure(error.localizedDescription)
         }
 
-        // Fast-path: `MU3356` completes in 1 single GET with zero extra round-trips!
-        if initialProfile.family == .f50Pro,
-           let fastParsed = try? TelemetryParser.parseOverview(data: firstData, expectedProfile: initialProfile),
-           fastParsed.snapshot.modelName == "MU3356" {
-            cachedProfileByIP[ip] = initialProfile
+        // Fast-path: `MU3356` (and `MU3353` / `.f50Pro` using `overviewCmdList`) completes in 1 single GET & 1 JSON decode!
+        if cmdList(for: initialProfile) == TelemetryParser.overviewCmdList,
+           let fastParsed = try? TelemetryParser.parseOverview(wire: firstWire, expectedProfile: initialProfile) {
+            cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: fastParsed, previous: initialProfile)
             return fastParsed
         }
 
@@ -615,8 +748,12 @@ public actor RouterClient {
         var resolvedProfile = initialProfile
         if resolvedProfile.family == .genericZte,
            let probeData = try? await sendGet(ip: ip, query: "isTest=false&cmd=\(TelemetryParser.probeCmdList)&multi_data=1"),
-           let refined = try? TelemetryParser.identifyProfile(data: probeData, fallbackProfile: resolvedProfile) {
+           let probeWire = try? TelemetryParser.decodeOverviewWire(data: probeData, decoder: jsonDecoder),
+           let refined = try? TelemetryParser.identifyProfile(from: probeWire, fallbackProfile: resolvedProfile) {
             resolvedProfile = refined
+        }
+        if (resolvedProfile.hardwareVersion ?? "").isEmpty && !coldStartHardwareVersion.isEmpty {
+            resolvedProfile.hardwareVersion = coldStartHardwareVersion
         }
         cachedProfileByIP[ip] = resolvedProfile
 
@@ -625,23 +762,16 @@ public actor RouterClient {
                 ip: ip,
                 profile: resolvedProfile,
                 allowSessionAuth: allowSessionAuth,
-                initialRawData: firstData
+                initialRawData: firstData,
+                initialWire: firstWire
             )
         }
 
         let secondQuery = "isTest=false&cmd=\(cmdList(for: resolvedProfile))&multi_data=1"
         let secondData = try await sendGet(ip: ip, query: secondQuery)
         do {
-            let parsed = try TelemetryParser.parseOverview(data: secondData, expectedProfile: resolvedProfile)
-            cachedProfileByIP[ip] = ZteDeviceProfile(
-                family: parsed.snapshot.deviceFamily,
-                displayName: parsed.snapshot.deviceDisplayName,
-                simSlotScheme: parsed.snapshot.simSlotScheme,
-                writeSupportTier: parsed.snapshot.writeSupportTier,
-                requiresAuthForRead: parsed.snapshot.requiresAuthForRead,
-                defaultSupportedCards: parsed.snapshot.supportedCards,
-                probedModelName: resolvedProfile.probedModelName
-            )
+            let parsed = try parseOverviewUsingDecoder(data: secondData, expectedProfile: resolvedProfile)
+            cachedProfileByIP[ip] = Self.makeUpdatedProfile(from: parsed, previous: resolvedProfile)
             return parsed
         } catch TelemetryParser.ParseError.modelMismatch(let found) {
             cachedProfileByIP.removeValue(forKey: ip)
@@ -670,8 +800,8 @@ public actor RouterClient {
             (hData, aData) = try await (hostTask, aclTask)
         }
 
-        let hostMap = hData.map { TelemetryParser.parseHostNameMap(data: $0) } ?? [:]
-        let acl = aData.flatMap { try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: $0) }
+        let hostMap = hData.map { TelemetryParser.parseHostNameMap(data: $0, decoder: jsonDecoder) } ?? [:]
+        let acl = aData.flatMap { try? jsonDecoder.decode(TelemetryParser.AclWireResponse.self, from: $0) }
             ?? TelemetryParser.AclWireResponse(aclMode: "0", hasCompleteFields: false)
         let blocked = TelemetryParser.parseBlacklistEntries(acl: acl, hostNameOverrides: hostMap)
         let activeBlockedMacs = acl.aclMode == "2" ? Set(blocked.map(\.wireMac)) : Set<String>()
@@ -700,9 +830,33 @@ public actor RouterClient {
             cData = try await capTask
         }
 
-        let items = TelemetryParser.parseSmsList(data: lData, now: now)
-        let cap = cData.flatMap { TelemetryParser.parseSmsCapacity(data: $0) } ?? (used: items.count, total: 150)
-        return (items, max(cap.used, items.count), cap.total)
+        let cal = Calendar.autoupdatingCurrent
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
+        let curDayKey = (comps.year ?? 1970) * 10_000 + (comps.month ?? 1) * 100 + (comps.day ?? 1)
+        let tzOffset = cal.timeZone.secondsFromGMT(for: now)
+        if let cached = cachedSmsResult,
+           cached.ip == ip,
+           cached.dayKey == curDayKey,
+           cached.tzOffsetSeconds == tzOffset,
+           cached.listData == lData,
+           cached.capData == cData {
+            return (cached.items, cached.used, cached.total)
+        }
+
+        let items = TelemetryParser.parseSmsList(data: lData, now: now, decoder: jsonDecoder)
+        let cap = cData.flatMap { TelemetryParser.parseSmsCapacity(data: $0, decoder: jsonDecoder) } ?? (used: items.count, total: 150)
+        let result = (items: items, used: max(cap.used, items.count), total: cap.total)
+        cachedSmsResult = CachedSmsResult(
+            ip: ip,
+            listData: lData,
+            capData: cData,
+            dayKey: curDayKey,
+            tzOffsetSeconds: tzOffset,
+            items: result.items,
+            used: result.used,
+            total: result.total
+        )
+        return result
     }
 
     public func fetchRedactedDiagnosticJSON(ip: String) async throws -> String {
@@ -756,13 +910,16 @@ public actor RouterClient {
         explicitPassword: String?,
         allowUnverifiedWrites: Bool = false
     ) async throws -> ParsedOverviewResult {
-        let overview = try await fetchOverview(ip: ip)
+        latchedReadAuthErrorByIP.removeValue(forKey: ip)
+        let hasExplicit = !(explicitPassword ?? "").isEmpty
+        let overview = try await fetchOverview(ip: ip, allowSessionAuth: !hasExplicit)
         if let pwd = explicitPassword, !pwd.isEmpty {
             _ = try await ensureAuthenticated(
                 ip: ip,
                 overridePassword: pwd,
                 allowUnverifiedWrites: allowUnverifiedWrites
             )
+            latchedReadAuthErrorByIP.removeValue(forKey: ip)
             if overview.snapshot.isLockedAwaitingReadPassword {
                 return try await fetchOverview(ip: ip)
             }
@@ -841,14 +998,17 @@ public actor RouterClient {
             query: "isTest=false&cmd=model_name,device_market_name,wa_inner_version,cr_version,loginfo,login_lock_time,psw_fail_num_str&multi_data=1",
             isWriteContext: true
         )
-        guard let pre = try? JSONDecoder().decode(PreAuthCheckResponse.self, from: preData) else {
+        let preWire: TelemetryParser.OverviewWirePayload
+        do {
+            preWire = try TelemetryParser.decodeOverviewWire(data: preData, decoder: jsonDecoder)
+        } catch {
             throw RouterClientError.networkFailure("无法解析鉴权状态")
         }
 
         let profile: ZteDeviceProfile
         do {
             profile = try TelemetryParser.identifyProfile(
-                data: preData,
+                from: preWire,
                 allowAuthSubset: true,
                 fallbackProfile: cachedProfileByIP[ip]
             )
@@ -865,11 +1025,11 @@ public actor RouterClient {
             throw RouterClientError.unverifiedModelWriteBlocked(profile.displayName)
         }
 
-        var wa = pre.wa_inner_version?.trimmed ?? ""
-        var cr = pre.cr_version?.trimmed ?? ""
+        var wa = preWire.string("wa_inner_version")
+        var cr = preWire.string("cr_version")
 
         // If already logged in on this session cookie and no explicit password test was requested, reuse session!
-        if overridePassword == nil, pre.loginfo?.trimmed.lowercased() == "ok" {
+        if overridePassword == nil, preWire.string("loginfo").lowercased() == "ok" {
             if profile.family == .f40RedCap, expectedGen == sessionGeneration {
                 hasActiveReadSessionByIP[ip] = true
             }
@@ -885,31 +1045,33 @@ public actor RouterClient {
             throw RouterClientError.badPasswordRepeated
         }
 
-        let lockSec = pre.login_lock_time?.intValue ?? 0
-        let remAttempts = pre.psw_fail_num_str?.trimmed ?? "5"
+        let lockSec = preWire.scalar("login_lock_time")?.intValue ?? 0
+        let remAttempts = preWire.scalar("psw_fail_num_str")?.trimmed ?? "5"
         if lockSec > 0 || remAttempts == "0" {
             throw RouterClientError.lockedOut(seconds: max(lockSec, 60))
         }
 
         let ldData = try await sendGet(ip: ip, query: "isTest=false&cmd=LD", isWriteContext: true)
-        guard let ldResp = try? JSONDecoder().decode(NonceResponse.self, from: ldData),
+        guard let ldResp = try? jsonDecoder.decode(NonceResponse.self, from: ldData),
               let ld = ldResp.LD?.trimmed, !ld.isEmpty else {
             throw RouterClientError.missingNonce
         }
 
         let digest = ZteCrypto.loginPasswordDigest(password: password, ld: ld)
-        let loginReq = try makePostRequest(ip: ip, pairs: [
+        guard let (loginData, loginHttpResp) = try await sendPost(ip: ip, pairs: [
             ("isTest", "false"),
             ("goformId", "LOGIN"),
             ("password", digest)
-        ])
-        let (loginData, loginHttpResp) = try await transport.send(loginReq, isWrite: true)
-        let loginResp = try? JSONDecoder().decode(NonceResponse.self, from: loginData)
+        ]) else {
+            throw RouterClientError.loginFailed
+        }
+        let loginResp = try? jsonDecoder.decode(NonceResponse.self, from: loginData)
         let res = loginResp?.result?.trimmed ?? ""
 
         switch res {
         case "0", "4":
             rejectedPasswordDigestByIP.removeValue(forKey: ip)
+            latchedReadAuthErrorByIP.removeValue(forKey: ip)
             if expectedGen == sessionGeneration {
                 if let zsidn = Self.extractZsidnCookie(from: loginHttpResp) {
                     sessionCookieHeaderByIP[ip] = zsidn
@@ -920,7 +1082,7 @@ public actor RouterClient {
             }
             if wa.isEmpty,
                let postVerData = try? await sendGet(ip: ip, query: "isTest=false&cmd=wa_inner_version,cr_version&multi_data=1", isWriteContext: true),
-               let postVer = try? JSONDecoder().decode(PreAuthCheckResponse.self, from: postVerData) {
+               let postVer = try? jsonDecoder.decode(PreAuthCheckResponse.self, from: postVerData) {
                 wa = postVer.wa_inner_version?.trimmed ?? ""
                 cr = postVer.cr_version?.trimmed ?? ""
             }
@@ -932,7 +1094,7 @@ public actor RouterClient {
                 query: "isTest=false&cmd=psw_fail_num_str,login_lock_time&multi_data=1",
                 isWriteContext: true
             ),
-            let postFail = try? JSONDecoder().decode(PreAuthCheckResponse.self, from: postFailData) {
+            let postFail = try? jsonDecoder.decode(PreAuthCheckResponse.self, from: postFailData) {
                 let updatedLockSec = postFail.login_lock_time?.intValue ?? 0
                 let rem = postFail.psw_fail_num_str?.trimmed ?? ""
                 if updatedLockSec > 0 || rem == "0" {
@@ -954,14 +1116,20 @@ public actor RouterClient {
         ip: String,
         pairs: [(String, String)],
         allowUnverifiedWrites: Bool = false,
-        tolerateDisconnectReset: Bool = false
+        tolerateDisconnectReset: Bool = false,
+        preAuth: (waVersion: String, crVersion: String)? = nil
     ) async throws {
-        let (wa, cr) = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        let (wa, cr): (String, String)
+        if let preAuth {
+            (wa, cr) = preAuth
+        } else {
+            (wa, cr) = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        }
         guard !wa.isEmpty else {
             throw RouterClientError.missingNonce
         }
         let rdData = try await sendGet(ip: ip, query: "isTest=false&cmd=RD", isWriteContext: true)
-        guard let rdResp = try? JSONDecoder().decode(NonceResponse.self, from: rdData),
+        guard let rdResp = try? jsonDecoder.decode(NonceResponse.self, from: rdData),
               let rd = rdResp.RD?.trimmed, !rd.isEmpty else {
             throw RouterClientError.missingNonce
         }
@@ -970,18 +1138,17 @@ public actor RouterClient {
         var signedPairs = pairs
         signedPairs.append(("AD", ad))
 
-        let postReq = try makePostRequest(ip: ip, pairs: signedPairs)
-        do {
-            // Never auto-retry non-idempotent POSTs
-            let (respData, _) = try await transport.send(postReq, isWrite: true)
-            let parsed = try? JSONDecoder().decode(NonceResponse.self, from: respData)
-            let result = parsed?.result?.trimmed.lowercased() ?? ""
-            if result != "success" && result != "0" && result != "true" {
-                throw RouterClientError.writeRejected("设备拒绝了该操作 (\(result.isEmpty ? "unknown" : result))")
-            }
-        } catch let urlErr as URLError where tolerateDisconnectReset && (urlErr.code == .networkConnectionLost || urlErr.code == .timedOut) {
-            // First-time `AclMode: "0" -> "2"` reloads hostapd and briefly resets the Wi-Fi TCP socket
+        guard let (respData, _) = try await sendPost(
+            ip: ip,
+            pairs: signedPairs,
+            tolerateDisconnectReset: tolerateDisconnectReset
+        ) else {
             return
+        }
+        let parsed = try? jsonDecoder.decode(NonceResponse.self, from: respData)
+        let result = parsed?.result?.trimmed.lowercased() ?? ""
+        if result != "success" && result != "0" && result != "true" {
+            throw RouterClientError.writeRejected("设备拒绝了该操作 (\(result.isEmpty ? "unknown" : result))")
         }
     }
 
@@ -1031,9 +1198,16 @@ public actor RouterClient {
             throw RouterClientError.selfBlockForbidden
         }
 
+        // On session-authenticated read models (F40 RedCap), ensure valid `zsidn` session before pre-reading ACL;
+        // unauthenticated T760 models keep 0-LOGIN ACL pre-check unchanged.
+        var preAuth: (waVersion: String, crVersion: String)?
+        if cachedProfileByIP[ip]?.requiresAuthForRead == true {
+            preAuth = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        }
+
         // Pre-fetch fresh ACL right before write inside serial actor; abort if response omitted fields or mode is unrecognized
         let aclData = try await sendGet(ip: ip, query: "isTest=false&cmd=queryDeviceAccessControlList", isWriteContext: true)
-        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData),
+        guard let acl = try? jsonDecoder.decode(TelemetryParser.AclWireResponse.self, from: aclData),
               acl.hasCompleteFields,
               ["0", "1", "2"].contains(acl.aclMode) else {
             throw RouterClientError.networkFailure("无法读取完整的访问控制列表，已中止修改")
@@ -1070,7 +1244,8 @@ public actor RouterClient {
                 ("BlackNameList", newNameStr)
             ],
             allowUnverifiedWrites: allowUnverifiedWrites,
-            tolerateDisconnectReset: switchingFromOff
+            tolerateDisconnectReset: switchingFromOff,
+            preAuth: preAuth
         )
     }
 
@@ -1082,8 +1257,12 @@ public actor RouterClient {
         guard let norm = MacAddressHelper.normalize(wireMac) else {
             throw RouterClientError.writeRejected("无效的设备 MAC 地址")
         }
+        var preAuth: (waVersion: String, crVersion: String)?
+        if cachedProfileByIP[ip]?.requiresAuthForRead == true {
+            preAuth = try await ensureAuthenticated(ip: ip, allowUnverifiedWrites: allowUnverifiedWrites)
+        }
         let aclData = try await sendGet(ip: ip, query: "isTest=false&cmd=queryDeviceAccessControlList", isWriteContext: true)
-        guard let acl = try? JSONDecoder().decode(TelemetryParser.AclWireResponse.self, from: aclData),
+        guard let acl = try? jsonDecoder.decode(TelemetryParser.AclWireResponse.self, from: aclData),
               acl.hasCompleteFields,
               ["0", "1", "2"].contains(acl.aclMode) else {
             throw RouterClientError.networkFailure("无法读取完整的访问控制列表，已中止修改")
@@ -1110,7 +1289,8 @@ public actor RouterClient {
                 ("BlackMacList", newMacStr),
                 ("BlackNameList", newNameStr)
             ],
-            allowUnverifiedWrites: allowUnverifiedWrites
+            allowUnverifiedWrites: allowUnverifiedWrites,
+            preAuth: preAuth
         )
     }
 
@@ -1120,12 +1300,16 @@ public actor RouterClient {
         if macs.last?.isEmpty == true { macs.removeLast() }
         let names = nameList.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
 
+        var seen = Set<String>()
         var out: [(String, String)] = []
+        out.reserveCapacity(macs.count)
         for (i, m) in macs.enumerated() {
-            let cleanMac = MacAddressHelper.normalize(m)?.wireLower ?? m.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !cleanMac.isEmpty else { continue }
+            guard let norm = MacAddressHelper.normalize(m), !seen.contains(norm.wireLower) else {
+                continue
+            }
+            seen.insert(norm.wireLower)
             let rawName = i < names.count ? names[i] : ""
-            out.append((cleanMac, DeviceNameValidator.sanitizeForBlacklist(rawName)))
+            out.append((norm.wireLower, DeviceNameValidator.sanitizeForBlacklist(rawName)))
         }
         return out
     }
@@ -1265,7 +1449,7 @@ public actor RouterClient {
         while Date() < deadline {
             try await Task.sleep(nanoseconds: pollSleepNs)
             if let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=sms_cmd_status_info&sms_cmd=\(smsCmd)", isWriteContext: true),
-               let parsed = try? JSONDecoder().decode(SmsCmdStatusWire.self, from: data) {
+               let parsed = try? jsonDecoder.decode(SmsCmdStatusWire.self, from: data) {
                 let status = parsed.sms_cmd_status_result?.trimmed ?? ""
                 if status == "3" {
                     return
@@ -1313,7 +1497,7 @@ public actor RouterClient {
             try await Task.sleep(nanoseconds: pollSleepNs)
             // Tolerate transient socket drops while modem switches
             guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=switch_sim_result", isWriteContext: true),
-                  let wire = try? JSONDecoder().decode(SimSwitchPollWire.self, from: data) else {
+                  let wire = try? jsonDecoder.decode(SimSwitchPollWire.self, from: data) else {
                 continue
             }
             let res = wire.switch_sim_result?.trimmed ?? ""
@@ -1338,7 +1522,7 @@ public actor RouterClient {
         while Date() < modemDeadline {
             try await Task.sleep(nanoseconds: pollSleepNs)
             guard let data = try? await sendGet(ip: ip, query: "isTest=false&cmd=mc_modem_main_state,sim_slot,modem_main_state&multi_data=1", isWriteContext: true),
-                  let wire = try? JSONDecoder().decode(SimSwitchPollWire.self, from: data) else {
+                  let wire = try? jsonDecoder.decode(SimSwitchPollWire.self, from: data) else {
                 consecutiveEmptyHits = 0
                 continue
             }

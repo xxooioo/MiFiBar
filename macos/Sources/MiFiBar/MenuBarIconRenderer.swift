@@ -1,11 +1,24 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 enum MenuBarIconRenderer {
+    private struct CacheKey: Hashable {
+        let bars: Int
+        let isOnline: Bool
+    }
+
+    private static var cachedImages: [CacheKey: NSImage] = [:]
+
     /// Renders an iPhone-style 4-bar stepped monochrome template image for NSStatusBarButton.
+    /// Cached statically across the 6 finite states (offline + online 0...4 bars) to avoid redundant offscreen redraws.
     static func makeStatusBarImage(activeBars: Int, isOnline: Bool) -> NSImage {
+        let clampedBars = isOnline ? max(0, min(4, activeBars)) : 0
+        let key = CacheKey(bars: clampedBars, isOnline: isOnline)
+        if let cached = cachedImages[key] {
+            return cached
+        }
         let size = NSSize(width: 18, height: 14)
-        let clampedBars = max(0, min(4, activeBars))
         let image = NSImage(size: size, flipped: false) { _ in
             let specs: [(x: CGFloat, height: CGFloat)] = [
                 (1.5, 3.5),
@@ -32,6 +45,7 @@ enum MenuBarIconRenderer {
         }
         image.isTemplate = true
         image.accessibilityDescription = isOnline ? "MiFiBar 信号 \(clampedBars) 格" : "MiFiBar 未连接"
+        cachedImages[key] = image
         return image
     }
 }

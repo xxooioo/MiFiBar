@@ -49,20 +49,21 @@ function renderSlotCard(
     <button
       type="button"
       class="magpie-card sim-slot-btn ${isCurrent ? "current" : ""}"
+      data-key="sim-slot:${slot.rawValue}"
       data-action="pick-sim-slot"
       data-card="${slot.rawValue}"
       style="flex:1;min-width:0;text-align:left;padding:10px ${compact ? "8px" : "10px"};cursor:pointer;display:flex;flex-direction:column;gap:4px;${borderStyle}"
     >
       <div style="display:flex;align-items:center;justify-content:space-between;gap:${compact ? "2px" : "4px"};min-height:18px">
-        <span style="font-size:12px;font-weight:600;color:${isCurrent ? "var(--accent)" : "var(--text)"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(slot.shortTitle)}</span>
+        <span class="text-ellipsis" style="font-size:12px;font-weight:600;color:${isCurrent ? "var(--accent)" : "var(--text)"}">${escapeHtml(slot.shortTitle)}</span>
         ${
           isCurrent
             ? `<span style="font-size:10.5px;font-weight:500;padding:1.5px ${compact ? "4.5px" : "6px"};border-radius:4px;background:var(--accent);color:var(--on-accent);flex-shrink:0">当前</span>`
             : ""
         }
       </div>
-      <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(subtitle)}</div>
-      <div class="tabular" style="font-size:11px;color:${usageColor};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(formatSlotTraffic(slot, compact))}</div>
+      <div class="text-ellipsis" style="font-size:11.5px;color:var(--muted)">${escapeHtml(subtitle)}</div>
+      <div class="tabular text-ellipsis" style="font-size:11px;color:${usageColor}">${escapeHtml(formatSlotTraffic(slot, compact))}</div>
     </button>
   `;
 }
@@ -106,7 +107,7 @@ export function renderSimSwitchView(
   let bottomBoxHtml: string;
   if (switchingSlot) {
     bottomBoxHtml = `
-      <div class="magpie-card" style="padding:12px;background:var(--accent-soft);border-color:var(--accent-border);display:flex;align-items:center;gap:10px">
+      <div class="magpie-card" data-key="sim-bottom-switching" style="padding:12px;background:var(--accent-soft);border-color:var(--accent-border);display:flex;align-items:center;gap:10px">
         <span class="spinner-sm"></span>
         <div>
           <div style="font-size:12px;font-weight:600;color:var(--text)">正在切换至 ${escapeHtml(switchingSlot.shortTitle)}…</div>
@@ -116,7 +117,7 @@ export function renderSimSwitchView(
     `;
   } else if (pendingSlot && pendingSlot.rawValue !== snap?.activeSim) {
     bottomBoxHtml = `
-      <div class="magpie-card" style="padding:12px;display:flex;flex-direction:column;gap:8px;background:linear-gradient(var(--orange-soft),var(--orange-soft)),var(--card);border-color:var(--orange-border)">
+      <div class="magpie-card" data-key="sim-bottom-confirm" style="padding:12px;display:flex;flex-direction:column;gap:8px;background:linear-gradient(var(--orange-soft),var(--orange-soft)),var(--card);border-color:var(--orange-border)">
         <div style="font-size:12px;font-weight:600;color:var(--text)">确认切换至 ${escapeHtml(pendingSlot.fullTitle)}？</div>
         <div style="font-size:11.5px;color:var(--muted);line-height:1.45">切换将中断当前网络连接约 15～30 秒，完成后自动重连。</div>
         <div style="display:flex;justify-content:flex-end;gap:8px">
@@ -135,7 +136,7 @@ export function renderSimSwitchView(
   } else {
     const isConnected = Boolean(snap?.isConnected);
     bottomBoxHtml = `
-      <div class="magpie-card" style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <div class="magpie-card row-between" data-key="sim-bottom-idle" style="padding:10px 14px">
         <span style="font-size:12px;color:var(--muted)">当前联网状态</span>
         <span style="font-size:12px;font-weight:500;color:${isConnected ? "var(--green)" : "var(--muted)"}">${escapeHtml(snap?.pppStatusText || "未连接")}</span>
       </div>
@@ -146,7 +147,7 @@ export function renderSimSwitchView(
     <div class="scroll-stack">
       ${
         physicalSlots.length > 0
-          ? `<section style="display:flex;flex-direction:column;gap:6px">
+          ? `<section data-key="sim-physical" style="display:flex;flex-direction:column;gap:6px">
                <div style="font-size:11.5px;font-weight:500;color:var(--muted)">${primaryTitle}</div>
                <div style="display:flex;gap:8px">
                  ${physicalSlots.map((s) => renderSlotCard(s, state, ui, false)).join("")}
@@ -157,7 +158,7 @@ export function renderSimSwitchView(
 
       ${
         esimSlots.length > 0
-          ? `<section style="display:flex;flex-direction:column;gap:6px">
+          ? `<section data-key="sim-esim" style="display:flex;flex-direction:column;gap:6px">
                <div style="font-size:11.5px;font-weight:500;color:var(--muted)">${esimSlots.length >= 3 ? "内置官方三网 eSIM" : "内置官方流量 eSIM"}</div>
                <div style="display:flex;gap:8px">
                  ${esimSlots.map((s) => renderSlotCard(s, state, ui, esimSlots.length >= 3)).join("")}
@@ -168,7 +169,7 @@ export function renderSimSwitchView(
 
       ${
         showSmartSwitchHint
-          ? `<div style="display:flex;align-items:flex-start;gap:6px;padding:6px 10px;border-radius:9px;background:var(--accent-soft);font-size:11px;color:var(--muted)">
+          ? `<div data-key="sim-smart-hint" style="display:flex;align-items:flex-start;gap:6px;padding:6px 10px;border-radius:9px;background:var(--accent-soft);font-size:11px;color:var(--muted)">
                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" style="color:var(--accent);flex-shrink:0;margin-top:1.5px" aria-hidden="true">
                  <path d="M13.2 5.5A5.5 5.5 0 0 0 3.3 4.8M2.8 2.6V5.2H5.4M2.8 10.5A5.5 5.5 0 0 0 12.7 11.2M13.2 13.4V10.8H10.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
                </svg>

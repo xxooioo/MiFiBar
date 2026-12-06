@@ -164,11 +164,28 @@ public protocol UpdateFeedSource: Sendable {
         using transport: UpdaterHTTPTransport,
         includePrerelease: Bool
     ) async throws -> AvailableRelease
+    func fetchRelease(
+        matchingVersion version: String,
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease?
 }
 
 extension UpdateFeedSource {
     public func fetchLatestRelease(using transport: UpdaterHTTPTransport) async throws -> AvailableRelease {
         try await fetchLatestRelease(using: transport, includePrerelease: false)
+    }
+
+    public func fetchRelease(
+        matchingVersion version: String,
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease? {
+        let candidate = try await fetchLatestRelease(
+            using: transport,
+            includePrerelease: includePrerelease
+        )
+        return candidate.version == version ? candidate : nil
     }
 }
 
@@ -224,8 +241,8 @@ public struct GitHubReleaseSource: UpdateFeedSource {
 
             for wire in list {
                 guard wire.draft != true,
-                      Self.isStandardVersionTag(wire.tag_name),
-                      let semver = SemanticVersion(wire.tag_name) else {
+                      let normalizedTag = Self.normalizeMacVersionTag(wire.tag_name),
+                      let semver = SemanticVersion(normalizedTag) else {
                     continue
                 }
                 do {
@@ -261,11 +278,54 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         guard let wire = try? JSONDecoder().decode(WireRelease.self, from: data),
               wire.draft != true,
               wire.prerelease != true,
-              let semver = SemanticVersion(wire.tag_name) else {
+              let normalizedTag = Self.normalizeMacVersionTag(wire.tag_name),
+              let semver = SemanticVersion(normalizedTag) else {
             throw AppUpdateError.invalidReleasePayload
         }
 
         return try Self.makeAvailableRelease(from: wire, semver: semver, isPrerelease: false)
+    }
+
+    public func fetchRelease(
+        matchingVersion version: String,
+        using transport: UpdaterHTTPTransport,
+        includePrerelease: Bool
+    ) async throws -> AvailableRelease? {
+        guard let targetSemver = SemanticVersion(version) else { return nil }
+        if let latest = try? await fetchLatestRelease(using: transport, includePrerelease: includePrerelease),
+           let latestVer = SemanticVersion(latest.version),
+           latestVer == targetSemver,
+           latest.isPrerelease == includePrerelease || includePrerelease {
+            return latest
+        }
+
+        // Single-platform macOS stable hotfixes (`mac-vX.Y.Z`) are published with `--latest=false`,
+        // so scan `/releases?per_page=10` when `/releases/latest` does not match `version`.
+        let (data, response) = try await transport.getData(
+            from: releasesListURL,
+            accept: "application/vnd.github+json"
+        )
+        guard (200...299).contains(response.statusCode),
+              let list = try? JSONDecoder().decode([WireRelease].self, from: data) else {
+            return nil
+        }
+
+        var matched: AvailableRelease?
+        for wire in list {
+            let wireIsPre = (wire.prerelease == true)
+            guard wire.draft != true,
+                  wireIsPre == includePrerelease,
+                  let normalizedTag = Self.normalizeMacVersionTag(wire.tag_name),
+                  let semver = SemanticVersion(normalizedTag),
+                  semver == targetSemver else {
+                continue
+            }
+            if let candidate = try? Self.makeAvailableRelease(from: wire, semver: semver, isPrerelease: wireIsPre) {
+                matched = candidate
+                break
+            }
+        }
+        return matched
     }
 
     private static func makeAvailableRelease(
@@ -291,8 +351,20 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         }
 
         let shaAsset = wire.assets.first(where: { $0.name == "\(zipAsset.name).sha256" })
-            ?? wire.assets.first(where: { $0.name.hasSuffix(".zip.sha256") })
-            ?? wire.assets.first(where: { $0.name.hasSuffix(".sha256") && !$0.name.hasSuffix(".dmg.sha256") })
+            ?? wire.assets.first(where: {
+                let lower = $0.name.lowercased()
+                return lower.hasSuffix(".zip.sha256")
+                    && !lower.contains("windows")
+                    && !lower.contains("-win")
+            })
+            ?? wire.assets.first(where: {
+                let lower = $0.name.lowercased()
+                return lower.hasSuffix(".sha256")
+                    && !lower.hasSuffix(".dmg.sha256")
+                    && !lower.hasSuffix(".exe.sha256")
+                    && !lower.contains("windows")
+                    && !lower.contains("-win")
+            })
         let shaAssetURL = shaAsset.flatMap { URL(string: $0.browser_download_url) }
 
         let inlineSha = extractInlineSHA256(from: zipAsset.digest)
@@ -311,18 +383,36 @@ public struct GitHubReleaseSource: UpdateFeedSource {
         )
     }
 
-    static func isStandardVersionTag(_ rawTag: String) -> Bool {
+    /// Accepts dual-platform `vX.Y.Z` and macOS-only `mac-vX.Y.Z` tags while strictly rejecting `win-v*` tags.
+    static func normalizeMacVersionTag(_ rawTag: String) -> String? {
         let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("v") || trimmed.hasPrefix("V") else {
-            return false
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("win-") {
+            return nil
         }
-        let body = trimmed.dropFirst()
+        let versionPart: String
+        if lower.hasPrefix("mac-") {
+            versionPart = String(trimmed.dropFirst(4))
+        } else {
+            versionPart = trimmed
+        }
+        guard versionPart.hasPrefix("v") || versionPart.hasPrefix("V") else {
+            return nil
+        }
+        let body = versionPart.dropFirst()
         guard !body.contains("-"), !body.contains("+") else {
-            return false
+            return nil
         }
         let parts = body.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return false }
-        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) && Int($0) != nil }
+        guard parts.count == 3,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) && Int($0) != nil }) else {
+            return nil
+        }
+        return versionPart
+    }
+
+    static func isStandardVersionTag(_ rawTag: String) -> Bool {
+        normalizeMacVersionTag(rawTag) != nil
     }
 
     static func extractInlineSHA256(from rawDigest: String?) -> String? {
@@ -397,25 +487,33 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
             return try await fetchManifest(from: manifestURL, using: transport, allowPrerelease: includePrerelease)
         }
 
-        var previewCandidate: AvailableRelease?
-        var previewError: Error?
-        do {
-            previewCandidate = try await fetchManifest(from: previewURL, using: transport, allowPrerelease: true)
-        } catch is CancellationError {
+        async let previewOutcome: Result<AvailableRelease, Error> = {
+            do {
+                return .success(try await fetchManifest(from: previewURL, using: transport, allowPrerelease: true))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let stableOutcome: Result<AvailableRelease, Error> = {
+            do {
+                return .success(try await fetchManifest(from: manifestURL, using: transport, allowPrerelease: true))
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let (pRes, sRes) = await (previewOutcome, stableOutcome)
+        if case .failure(let err) = pRes, err is CancellationError {
             throw CancellationError()
-        } catch {
-            previewError = error
+        }
+        if case .failure(let err) = sRes, err is CancellationError {
+            throw CancellationError()
         }
 
-        var stableCandidate: AvailableRelease?
-        var stableError: Error?
-        do {
-            stableCandidate = try await fetchManifest(from: manifestURL, using: transport, allowPrerelease: true)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            stableError = error
-        }
+        let previewCandidate = try? pRes.get()
+        let stableCandidate = try? sRes.get()
+        let previewError: Error? = { if case .failure(let e) = pRes { return e }; return nil }()
+        let stableError: Error? = { if case .failure(let e) = sRes { return e }; return nil }()
 
         if let preview = previewCandidate, let stable = stableCandidate,
            let previewVer = SemanticVersion(preview.version),
@@ -444,7 +542,8 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
             throw AppUpdateError.networkFailed("\(name) 检查更新失败（HTTP \(response.statusCode)）")
         }
         guard let payload = try? JSONDecoder().decode(ManifestPayload.self, from: data),
-              let semver = SemanticVersion(payload.tag_name),
+              let normalizedTag = GitHubReleaseSource.normalizeMacVersionTag(payload.tag_name),
+              let semver = SemanticVersion(normalizedTag),
               let pageURL = URL(string: payload.html_url),
               let zipURL = URL(string: payload.zip_url),
               let shaHex = GitHubReleaseSource.parseFirstSHA256Token(in: payload.sha256) else {
@@ -473,7 +572,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.1.1") {
+    public init(appVersion: String = "1.1.2") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -540,8 +639,7 @@ public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
                 delegate.start(task: task, session: session, continuation: continuation)
             }
         } onCancel: {
-            task.cancel()
-            session.invalidateAndCancel()
+            delegate.cancel(task: task, session: session)
         }
     }
 }
@@ -554,6 +652,9 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
     private var completedResult: Result<HTTPURLResponse, Error>?
     private var session: URLSession?
     private var moveError: Error?
+    private var isCancelled: Bool = false
+    private var lastReportedRatio: Double = -1.0
+    private var lastReportedTime: CFTimeInterval = 0
 
     init(destinationURL: URL, onProgress: @escaping @Sendable (Double) -> Void) {
         self.destinationURL = destinationURL
@@ -566,6 +667,14 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         continuation: CheckedContinuation<HTTPURLResponse, Error>
     ) {
         lock.lock()
+        if isCancelled {
+            completedResult = nil
+            lock.unlock()
+            task.cancel()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
         if let earlyResult = completedResult {
             completedResult = nil
             lock.unlock()
@@ -579,6 +688,23 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         task.resume()
     }
 
+    func cancel(task: URLSessionDownloadTask, session: URLSession) {
+        lock.lock()
+        isCancelled = true
+        let cont = continuation
+        continuation = nil
+        let sess = self.session ?? session
+        self.session = nil
+        if cont == nil && completedResult == nil {
+            completedResult = .failure(CancellationError())
+        }
+        lock.unlock()
+
+        task.cancel()
+        sess.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -588,7 +714,19 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
         let ratio = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
-        onProgress(ratio)
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldReport: Bool = lock.withLock {
+            guard !isCancelled else { return false }
+            if ratio >= 1.0 || lastReportedRatio < 0 || abs(ratio - lastReportedRatio) >= 0.01 || (now - lastReportedTime) >= 0.05 {
+                lastReportedRatio = ratio
+                lastReportedTime = now
+                return true
+            }
+            return false
+        }
+        if shouldReport {
+            onProgress(ratio)
+        }
     }
 
     func urlSession(
@@ -731,7 +869,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.1.1") {
+    public init(fallbackVersion: String = "1.1.2") {
         self.fallbackVersion = fallbackVersion
     }
 
@@ -904,6 +1042,7 @@ public final class AppUpdater {
     /// Downloads, verifies SHA-256 + bundle signature, spawns the atomic swap helper, and terminates current app.
     public func downloadVerifyAndInstall(
         release: AvailableRelease,
+        canProceedBeforeTerminate: (@MainActor () -> Bool)? = nil,
         onStageChange: @escaping @MainActor (AppUpdateState) -> Void
     ) async throws {
         guard environment.canUpdateInPlace else {
@@ -930,6 +1069,7 @@ public final class AppUpdater {
         // 2. Download `.zip` trying primary URLs first, then lazy backup feed sources if configured
         let zipPath = stagingDir.appendingPathComponent("update.zip")
         var downloadFinished = false
+        defer { downloadFinished = true }
         onStageChange(.downloading(release, progress: 0.0))
         try await downloadZipWithFallback(for: release, to: zipPath) { ratio in
             Task { @MainActor in
@@ -976,6 +1116,9 @@ public final class AppUpdater {
         }.value
 
         try Task.checkCancellation()
+        if let canProceedBeforeTerminate, !canProceedBeforeTerminate() {
+            throw AppUpdateError.writeOperationInProgress
+        }
         onStageChange(.installing(release))
 
         // 4. Spawn detached swap process and terminate current app
@@ -1037,11 +1180,11 @@ public final class AppUpdater {
                     queriedBackupSources = true
                     for source in sources.dropFirst() {
                         try Task.checkCancellation()
-                        if let mirror = try? await source.fetchLatestRelease(
+                        if let mirror = try? await source.fetchRelease(
+                            matchingVersion: release.version,
                             using: transport,
                             includePrerelease: release.isPrerelease
-                        ),
-                           mirror.version == release.version {
+                        ) {
                             for extraURL in mirror.zipDownloadURLs where !candidateURLs.contains(extraURL) {
                                 candidateURLs.append(extraURL)
                             }
