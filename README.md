@@ -82,3 +82,7 @@ cd windows && npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
 本项目为个人独立开发的非官方开源工具，与中兴通讯（ZTE）无任何关联或背书关系。项目所有网络通信仅发生在你的电脑与局域网随身 Wi-Fi 网关之间（除非你在设置页手动点击检查更新或开启自动检查更新），不包含任何联网统计、遥测或第三方服务调用。
 
 基于 [MIT License](LICENSE) 协议开源。
+
+## 社区致谢
+
+本项目认可并支持 [LINUX DO](https://linux.do/) 社区的开源分享精神，感谢社区为开发者提供技术交流与开源项目展示平台。
