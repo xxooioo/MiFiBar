@@ -1,0 +1,2414 @@
+use crate::crypto_validate::{CivilTimeZone, OtpExtractor, ZteDateFormatter};
+use crate::models::{
+    BlockedDevice, ConnectedDevice, FlexibleScalar, MacAddressHelper, OverviewSnapshot,
+    SignalGrade, SimCardOption, SimSlotScheme, SmsItem, SmsTag, ThermalLevel, WriteSupportTier,
+    ZteDeviceFamily, ZteDeviceProfile,
+};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOverviewResult {
+    pub snapshot: OverviewSnapshot,
+    pub modem_main_state: String,
+    pub sim_iccid: String,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    pub monthly_time_seconds: Option<u64>,
+    pub user_ip_addr: String,
+    pub raw_stations: Vec<RawStationEntry>,
+    pub radio_cell_identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RawStationEntry {
+    pub mac_addr: Option<FlexibleScalar>,
+    pub hostname: Option<FlexibleScalar>,
+    pub ip_addr: Option<FlexibleScalar>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    InvalidJson,
+    ModelMismatch { found: String },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson => write!(f, "无法解析设备响应数据"),
+            Self::ModelMismatch { found } => {
+                if found.is_empty() {
+                    write!(f, "未能识别到受支持的中兴随身 Wi-Fi")
+                } else {
+                    write!(f, "目标网关型号不受支持 ({found})")
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclWireResponse {
+    pub acl_mode: String,
+    pub white_mac_list: String,
+    pub white_name_list: String,
+    pub black_mac_list: String,
+    pub black_name_list: String,
+    pub has_complete_fields: bool,
+}
+
+impl Default for AclWireResponse {
+    fn default() -> Self {
+        Self {
+            acl_mode: "0".to_string(),
+            white_mac_list: String::new(),
+            white_name_list: String::new(),
+            black_mac_list: String::new(),
+            black_name_list: String::new(),
+            has_complete_fields: false,
+        }
+    }
+}
+
+impl AclWireResponse {
+    pub fn from_json_slice(data: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "AclMode")]
+            acl_mode: Option<FlexibleScalar>,
+            #[serde(rename = "WhiteMacList")]
+            white_mac_list: Option<FlexibleScalar>,
+            #[serde(rename = "WhiteNameList")]
+            white_name_list: Option<FlexibleScalar>,
+            #[serde(rename = "BlackMacList")]
+            black_mac_list: Option<FlexibleScalar>,
+            #[serde(rename = "BlackNameList")]
+            black_name_list: Option<FlexibleScalar>,
+        }
+
+        let w: Wire = serde_json::from_slice(data).ok()?;
+        let fields = [
+            &w.acl_mode,
+            &w.white_mac_list,
+            &w.white_name_list,
+            &w.black_mac_list,
+            &w.black_name_list,
+        ];
+        let has_complete = fields.iter().all(|f| matches!(f, Some(s) if !s.is_null));
+        Some(Self {
+            acl_mode: w
+                .acl_mode
+                .map(|s| s.trimmed().to_string())
+                .unwrap_or_default(),
+            white_mac_list: w
+                .white_mac_list
+                .map(|s| s.string_value)
+                .unwrap_or_default(),
+            white_name_list: w
+                .white_name_list
+                .map(|s| s.string_value)
+                .unwrap_or_default(),
+            black_mac_list: w
+                .black_mac_list
+                .map(|s| s.string_value)
+                .unwrap_or_default(),
+            black_name_list: w
+                .black_name_list
+                .map(|s| s.string_value)
+                .unwrap_or_default(),
+            has_complete_fields: has_complete,
+        })
+    }
+}
+
+struct OverviewWirePayload {
+    station_list: Option<Vec<RawStationEntry>>,
+    lan_station_list: Option<Vec<RawStationEntry>>,
+    network_information: Option<HashMap<String, FlexibleScalar>>,
+    scalars: HashMap<String, FlexibleScalar>,
+}
+
+impl OverviewWirePayload {
+    fn from_slice(data: &[u8]) -> Result<Self, ParseError> {
+        let root: Value = serde_json::from_slice(data).map_err(|_| ParseError::InvalidJson)?;
+        let Value::Object(map) = root else {
+            return Err(ParseError::InvalidJson);
+        };
+
+        let mut station_list = None;
+        let mut lan_station_list = None;
+        let mut network_information = None;
+        let mut scalars = HashMap::with_capacity(map.len());
+
+        for (k, v) in map {
+            match k.as_str() {
+                "station_list" => {
+                    station_list = serde_json::from_value::<Vec<RawStationEntry>>(v).ok();
+                }
+                "lan_station_list" => {
+                    lan_station_list = serde_json::from_value::<Vec<RawStationEntry>>(v).ok();
+                }
+                "network_information" => {
+                    if v.is_object() {
+                        network_information =
+                            serde_json::from_value::<HashMap<String, FlexibleScalar>>(v).ok();
+                    } else if let Ok(sc) = serde_json::from_value::<FlexibleScalar>(v) {
+                        scalars.insert(k, sc);
+                    }
+                }
+                _ => {
+                    if let Ok(sc) = serde_json::from_value::<FlexibleScalar>(v) {
+                        scalars.insert(k, sc);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            station_list,
+            lan_station_list,
+            network_information,
+            scalars,
+        })
+    }
+
+    fn scalar(&self, key: &str) -> Option<&FlexibleScalar> {
+        if let Some(v) = self.scalars.get(key) {
+            if !v.trimmed().is_empty() {
+                return Some(v);
+            }
+        }
+        self.network_information
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .or_else(|| self.scalars.get(key))
+    }
+
+    fn string(&self, key: &str) -> &str {
+        self.scalar(key).map(|s| s.trimmed()).unwrap_or("")
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        self.scalars.contains_key(key)
+            || self
+                .network_information
+                .as_ref()
+                .is_some_and(|m| m.contains_key(key))
+    }
+
+    fn merged_stations(&self) -> Vec<RawStationEntry> {
+        let primary = self.station_list.clone().unwrap_or_default();
+        let secondary = self.lan_station_list.clone().unwrap_or_default();
+        if secondary.is_empty() {
+            return primary;
+        }
+        let mut seen_macs = HashSet::new();
+        let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+        for entry in primary.into_iter().chain(secondary) {
+            let raw_mac = entry
+                .mac_addr
+                .as_ref()
+                .map(|s| s.trimmed())
+                .unwrap_or("");
+            if let Some(norm) = MacAddressHelper::normalize(raw_mac) {
+                if !seen_macs.insert(norm.wire_lower) {
+                    continue;
+                }
+            }
+            merged.push(entry);
+        }
+        merged
+    }
+}
+
+struct ParsedRadioMetrics {
+    badge: String,
+    is_no_service: bool,
+    primary_band: Option<String>,
+    band_summary: String,
+    qci_label: Option<String>,
+    qci_summary: String,
+    compact_modulation_text: Option<String>,
+    modulation_summary: String,
+    pci_text: String,
+    rsrp: Option<f64>,
+    rsrp_grade: Option<SignalGrade>,
+    sinr: Option<f64>,
+    sinr_grade: Option<SignalGrade>,
+    rsrq: Option<f64>,
+    rsrq_grade: Option<SignalGrade>,
+    cell_identity: Option<String>,
+}
+
+pub struct TelemetryParser;
+
+impl TelemetryParser {
+    /// Original 37-field `MU3356` fast-path command list (`641` bytes) — kept byte-for-byte identical for 1-RTT zero regression.
+    pub const OVERVIEW_CMD_LIST: &'static str = "network_information,Lte_ca_status,Nr_ca_status,qci_4g,qci_5g,ul_qam_4g,dl_qam_4g,ul_qam_5g,dl_qam_5g,network_type,ppp_status,network_signalbar,network_provider_fullname,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,sim_slot,sim_iccid,mc_modem_main_state,sms_unread_num,cpu_temperature,dl_ambr,ul_ambr,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,wa_inner_version,cr_version,hardware_version,model_name,dual_sim_smart_switch,dual_sim_support,is_support_psim,is_support_esim_cm,is_support_esim_ct,is_support_esim_cu,user_ip_addr,station_list";
+
+    pub const F50_PRO_OVERVIEW_CMD_LIST: &'static str = Self::OVERVIEW_CMD_LIST;
+
+    /// Compact 17-field capability probe (`<= 280` bytes) for ambiguous non-`MU3356` ZTE models.
+    pub const PROBE_CMD_LIST: &'static str = "model_name,device_market_name,wa_inner_version,cr_version,hardware_version,imei,network_type,ppp_status,mc_modem_main_state,modem_main_state,sim_slot,dual_sim_support,is_support_psim,is_support_esim_cm,is_support_esim_ct,is_support_esim_cu,battery_exist";
+
+    /// Generic T760 multi-model command list (`38` fields, `609` bytes <= GoAhead 1KB limit).
+    /// NEVER request top-level `nr_rsrp`, `nr_rsrq`, or `Nr_snr` here.
+    pub const T760_GENERIC_CMD_LIST: &'static str = "network_information,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,wan_active_band,Lte_ca_status,Nr_ca_status,network_type,ppp_status,network_signalbar,network_provider_fullname,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,realtime_rx_thrpt,realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,monthly_rx_bytes,monthly_tx_bytes,monthly_time,sim_slot,sim_iccid,mc_modem_main_state,modem_main_state,sms_unread_num,cpu_temperature,cpu_temp,battery_exist,battery_charging,battery_value,battery_vol_percent,wa_inner_version,cr_version,model_name,user_ip_addr,station_list,lan_station_list";
+
+    /// ASR1903 5G RedCap (`F40` / `MU3650` / `U25S`) command list (`38` fields, `584` bytes).
+    pub const F40_REDCAP_CMD_LIST: &'static str = "model_name,device_market_name,wa_inner_version,cr_version,dual_sim_support,imei,network_information,network_type,ppp_status,network_signalbar,network_provider_fullname,wan_active_band,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,lte_rsrp,lte_rsrq,lte_snr,flux_realtime_rx_thrpt,flux_realtime_tx_thrpt,realtime_rx_thrpt,realtime_tx_thrpt,flux_monthly_rx_bytes,flux_monthly_tx_bytes,flux_monthly_time,monthly_rx_bytes,monthly_tx_bytes,monthly_time,sim_slot,sim_iccid,mc_modem_main_state,modem_main_state,sms_unread_num,cpu_temperature,battery_exist,battery_charging,battery_value,station_list";
+
+    const FOREIGN_VENDOR_SUBSTRINGS: [&'static str; 24] = [
+        "TP-LINK", "TPLINK", "ASUS", "NETGEAR", "HUAWEI", "HONOR", "XIAOMI", "REDMI",
+        "MERCURY", "TENDA", "OPENWRT", "LEDE", "MIKROTIK", "UBNT", "UBIQUITI", "CISCO",
+        "LINKSYS", "DLINK", "D-LINK", "H3C", "RUIJIE", "ARUBA", "PHICOMM", "SYNOLOGY",
+    ];
+
+    const FOREIGN_MODEL_PREFIXES: [&'static str; 7] = [
+        "AX", "AC", "RT-", "TL-", "DIR-", "WNDR", "GL-",
+    ];
+
+    fn is_explicit_foreign_router_model(upper_model: &str) -> bool {
+        if upper_model.is_empty() {
+            return false;
+        }
+        Self::FOREIGN_VENDOR_SUBSTRINGS
+            .iter()
+            .any(|sub| upper_model.contains(sub))
+            || Self::FOREIGN_MODEL_PREFIXES
+                .iter()
+                .any(|pfx| upper_model.starts_with(pfx))
+    }
+
+    pub fn has_unauthenticated_zte_hint(data: &[u8]) -> bool {
+        let Ok(wire) = OverviewWirePayload::from_slice(data) else {
+            return false;
+        };
+        !wire.string("wa_inner_version").is_empty() || !wire.string("cr_version").is_empty()
+    }
+
+    pub fn identify_profile(
+        data: &[u8],
+        allow_auth_subset: bool,
+        fallback_profile: Option<&ZteDeviceProfile>,
+    ) -> Result<ZteDeviceProfile, ParseError> {
+        let wire = OverviewWirePayload::from_slice(data)?;
+        Self::identify_profile_from_wire(&wire, allow_auth_subset, fallback_profile)
+    }
+
+    fn identify_profile_from_wire(
+        wire: &OverviewWirePayload,
+        allow_auth_subset: bool,
+        fallback_profile: Option<&ZteDeviceProfile>,
+    ) -> Result<ZteDeviceProfile, ParseError> {
+        let model_name = wire.string("model_name");
+        let upper_model = model_name.to_uppercase();
+        let market_name = wire.string("device_market_name");
+        let upper_market = market_name.to_uppercase();
+        let wa_version = wire.string("wa_inner_version");
+        let upper_wa = wa_version.to_uppercase();
+        let cr_version = wire.string("cr_version");
+        let upper_cr = cr_version.to_uppercase();
+        let imei = wire.string("imei");
+
+        // Step 0: MU3356 fast-path absolute priority
+        if model_name == "MU3356" {
+            let cards = Self::resolve_supported_cards(
+                wire,
+                ZteDeviceFamily::F50Pro,
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                fallback_profile.and_then(|p| p.default_supported_cards.as_deref()),
+            );
+            return Ok(ZteDeviceProfile::new(
+                ZteDeviceFamily::F50Pro,
+                "F50 Pro",
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                WriteSupportTier::Verified,
+                false,
+                Some(cards),
+                Some("MU3356".to_string()),
+            ));
+        }
+
+        // Step 1: Reject explicit foreign routers & contradictory spoofed model names
+        if Self::is_explicit_foreign_router_model(&upper_model) {
+            return Err(ParseError::ModelMismatch {
+                found: model_name.to_string(),
+            });
+        }
+        if !upper_model.is_empty()
+            && (upper_wa.contains("F50PRO") || upper_cr.contains("MU3356"))
+            && upper_model != "MU3356"
+            && upper_model != "MU3353"
+            && !upper_model.contains("F50")
+        {
+            return Err(ParseError::ModelMismatch {
+                found: model_name.to_string(),
+            });
+        }
+
+        // Step 2: Match 7 verified ZTE families (longest prefix first: F50Pro > F50, U30Pro > U30)
+        let matched: Option<(ZteDeviceFamily, String, bool)> = if upper_model == "MU3353"
+            || upper_market == "F50 PRO"
+            || upper_market == "F50PRO"
+            || upper_wa.contains("F50PRO")
+            || upper_wa.contains("MU3356")
+            || upper_wa.contains("MU3353")
+            || upper_cr.contains("MU3356")
+            || upper_cr.contains("MU3353")
+        {
+            Some((ZteDeviceFamily::F50Pro, "F50 Pro".to_string(), false))
+        } else if upper_model == "MU5358"
+            || upper_model == "MU5353"
+            || upper_model == "U5353"
+            || upper_market.contains("U30 PRO")
+            || upper_market.contains("U30PRO")
+            || upper_wa.contains("U30PRO")
+            || upper_wa.contains("MU5358")
+            || upper_wa.contains("MU5353")
+            || upper_wa.contains("U5353")
+        {
+            Some((ZteDeviceFamily::U30Pro, "U30 Pro".to_string(), false))
+        } else if upper_model == "MU3351"
+            || upper_market == "V50"
+            || upper_market.contains("ZTE V50")
+            || upper_wa.starts_with("V50")
+            || upper_wa.contains("_V50")
+            || upper_wa.contains("MU3351")
+        {
+            Some((ZteDeviceFamily::V50, "V50".to_string(), false))
+        } else if upper_model == "MU5350"
+            || upper_market == "U30"
+            || upper_market.contains("U30 AIR")
+            || upper_market.contains("U30AIR")
+            || upper_market == "U20"
+            || upper_wa.starts_with("U30")
+            || upper_wa.contains("_U30")
+            || upper_wa.starts_with("U20")
+            || upper_wa.contains("_U20")
+            || upper_wa.contains("MU5350")
+        {
+            let disp = if upper_market.contains("AIR") || upper_wa.contains("AIR") {
+                "U30 Air"
+            } else if upper_market.contains("U20")
+                || upper_wa.starts_with("U20")
+                || upper_wa.contains("_U20")
+            {
+                "U20"
+            } else {
+                "U30"
+            };
+            Some((ZteDeviceFamily::U30, disp.to_string(), false))
+        } else if upper_model == "MU5352"
+            || upper_market == "M3"
+            || market_name.contains("流量大师")
+            || upper_wa.starts_with("MU5352")
+            || upper_wa.contains("_MU5352")
+            || upper_wa.starts_with("M3")
+            || upper_wa.contains("_M3")
+        {
+            Some((ZteDeviceFamily::M3, "M3".to_string(), false))
+        } else if upper_model == "MU3650"
+            || upper_market == "F40"
+            || upper_market == "U25S"
+            || upper_market.contains("F40")
+            || upper_market.contains("U25S")
+            || upper_wa.contains("F40")
+            || upper_wa.contains("MU3650")
+            || upper_wa.contains("U25S")
+        {
+            let disp = if upper_market.contains("U25S") || upper_wa.contains("U25S") {
+                "U25S"
+            } else {
+                "F40"
+            };
+            Some((ZteDeviceFamily::F40RedCap, disp.to_string(), true))
+        } else if upper_model == "MU300"
+            || upper_market == "F50"
+            || upper_wa.starts_with("F50")
+            || upper_wa.contains("_F50")
+            || upper_wa.contains("MU300")
+        {
+            Some((ZteDeviceFamily::F50, "F50".to_string(), false))
+        } else {
+            None
+        };
+
+        if let Some((family, display_name, req_read_auth)) = matched {
+            let fb_scheme = fallback_profile
+                .filter(|p| p.family == family)
+                .map(|p| p.sim_slot_scheme);
+            let fb_cards = fallback_profile
+                .filter(|p| p.family == family)
+                .and_then(|p| p.default_supported_cards.as_deref());
+            let scheme = Self::resolve_sim_slot_scheme(wire, family, fb_scheme);
+            let cards = Self::resolve_supported_cards(wire, family, scheme, fb_cards);
+            let probed = if !model_name.is_empty() {
+                Some(model_name.to_string())
+            } else {
+                fallback_profile.and_then(|p| p.probed_model_name.clone())
+            };
+            return Ok(ZteDeviceProfile::new(
+                family,
+                display_name,
+                scheme,
+                WriteSupportTier::Verified,
+                req_read_auth,
+                Some(cards),
+                probed,
+            ));
+        }
+
+        // Step 3a: Auth subset fallback
+        if allow_auth_subset
+            && model_name.is_empty()
+            && market_name.is_empty()
+            && wa_version.is_empty()
+        {
+            if let Some(fp) = fallback_profile {
+                return Ok(fp.clone());
+            }
+        }
+
+        // Step 3b: Strict /goform/ identity + state fingerprint check (captive portal defense)
+        let has_zte_identity =
+            !wa_version.is_empty() || !model_name.is_empty() || !market_name.is_empty();
+        let has_zte_state = if allow_auth_subset {
+            wire.has_key("loginfo")
+                || wire.has_key("login_lock_time")
+                || wire.has_key("psw_fail_num_str")
+                || fallback_profile.is_some()
+        } else {
+            wire.has_key("ppp_status")
+                || wire.has_key("network_type")
+                || wire.has_key("mc_modem_main_state")
+                || wire.has_key("modem_main_state")
+                || wire.has_key("sim_slot")
+                || !imei.is_empty()
+                || wire.has_key("LD")
+                || wire.has_key("loginfo")
+        };
+
+        if !(has_zte_identity && has_zte_state) {
+            let found = if !model_name.is_empty() {
+                model_name.to_string()
+            } else {
+                market_name.to_string()
+            };
+            return Err(ParseError::ModelMismatch { found });
+        }
+
+        // Step 3c: Preserve verified family discovered via probeCmdList when subsequent t760GenericCmdList omits device_market_name
+        if !allow_auth_subset {
+            if let Some(fp) = fallback_profile {
+                if fp.family != ZteDeviceFamily::GenericZte
+                    && !wire.has_key("device_market_name")
+                    && fp.probed_model_name.as_deref().unwrap_or("") == model_name
+                {
+                    let scheme =
+                        Self::resolve_sim_slot_scheme(wire, fp.family, Some(fp.sim_slot_scheme));
+                    let cards = Self::resolve_supported_cards(
+                        wire,
+                        fp.family,
+                        scheme,
+                        fp.default_supported_cards.as_deref(),
+                    );
+                    let probed = if !model_name.is_empty() {
+                        Some(model_name.to_string())
+                    } else {
+                        fp.probed_model_name.clone()
+                    };
+                    return Ok(ZteDeviceProfile::new(
+                        fp.family,
+                        fp.display_name.clone(),
+                        scheme,
+                        fp.write_support_tier,
+                        fp.requires_auth_for_read,
+                        Some(cards),
+                        probed,
+                    ));
+                }
+            }
+        }
+
+        // Step 4: Generic ZTE fallback (experimental read-only by default)
+        let generic_name = if !market_name.is_empty() {
+            market_name
+        } else if !model_name.is_empty() {
+            model_name
+        } else {
+            wa_version
+        };
+        let fb_scheme = fallback_profile
+            .filter(|p| p.family == ZteDeviceFamily::GenericZte)
+            .map(|p| p.sim_slot_scheme);
+        let fb_cards = fallback_profile
+            .filter(|p| p.family == ZteDeviceFamily::GenericZte)
+            .and_then(|p| p.default_supported_cards.as_deref());
+        let scheme = Self::resolve_sim_slot_scheme(wire, ZteDeviceFamily::GenericZte, fb_scheme);
+        let cards =
+            Self::resolve_supported_cards(wire, ZteDeviceFamily::GenericZte, scheme, fb_cards);
+        let probed = if !model_name.is_empty() {
+            Some(model_name.to_string())
+        } else {
+            fallback_profile.and_then(|p| p.probed_model_name.clone())
+        };
+
+        Ok(ZteDeviceProfile::new(
+            ZteDeviceFamily::GenericZte,
+            generic_name,
+            scheme,
+            WriteSupportTier::UnverifiedReadOnly,
+            false,
+            Some(cards),
+            probed,
+        ))
+    }
+
+    fn resolve_sim_slot_scheme(
+        wire: &OverviewWirePayload,
+        family: ZteDeviceFamily,
+        fallback_scheme: Option<SimSlotScheme>,
+    ) -> SimSlotScheme {
+        let sim_slot = wire.string("sim_slot");
+        let dual_sim = wire.string("dual_sim_support");
+        let has_any_esim = wire.string("is_support_esim_cm") == "1"
+            || wire.string("is_support_esim_ct") == "1"
+            || wire.string("is_support_esim_cu") == "1";
+        let is_live_11_or_12 = sim_slot == "11" || sim_slot == "12";
+        let has_explicit_cap_keys = wire.has_key("dual_sim_support")
+            || wire.has_key("is_support_psim")
+            || wire.has_key("is_support_esim_cm")
+            || wire.has_key("is_support_esim_ct")
+            || wire.has_key("is_support_esim_cu");
+
+        if family == ZteDeviceFamily::V50 {
+            return if sim_slot == "12" {
+                SimSlotScheme::F50ProDualPhysicalAndEsim
+            } else {
+                SimSlotScheme::V50SinglePhysicalAndEsim
+            };
+        }
+        if family == ZteDeviceFamily::F50Pro || is_live_11_or_12 || has_any_esim {
+            return SimSlotScheme::F50ProDualPhysicalAndEsim;
+        }
+        if !has_explicit_cap_keys {
+            if let Some(fb) = fallback_scheme {
+                return fb;
+            }
+        }
+        match family {
+            ZteDeviceFamily::F50Pro => SimSlotScheme::F50ProDualPhysicalAndEsim,
+            ZteDeviceFamily::V50 => SimSlotScheme::V50SinglePhysicalAndEsim,
+            ZteDeviceFamily::F50 => SimSlotScheme::SinglePhysical,
+            ZteDeviceFamily::U30Pro
+            | ZteDeviceFamily::U30
+            | ZteDeviceFamily::M3
+            | ZteDeviceFamily::F40RedCap
+            | ZteDeviceFamily::GenericZte => {
+                if dual_sim == "1" {
+                    SimSlotScheme::DualSlot01
+                } else {
+                    SimSlotScheme::SinglePhysical
+                }
+            }
+        }
+    }
+
+    fn resolve_supported_cards(
+        wire: &OverviewWirePayload,
+        family: ZteDeviceFamily,
+        scheme: SimSlotScheme,
+        fallback_cards: Option<&[SimCardOption]>,
+    ) -> Vec<SimCardOption> {
+        let sim_slot_raw = wire.string("sim_slot");
+        let active_sim = SimCardOption::from_wire_slot(sim_slot_raw, scheme);
+        let psim_flag = wire.string("is_support_psim");
+        let cm_flag = wire.string("is_support_esim_cm");
+        let ct_flag = wire.string("is_support_esim_ct");
+        let cu_flag = wire.string("is_support_esim_cu");
+        let has_explicit_caps = !psim_flag.is_empty()
+            || !cm_flag.is_empty()
+            || !ct_flag.is_empty()
+            || !cu_flag.is_empty();
+
+        match scheme {
+            SimSlotScheme::SinglePhysical => vec![SimCardOption::Sim1],
+            SimSlotScheme::DualSlot01 => vec![SimCardOption::Sim1, SimCardOption::Sim2],
+            SimSlotScheme::V50SinglePhysicalAndEsim => {
+                if !has_explicit_caps {
+                    if let Some(fb) = fallback_cards.filter(|c| !c.is_empty()) {
+                        let mut cards = fb.to_vec();
+                        if let Some(act) = active_sim {
+                            if !cards.contains(&act) {
+                                cards.push(act);
+                            }
+                        }
+                        return cards;
+                    }
+                }
+                let mut cards = Vec::new();
+                if psim_flag != "0" {
+                    cards.push(SimCardOption::Sim1);
+                }
+                if !cm_flag.is_empty() || !ct_flag.is_empty() || !cu_flag.is_empty() {
+                    if cm_flag == "1" {
+                        cards.push(SimCardOption::EsimCM);
+                    }
+                    if ct_flag == "1" {
+                        cards.push(SimCardOption::EsimCT);
+                    }
+                    if cu_flag == "1" {
+                        cards.push(SimCardOption::EsimCU);
+                    }
+                } else {
+                    cards.extend([
+                        SimCardOption::EsimCM,
+                        SimCardOption::EsimCT,
+                        SimCardOption::EsimCU,
+                    ]);
+                }
+                if let Some(act) = active_sim {
+                    if !cards.contains(&act) {
+                        cards.push(act);
+                    }
+                }
+                if cards.is_empty() {
+                    vec![
+                        SimCardOption::Sim1,
+                        SimCardOption::EsimCM,
+                        SimCardOption::EsimCT,
+                        SimCardOption::EsimCU,
+                    ]
+                } else {
+                    cards
+                }
+            }
+            SimSlotScheme::F50ProDualPhysicalAndEsim => {
+                if !has_explicit_caps && family != ZteDeviceFamily::F50Pro {
+                    if let Some(fb) = fallback_cards.filter(|c| !c.is_empty()) {
+                        let mut cards = fb.to_vec();
+                        if let Some(act) = active_sim {
+                            if !cards.contains(&act) {
+                                cards.push(act);
+                            }
+                        }
+                        return cards;
+                    }
+                }
+                let mut cards = Vec::new();
+                if psim_flag.is_empty() || psim_flag == "1" {
+                    cards.push(SimCardOption::Sim1);
+                    cards.push(SimCardOption::Sim2);
+                }
+                if !cm_flag.is_empty() || !ct_flag.is_empty() || !cu_flag.is_empty() {
+                    if cm_flag == "1" {
+                        cards.push(SimCardOption::EsimCM);
+                    }
+                    if ct_flag == "1" {
+                        cards.push(SimCardOption::EsimCT);
+                    }
+                    if cu_flag == "1" {
+                        cards.push(SimCardOption::EsimCU);
+                    }
+                } else if family == ZteDeviceFamily::F50Pro {
+                    cards.push(SimCardOption::EsimCT);
+                    cards.push(SimCardOption::EsimCU);
+                }
+                if let Some(act) = active_sim {
+                    if !cards.contains(&act) {
+                        cards.push(act);
+                    }
+                }
+                if cards.is_empty() {
+                    if family == ZteDeviceFamily::F50Pro {
+                        SimCardOption::default_supported_cards()
+                    } else {
+                        vec![SimCardOption::Sim1, SimCardOption::Sim2]
+                    }
+                } else {
+                    cards
+                }
+            }
+        }
+    }
+
+    pub fn parse_overview(
+        data: &[u8],
+        expected_profile: Option<&ZteDeviceProfile>,
+    ) -> Result<ParsedOverviewResult, ParseError> {
+        let wire = OverviewWirePayload::from_slice(data)?;
+        let model_name = wire.string("model_name");
+
+        // Path A: MU3356 1-RTT zero-regression fast path
+        if model_name == "MU3356" {
+            let sim_slot_raw = wire.string("sim_slot");
+            let active_sim = SimCardOption::from_raw(sim_slot_raw);
+            let carrier_raw = wire.string("network_provider_fullname");
+            let carrier_name = if carrier_raw.is_empty() {
+                "未注册运营商".to_string()
+            } else {
+                carrier_raw.to_string()
+            };
+            let (is_connected, ppp_text) =
+                Self::format_ppp_status(&wire.string("ppp_status").to_lowercase());
+            let radio = Self::parse_radio_metrics(&wire, true);
+            let signal_bars_4 = if radio.is_no_service {
+                0
+            } else {
+                let raw_bars = wire
+                    .scalar("network_signalbar")
+                    .and_then(|s| s.int_value())
+                    .unwrap_or(0);
+                Self::map_signal_bars_to_4(raw_bars)
+            };
+
+            let rx_thrpt = wire
+                .scalar("flux_realtime_rx_thrpt")
+                .and_then(|s| s.double_value())
+                .unwrap_or(0.0);
+            let tx_thrpt = wire
+                .scalar("flux_realtime_tx_thrpt")
+                .and_then(|s| s.double_value())
+                .unwrap_or(0.0);
+            let dl_mbps = (rx_thrpt * 8.0 / 1_000_000.0).max(0.0);
+            let ul_mbps = (tx_thrpt * 8.0 / 1_000_000.0).max(0.0);
+
+            let cpu_temp_c = Self::parse_valid_temperature(wire.string("cpu_temperature"));
+            let thermal_level = Self::classify_thermal(cpu_temp_c);
+
+            let rx_monthly = wire
+                .scalar("flux_monthly_rx_bytes")
+                .and_then(|s| s.uint64_value());
+            let tx_monthly = wire
+                .scalar("flux_monthly_tx_bytes")
+                .and_then(|s| s.uint64_value());
+            let (has_valid_raw_bytes, raw_total_bytes) = match (rx_monthly, tx_monthly) {
+                (Some(rx), Some(tx)) => (true, rx.wrapping_add(tx)),
+                _ => (false, 0),
+            };
+
+            let unread_sms = wire
+                .scalar("sms_unread_num")
+                .and_then(|s| s.int_value())
+                .unwrap_or(0)
+                .max(0) as usize;
+            let is_smart_switch = wire.string("dual_sim_smart_switch") == "1";
+            let supported_cards = Self::resolve_supported_cards(
+                &wire,
+                ZteDeviceFamily::F50Pro,
+                SimSlotScheme::F50ProDualPhysicalAndEsim,
+                None,
+            );
+
+            let radio_cell_identity = radio
+                .cell_identity
+                .map(|cid| format!("{sim_slot_raw}|{}|{cid}", radio.badge));
+
+            let snapshot = OverviewSnapshot {
+                device_title: "MiFiBar".to_string(),
+                network_badge: radio.badge,
+                primary_band: radio.primary_band,
+                is_connected,
+                ppp_status_text: ppp_text,
+                carrier_name,
+                active_sim,
+                signal_bars_4,
+                download_mbps: Some(dl_mbps),
+                upload_mbps: Some(ul_mbps),
+                qci_summary: radio.qci_summary,
+                cpu_temp_c,
+                thermal_level,
+                band_summary: radio.band_summary,
+                qci_label: radio.qci_label,
+                compact_modulation_text: radio.compact_modulation_text,
+                rsrp: radio.rsrp,
+                rsrp_grade: radio.rsrp_grade,
+                sinr: radio.sinr,
+                sinr_grade: radio.sinr_grade,
+                rsrq: radio.rsrq,
+                rsrq_grade: radio.rsrq_grade,
+                modulation_summary: radio.modulation_summary,
+                pci_text: radio.pci_text,
+                device_raw_used_bytes: raw_total_bytes,
+                has_valid_device_raw_bytes: Some(has_valid_raw_bytes),
+                unread_sms_count: unread_sms,
+                firmware_version: wire.string("wa_inner_version").to_string(),
+                cr_version: wire.string("cr_version").to_string(),
+                hardware_version: wire.string("hardware_version").to_string(),
+                model_name: "MU3356".to_string(),
+                is_dual_sim_smart_switch_on: is_smart_switch,
+                supported_cards,
+                device_family: ZteDeviceFamily::F50Pro,
+                device_display_name: "F50 Pro".to_string(),
+                sim_slot_scheme: SimSlotScheme::F50ProDualPhysicalAndEsim,
+                write_support_tier: WriteSupportTier::Verified,
+                requires_auth_for_read: false,
+                is_locked_awaiting_read_password: false,
+                read_auth_error_message: None,
+                battery_percent: None,
+                is_battery_charging: false,
+            };
+
+            return Ok(ParsedOverviewResult {
+                snapshot,
+                modem_main_state: wire.string("mc_modem_main_state").to_string(),
+                sim_iccid: wire.string("sim_iccid").to_string(),
+                rx_bytes: rx_monthly,
+                tx_bytes: tx_monthly,
+                monthly_time_seconds: wire
+                    .scalar("flux_monthly_time")
+                    .and_then(|s| s.uint64_value()),
+                user_ip_addr: wire.string("user_ip_addr").to_string(),
+                raw_stations: wire.station_list.unwrap_or_default(),
+                radio_cell_identity,
+            });
+        }
+
+        // Path B: Multi-model path
+        let profile = Self::identify_profile_from_wire(&wire, false, expected_profile)?;
+        let scheme = profile.sim_slot_scheme;
+        let cards = profile
+            .default_supported_cards
+            .clone()
+            .unwrap_or_else(|| Self::resolve_supported_cards(&wire, profile.family, scheme, None));
+        let market_name = wire.string("device_market_name");
+        let effective_model_name = if !model_name.is_empty() {
+            model_name.to_string()
+        } else if !market_name.is_empty() {
+            market_name.to_string()
+        } else {
+            profile.display_name.clone()
+        };
+        let sim_slot_raw = wire.string("sim_slot");
+        let active_sim = SimCardOption::from_wire_slot(sim_slot_raw, scheme);
+
+        // F40 locked-awaiting-read-password state
+        if profile.requires_auth_for_read
+            && wire.string("network_type").is_empty()
+            && wire.string("ppp_status").is_empty()
+        {
+            let snapshot = OverviewSnapshot {
+                device_title: "MiFiBar".to_string(),
+                network_badge: "无服务".to_string(),
+                primary_band: None,
+                is_connected: false,
+                ppp_status_text: "需验证管理密码".to_string(),
+                carrier_name: "需登录读取状态".to_string(),
+                active_sim,
+                signal_bars_4: 0,
+                download_mbps: None,
+                upload_mbps: None,
+                qci_summary: "—".to_string(),
+                cpu_temp_c: None,
+                thermal_level: ThermalLevel::Unknown,
+                band_summary: "—".to_string(),
+                qci_label: None,
+                compact_modulation_text: None,
+                rsrp: None,
+                rsrp_grade: None,
+                sinr: None,
+                sinr_grade: None,
+                rsrq: None,
+                rsrq_grade: None,
+                modulation_summary: "调制 —".to_string(),
+                pci_text: "PCI —".to_string(),
+                device_raw_used_bytes: 0,
+                has_valid_device_raw_bytes: Some(false),
+                unread_sms_count: 0,
+                firmware_version: wire.string("wa_inner_version").to_string(),
+                cr_version: wire.string("cr_version").to_string(),
+                hardware_version: wire.string("hardware_version").to_string(),
+                model_name: effective_model_name,
+                is_dual_sim_smart_switch_on: false,
+                supported_cards: cards,
+                device_family: profile.family,
+                device_display_name: profile.display_name,
+                sim_slot_scheme: scheme,
+                write_support_tier: profile.write_support_tier,
+                requires_auth_for_read: true,
+                is_locked_awaiting_read_password: true,
+                read_auth_error_message: None,
+                battery_percent: None,
+                is_battery_charging: false,
+            };
+            return Ok(ParsedOverviewResult {
+                snapshot,
+                modem_main_state: String::new(),
+                sim_iccid: String::new(),
+                rx_bytes: None,
+                tx_bytes: None,
+                monthly_time_seconds: None,
+                user_ip_addr: wire.string("user_ip_addr").to_string(),
+                raw_stations: Vec::new(),
+                radio_cell_identity: None,
+            });
+        }
+
+        let carrier_raw = wire.string("network_provider_fullname");
+        let carrier_name = if carrier_raw.is_empty() {
+            "未注册运营商".to_string()
+        } else {
+            carrier_raw.to_string()
+        };
+        let (is_connected, ppp_text) =
+            Self::format_ppp_status(&wire.string("ppp_status").to_lowercase());
+        let radio = Self::parse_radio_metrics(&wire, false);
+        let signal_bars_4 = if radio.is_no_service {
+            0
+        } else {
+            let raw_bars = wire
+                .scalar("network_signalbar")
+                .and_then(|s| s.int_value())
+                .unwrap_or(0);
+            Self::map_signal_bars_to_4(raw_bars)
+        };
+
+        let rx_thrpt = wire
+            .scalar("flux_realtime_rx_thrpt")
+            .and_then(|s| s.double_value())
+            .or_else(|| wire.scalar("realtime_rx_thrpt").and_then(|s| s.double_value()))
+            .unwrap_or(0.0);
+        let tx_thrpt = wire
+            .scalar("flux_realtime_tx_thrpt")
+            .and_then(|s| s.double_value())
+            .or_else(|| wire.scalar("realtime_tx_thrpt").and_then(|s| s.double_value()))
+            .unwrap_or(0.0);
+        let dl_mbps = (rx_thrpt * 8.0 / 1_000_000.0).max(0.0);
+        let ul_mbps = (tx_thrpt * 8.0 / 1_000_000.0).max(0.0);
+
+        let raw_temp_str = if !wire.string("cpu_temperature").is_empty() {
+            wire.string("cpu_temperature")
+        } else {
+            wire.string("cpu_temp")
+        };
+        let cpu_temp_c = Self::parse_multi_model_temperature(raw_temp_str);
+        let thermal_level = Self::classify_thermal(cpu_temp_c);
+
+        let rx_monthly = wire
+            .scalar("flux_monthly_rx_bytes")
+            .and_then(|s| s.uint64_value())
+            .or_else(|| wire.scalar("monthly_rx_bytes").and_then(|s| s.uint64_value()));
+        let tx_monthly = wire
+            .scalar("flux_monthly_tx_bytes")
+            .and_then(|s| s.uint64_value())
+            .or_else(|| wire.scalar("monthly_tx_bytes").and_then(|s| s.uint64_value()));
+        let monthly_time = wire
+            .scalar("flux_monthly_time")
+            .and_then(|s| s.uint64_value())
+            .or_else(|| wire.scalar("monthly_time").and_then(|s| s.uint64_value()));
+        let (has_valid_raw_bytes, raw_total_bytes) = match (rx_monthly, tx_monthly) {
+            (Some(rx), Some(tx)) => (true, rx.wrapping_add(tx)),
+            _ => (false, 0),
+        };
+
+        let unread_sms = wire
+            .scalar("sms_unread_num")
+            .and_then(|s| s.int_value())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let is_smart_switch = wire.string("dual_sim_smart_switch") == "1";
+
+        // Battery false-0% guard
+        let bat_exist = wire.string("battery_exist");
+        let raw_charging = wire.string("battery_charging") == "1";
+        let raw_bat_pct = wire
+            .scalar("battery_vol_percent")
+            .and_then(|s| s.int_value())
+            .or_else(|| wire.scalar("battery_value").and_then(|s| s.int_value()));
+        let is_battery_family = matches!(
+            profile.family,
+            ZteDeviceFamily::U30 | ZteDeviceFamily::U30Pro | ZteDeviceFamily::M3
+        );
+        let has_battery = bat_exist == "1"
+            || raw_charging
+            || (bat_exist != "0" && is_battery_family && raw_bat_pct.unwrap_or(0) > 0);
+        let battery_percent = if has_battery {
+            raw_bat_pct
+                .filter(|&v| (0..=100).contains(&v))
+                .map(|v| v as i32)
+        } else {
+            None
+        };
+        let is_battery_charging = if battery_percent.is_some() {
+            raw_charging
+        } else {
+            false
+        };
+
+        // modem_main_state fallback
+        let mc_state = wire.string("mc_modem_main_state");
+        let legacy_state = wire.string("modem_main_state");
+        let modem_main_state = if !mc_state.is_empty() {
+            mc_state.to_string()
+        } else if !legacy_state.is_empty() {
+            legacy_state.to_string()
+        } else if is_connected {
+            "modem_init_complete".to_string()
+        } else {
+            String::new()
+        };
+
+        let slot_id_for_cell = if sim_slot_raw.is_empty() {
+            active_sim.map(|s| s.raw_value()).unwrap_or("")
+        } else {
+            sim_slot_raw
+        };
+        let radio_cell_identity = radio
+            .cell_identity
+            .map(|cid| format!("{slot_id_for_cell}|{}|{cid}", radio.badge));
+
+        let snapshot = OverviewSnapshot {
+            device_title: "MiFiBar".to_string(),
+            network_badge: radio.badge,
+            primary_band: radio.primary_band,
+            is_connected,
+            ppp_status_text: ppp_text,
+            carrier_name,
+            active_sim,
+            signal_bars_4,
+            download_mbps: Some(dl_mbps),
+            upload_mbps: Some(ul_mbps),
+            qci_summary: radio.qci_summary,
+            cpu_temp_c,
+            thermal_level,
+            band_summary: radio.band_summary,
+            qci_label: radio.qci_label,
+            compact_modulation_text: radio.compact_modulation_text,
+            rsrp: radio.rsrp,
+            rsrp_grade: radio.rsrp_grade,
+            sinr: radio.sinr,
+            sinr_grade: radio.sinr_grade,
+            rsrq: radio.rsrq,
+            rsrq_grade: radio.rsrq_grade,
+            modulation_summary: radio.modulation_summary,
+            pci_text: radio.pci_text,
+            device_raw_used_bytes: raw_total_bytes,
+            has_valid_device_raw_bytes: Some(has_valid_raw_bytes),
+            unread_sms_count: unread_sms,
+            firmware_version: wire.string("wa_inner_version").to_string(),
+            cr_version: wire.string("cr_version").to_string(),
+            hardware_version: wire.string("hardware_version").to_string(),
+            model_name: effective_model_name,
+            is_dual_sim_smart_switch_on: is_smart_switch,
+            supported_cards: cards,
+            device_family: profile.family,
+            device_display_name: profile.display_name,
+            sim_slot_scheme: scheme,
+            write_support_tier: profile.write_support_tier,
+            requires_auth_for_read: profile.requires_auth_for_read,
+            is_locked_awaiting_read_password: false,
+            read_auth_error_message: None,
+            battery_percent,
+            is_battery_charging,
+        };
+
+        Ok(ParsedOverviewResult {
+            snapshot,
+            modem_main_state,
+            sim_iccid: wire.string("sim_iccid").to_string(),
+            rx_bytes: rx_monthly,
+            tx_bytes: tx_monthly,
+            monthly_time_seconds: monthly_time,
+            user_ip_addr: wire.string("user_ip_addr").to_string(),
+            raw_stations: wire.merged_stations(),
+            radio_cell_identity,
+        })
+    }
+
+    // MARK: - Radio & Signal Metrics
+
+    fn parse_radio_metrics(wire: &OverviewWirePayload, is_mu3356_fast_path: bool) -> ParsedRadioMetrics {
+        let raw_type = wire.string("network_type");
+        let lower_type = raw_type.to_lowercase();
+        let upper_type = raw_type.to_uppercase();
+
+        let no_service_set = [
+            "",
+            "no_service",
+            "no service",
+            "limited_service",
+            "limited service",
+            "limited_service_sa",
+            "noservice",
+        ];
+        if no_service_set.contains(&lower_type.as_str()) {
+            return ParsedRadioMetrics {
+                badge: "无服务".to_string(),
+                is_no_service: true,
+                primary_band: None,
+                band_summary: "—".to_string(),
+                qci_label: None,
+                qci_summary: "—".to_string(),
+                compact_modulation_text: None,
+                modulation_summary: "调制 —".to_string(),
+                pci_text: "PCI —".to_string(),
+                rsrp: None,
+                rsrp_grade: None,
+                sinr: None,
+                sinr_grade: None,
+                rsrq: None,
+                rsrq_grade: None,
+                cell_identity: None,
+            };
+        }
+
+        let dl_ambr_kbps = wire.scalar("dl_ambr").and_then(|s| s.uint64_value());
+        let ul_ambr_kbps = wire.scalar("ul_ambr").and_then(|s| s.uint64_value());
+
+        let sa_set = ["5G", "SA", "NR5G-SA", "5G-SA", "NR5G", "NR"];
+        let nsa_set = ["ENDC", "NR5G-NSA", "5G-NSA", "NSA"];
+        let lte_set = [
+            "LTE", "LTE_CA", "LTE_A", "LTE-NSA", "EHRPD", "4G", "FDD-LTE", "TDD-LTE", "LTE+",
+        ];
+
+        let wan_band_raw = wire.string("wan_active_band");
+
+        if sa_set.contains(&upper_type.as_str()) || nsa_set.contains(&upper_type.as_str()) {
+            let is_nsa = if nsa_set.contains(&upper_type.as_str()) {
+                true
+            } else if is_mu3356_fast_path
+                || matches!(upper_type.as_str(), "SA" | "NR5G-SA" | "5G-SA")
+            {
+                false
+            } else {
+                let lte_ca = Self::clean_metric_token(wire.string("Lte_ca_status"));
+                let upper_wan = wan_band_raw.to_uppercase();
+                !lte_ca.is_empty() || upper_wan.contains("ENDC") || upper_wan.contains("NSA")
+            };
+            let badge = if is_nsa { "5G NSA" } else { "5G SA" }.to_string();
+
+            let nr_fcn = Self::clean_arfcn_token(wire.string("Nr_fcn"));
+            let lte_fcn = Self::clean_arfcn_token(wire.string("Lte_fcn"));
+            let nr_cell_id = Self::clean_cell_id_token(wire.string("Nr_cell_id"));
+            let lte_cell_id = Self::clean_cell_id_token(wire.string("Lte_cell_id"));
+
+            let primary_nr_band = Self::normalize_band_token(&Self::clean_metric_token(wire.string("Nr_bands")), "N")
+                .or_else(|| {
+                    if !is_mu3356_fast_path {
+                        Self::extract_nr_band_from_wan_active_band(wan_band_raw)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    nr_fcn
+                        .parse::<i32>()
+                        .ok()
+                        .and_then(Self::infer_nr_band_from_arfcn)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+
+            let primary_lte_band = Self::normalize_band_token(&Self::clean_metric_token(wire.string("Lte_bands")), "B")
+                .or_else(|| {
+                    if !is_mu3356_fast_path && is_nsa {
+                        Self::extract_lte_band_from_wan_active_band(wan_band_raw)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if is_nsa {
+                        lte_fcn
+                            .parse::<i32>()
+                            .ok()
+                            .and_then(Self::infer_lte_band_from_earfcn)
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+
+            let nr_scells = Self::parse_secondary_ca_bands(
+                wire.string("Nr_s_cell_bands"),
+                wire.string("Nr_ca_status"),
+                "N",
+            );
+            let lte_scells = if is_nsa {
+                Self::parse_secondary_ca_bands(
+                    wire.string("Lte_s_cell_bands"),
+                    wire.string("Lte_ca_status"),
+                    "B",
+                )
+            } else {
+                Vec::new()
+            };
+
+            let nr_bw_khz = wire.scalar("Nr_band_widths").and_then(|s| s.double_value());
+            let lte_bw_khz = wire
+                .scalar("Lte_bands_widths")
+                .and_then(|s| s.double_value())
+                .or_else(|| wire.scalar("Lte_band_widths").and_then(|s| s.double_value()));
+
+            let band_summary = if is_nsa && !primary_lte_band.is_empty() && !primary_nr_band.is_empty()
+            {
+                let mut parts = vec![primary_lte_band.clone()];
+                parts.extend(lte_scells);
+                parts.push(primary_nr_band.clone());
+                parts.extend(nr_scells);
+                Self::format_band_and_bw(&parts.join("+"), nr_bw_khz)
+            } else if !primary_nr_band.is_empty() {
+                let mut parts = vec![primary_nr_band.clone()];
+                parts.extend(nr_scells);
+                Self::format_band_and_bw(&parts.join("+"), nr_bw_khz)
+            } else if is_nsa && !primary_lte_band.is_empty() {
+                let mut parts = vec![primary_lte_band.clone()];
+                parts.extend(lte_scells);
+                Self::format_band_and_bw(&parts.join("+"), lte_bw_khz)
+            } else {
+                "—".to_string()
+            };
+
+            let primary_band = if !primary_nr_band.is_empty() {
+                Some(primary_nr_band.clone())
+            } else if is_nsa && !primary_lte_band.is_empty() {
+                Some(primary_lte_band.clone())
+            } else {
+                None
+            };
+
+            let has_valid_nr_cell = !primary_nr_band.is_empty() || !nr_cell_id.is_empty();
+            let use_lte_anchor_fallback =
+                is_nsa && !has_valid_nr_cell && !primary_lte_band.is_empty();
+
+            let nr_rsrp = Self::parse_rsrp(wire.string("nr_rsrp"))
+                .or_else(|| {
+                    if !is_mu3356_fast_path {
+                        Self::parse_rsrp(wire.string("Z5g_rsrp"))
+                            .or_else(|| Self::parse_rsrp(wire.string("z5g_rsrp")))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if has_valid_nr_cell {
+                        Self::parse_rsrp(wire.string("Nr_signal_strength"))
+                            .or_else(|| Self::parse_rsrp(wire.string("nr_signal_strength")))
+                    } else {
+                        None
+                    }
+                });
+            let rsrp = nr_rsrp.or_else(|| {
+                if use_lte_anchor_fallback {
+                    Self::parse_rsrp(wire.string("lte_rsrp"))
+                } else {
+                    None
+                }
+            });
+
+            let direct_nr_rsrq = Self::parse_rsrq(wire.string("nr_rsrq")).or_else(|| {
+                if !is_mu3356_fast_path {
+                    Self::parse_rsrq(wire.string("Z5g_rsrq"))
+                        .or_else(|| Self::parse_rsrq(wire.string("z5g_rsrq")))
+                } else {
+                    None
+                }
+            });
+            let rsrq = direct_nr_rsrq.or_else(|| {
+                if use_lte_anchor_fallback {
+                    Self::parse_rsrq(wire.string("lte_rsrq"))
+                } else {
+                    None
+                }
+            });
+
+            let raw_nr_snr = {
+                let s1 = wire.string("Nr_snr");
+                if !s1.is_empty() || is_mu3356_fast_path {
+                    s1
+                } else {
+                    let s2 = wire.string("Z5g_SINR");
+                    if !s2.is_empty() {
+                        s2
+                    } else {
+                        let s3 = wire.string("Z5g_sinr");
+                        if !s3.is_empty() {
+                            s3
+                        } else {
+                            wire.string("z5g_sinr")
+                        }
+                    }
+                }
+            };
+            let nr_sinr = Self::parse_sinr(raw_nr_snr, nr_rsrp.is_some() || has_valid_nr_cell);
+            let sinr = nr_sinr.or_else(|| {
+                if use_lte_anchor_fallback {
+                    let lte_s = Self::first_non_empty(wire.string("Lte_snr"), wire.string("lte_snr"));
+                    Self::parse_sinr(lte_s, rsrp.is_some() || !primary_lte_band.is_empty())
+                } else {
+                    None
+                }
+            });
+
+            let nr_pci_raw = {
+                let p1 = Self::clean_metric_token(wire.string("Nr_pci"));
+                if !p1.is_empty() || is_mu3356_fast_path {
+                    p1
+                } else {
+                    Self::clean_metric_token(wire.string("Z5g_pci"))
+                }
+            };
+            let has_usable_nr_pci = !nr_pci_raw.is_empty()
+                && nr_pci_raw != "0"
+                && nr_pci_raw != "-1"
+                && nr_pci_raw != "65535";
+            let pci = if has_valid_nr_cell
+                || (!use_lte_anchor_fallback && !nr_pci_raw.is_empty())
+                || has_usable_nr_pci
+            {
+                nr_pci_raw
+            } else if use_lte_anchor_fallback {
+                Self::clean_metric_token(Self::first_non_empty(
+                    wire.string("Lte_pci"),
+                    wire.string("lte_pci"),
+                ))
+            } else {
+                nr_pci_raw
+            };
+            let pci_text = if pci.is_empty() {
+                "PCI —".to_string()
+            } else {
+                format!("PCI {pci}")
+            };
+
+            let nr_dl_qam = Self::clean_metric_token(wire.string("dl_qam_5g"));
+            let dl_qam = if !nr_dl_qam.is_empty() || !use_lte_anchor_fallback {
+                nr_dl_qam
+            } else {
+                Self::clean_metric_token(wire.string("dl_qam_4g"))
+            };
+            let nr_ul_qam = Self::clean_metric_token(wire.string("ul_qam_5g"));
+            let ul_qam = if !nr_ul_qam.is_empty() || !use_lte_anchor_fallback {
+                nr_ul_qam
+            } else {
+                Self::clean_metric_token(wire.string("ul_qam_4g"))
+            };
+
+            let nr_qci = Self::clean_metric_token(wire.string("qci_5g"));
+            let qci = if (!nr_qci.is_empty() && nr_qci != "0") || !use_lte_anchor_fallback {
+                nr_qci
+            } else {
+                Self::clean_metric_token(wire.string("qci_4g"))
+            };
+
+            let cell_identity = if is_nsa {
+                if !nr_cell_id.is_empty()
+                    || !nr_fcn.is_empty()
+                    || !lte_cell_id.is_empty()
+                    || !lte_fcn.is_empty()
+                    || !primary_lte_band.is_empty()
+                {
+                    Some(format!(
+                        "{primary_lte_band}|{lte_cell_id}|{lte_fcn}|{nr_cell_id}|{nr_fcn}"
+                    ))
+                } else {
+                    None
+                }
+            } else if !nr_cell_id.is_empty() || !nr_fcn.is_empty() {
+                Some(format!("{nr_cell_id}|{nr_fcn}"))
+            } else {
+                None
+            };
+
+            return ParsedRadioMetrics {
+                badge,
+                is_no_service: false,
+                primary_band,
+                band_summary,
+                qci_label: Self::format_qci_label(&qci),
+                qci_summary: Self::format_qci_and_ambr(&qci, dl_ambr_kbps, ul_ambr_kbps),
+                compact_modulation_text: Self::format_compact_modulation(&dl_qam, &ul_qam),
+                modulation_summary: Self::format_modulation(&dl_qam, &ul_qam),
+                pci_text,
+                rsrp,
+                rsrp_grade: rsrp.map(Self::grade_rsrp),
+                sinr,
+                sinr_grade: sinr.map(Self::grade_sinr),
+                rsrq,
+                rsrq_grade: rsrq.map(Self::grade_rsrq),
+                cell_identity,
+            };
+        }
+
+        if lte_set.contains(&upper_type.as_str()) {
+            let lte_fcn = Self::clean_arfcn_token(wire.string("Lte_fcn"));
+            let lte_cell_id = Self::clean_cell_id_token(wire.string("Lte_cell_id"));
+
+            let primary_lte_band = Self::normalize_band_token(
+                &Self::clean_metric_token(wire.string("Lte_bands")),
+                "B",
+            )
+            .or_else(|| {
+                if !is_mu3356_fast_path {
+                    Self::extract_lte_band_from_wan_active_band(wan_band_raw)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                lte_fcn
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(Self::infer_lte_band_from_earfcn)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+
+            let lte_scells = Self::parse_secondary_ca_bands(
+                wire.string("Lte_s_cell_bands"),
+                wire.string("Lte_ca_status"),
+                "B",
+            );
+            let lte_bw_khz = wire
+                .scalar("Lte_bands_widths")
+                .and_then(|s| s.double_value())
+                .or_else(|| wire.scalar("Lte_band_widths").and_then(|s| s.double_value()));
+
+            let band_summary = if !primary_lte_band.is_empty() {
+                let mut parts = vec![primary_lte_band.clone()];
+                parts.extend(lte_scells);
+                Self::format_band_and_bw(&parts.join("+"), lte_bw_khz)
+            } else {
+                "—".to_string()
+            };
+            let primary_band = if primary_lte_band.is_empty() {
+                None
+            } else {
+                Some(primary_lte_band.clone())
+            };
+
+            let rsrp = Self::parse_rsrp(wire.string("lte_rsrp"));
+            let rsrq = Self::parse_rsrq(wire.string("lte_rsrq"));
+            let lte_snr_raw = Self::first_non_empty(wire.string("Lte_snr"), wire.string("lte_snr"));
+            let sinr = Self::parse_sinr(lte_snr_raw, rsrp.is_some() || !primary_lte_band.is_empty());
+
+            let pci = Self::clean_metric_token(Self::first_non_empty(
+                wire.string("Lte_pci"),
+                wire.string("lte_pci"),
+            ));
+            let pci_text = if pci.is_empty() {
+                "PCI —".to_string()
+            } else {
+                format!("PCI {pci}")
+            };
+
+            let dl_qam = Self::clean_metric_token(wire.string("dl_qam_4g"));
+            let ul_qam = Self::clean_metric_token(wire.string("ul_qam_4g"));
+            let qci = Self::clean_metric_token(wire.string("qci_4g"));
+
+            let cell_identity = if !lte_cell_id.is_empty() || !lte_fcn.is_empty() {
+                Some(format!("{lte_cell_id}|{lte_fcn}"))
+            } else {
+                None
+            };
+
+            return ParsedRadioMetrics {
+                badge: "4G LTE".to_string(),
+                is_no_service: false,
+                primary_band,
+                band_summary,
+                qci_label: Self::format_qci_label(&qci),
+                qci_summary: Self::format_qci_and_ambr(&qci, dl_ambr_kbps, ul_ambr_kbps),
+                compact_modulation_text: Self::format_compact_modulation(&dl_qam, &ul_qam),
+                modulation_summary: Self::format_modulation(&dl_qam, &ul_qam),
+                pci_text,
+                rsrp,
+                rsrp_grade: rsrp.map(Self::grade_rsrp),
+                sinr,
+                sinr_grade: sinr.map(Self::grade_sinr),
+                rsrq,
+                rsrq_grade: rsrq.map(Self::grade_rsrq),
+                cell_identity,
+            };
+        }
+
+        // 3G / 2G fallback
+        ParsedRadioMetrics {
+            badge: "3G".to_string(),
+            is_no_service: false,
+            primary_band: None,
+            band_summary: "—".to_string(),
+            qci_label: None,
+            qci_summary: Self::format_qci_and_ambr("", dl_ambr_kbps, ul_ambr_kbps),
+            compact_modulation_text: None,
+            modulation_summary: "调制 —".to_string(),
+            pci_text: "PCI —".to_string(),
+            rsrp: None,
+            rsrp_grade: None,
+            sinr: None,
+            sinr_grade: None,
+            rsrq: None,
+            rsrq_grade: None,
+            cell_identity: None,
+        }
+    }
+
+    fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str {
+        if !a.is_empty() {
+            a
+        } else {
+            b
+        }
+    }
+
+    pub fn clean_metric_token(raw: &str) -> String {
+        let t = raw.trim();
+        if t.is_empty()
+            || matches!(t, "--" | "—" | "— —" | "- -")
+            || t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("null")
+        {
+            String::new()
+        } else {
+            t.to_string()
+        }
+    }
+
+    fn clean_arfcn_token(raw: &str) -> String {
+        let c = Self::clean_metric_token(raw);
+        if c.is_empty() || c == "0" || c == "-1" {
+            String::new()
+        } else {
+            c
+        }
+    }
+
+    fn clean_cell_id_token(raw: &str) -> String {
+        let c = Self::clean_metric_token(raw);
+        let lower = c.to_ascii_lowercase();
+        if c.is_empty()
+            || c == "0"
+            || c == "-1"
+            || lower == "ffffffff"
+            || lower == "0xffffffff"
+        {
+            String::new()
+        } else {
+            c
+        }
+    }
+
+    pub fn normalize_band_token(raw: &str, prefix: &str) -> Option<String> {
+        let first_seg = raw
+            .split([',', ';', '+'])
+            .map(str::trim)
+            .find(|s| !s.is_empty())?;
+        let mut s = Self::clean_metric_token(first_seg).to_uppercase();
+        if s.is_empty() {
+            return None;
+        }
+        let upper_prefix = prefix.to_uppercase();
+        let strip_list: [&str; 17] = [
+            "FDD-LTE", "TDD-LTE", "FDD_LTE", "TDD_LTE", "NR5G-NSA", "NR5G-SA", "NR5G",
+            "LTE-NSA", "LTE_CA", "LTE_A", "LTE", "5G-NSA", "5G-SA", "5G", "4G", "NR", "BAND",
+        ];
+
+        loop {
+            let trimmed = s
+                .trim_matches(|c: char| c.is_whitespace() || c == '_' || c == ':')
+                .to_string();
+            s = trimmed;
+            let mut made_progress = false;
+            for pfx in strip_list.iter().copied().chain(std::iter::once(upper_prefix.as_str())) {
+                if !pfx.is_empty() && s.starts_with(pfx) {
+                    s = s[pfx.len()..].to_string();
+                    made_progress = true;
+                    break;
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+
+        let clean = s.trim();
+        if clean.is_empty() || clean.starts_with('-') {
+            return None;
+        }
+        let token = clean
+            .split(|c: char| c.is_whitespace() || c == '(' || c == '/')
+            .next()
+            .unwrap_or("");
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let band_num = token.parse::<u32>().ok()?;
+        if !(1..=299).contains(&band_num) || band_num == 255 {
+            return None;
+        }
+        Some(format!("{upper_prefix}{band_num}"))
+    }
+
+    fn extract_nr_band_from_wan_active_band(raw: &str) -> Option<String> {
+        let segs: Vec<&str> = raw
+            .split([',', ';', '+'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.is_empty() {
+            return None;
+        }
+        for seg in &segs {
+            let upper = seg.to_uppercase();
+            if upper.contains("NR") || upper.contains("5G") || upper.trim().starts_with('N') {
+                if let Some(b) = Self::normalize_band_token(seg, "N") {
+                    return Some(b);
+                }
+            }
+        }
+        Self::normalize_band_token(raw, "N")
+    }
+
+    fn extract_lte_band_from_wan_active_band(raw: &str) -> Option<String> {
+        for seg in raw
+            .split([',', ';', '+'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let upper = seg.to_uppercase();
+            if upper.contains("NR") || upper.contains("5G") {
+                continue;
+            }
+            let t = upper.trim();
+            if t.starts_with('N') && !t.starts_with("NONE") {
+                continue;
+            }
+            if let Some(b) = Self::normalize_band_token(seg, "B") {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    fn parse_secondary_ca_bands(raw_bands: &str, ca_status: &str, prefix: &str) -> Vec<String> {
+        let status = Self::clean_metric_token(ca_status).to_ascii_lowercase();
+        if !matches!(status.as_str(), "on" | "1" | "ca_activated" | "activated") {
+            return Vec::new();
+        }
+        raw_bands
+            .split([',', ';', '+'])
+            .filter_map(|p| Self::normalize_band_token(p, prefix))
+            .collect()
+    }
+
+    pub fn infer_nr_band_from_arfcn(arfcn: i32) -> Option<&'static str> {
+        if arfcn <= 0 {
+            return None;
+        }
+        match arfcn {
+            151_600..=160_600 => Some("N28"),
+            173_800..=178_800 => Some("N5"),
+            185_000..=192_000 => Some("N8"),
+            361_000..=376_000 => Some("N3"),
+            376_001..=384_000 => Some("N39"),
+            402_000..=405_000 => Some("N34"),
+            422_000..=434_000 => Some("N1"),
+            460_000..=480_000 => Some("N40"),
+            499_200..=538_000 => Some("N41"),
+            620_000..=653_333 => Some("N78"),
+            653_334..=680_000 => Some("N77"),
+            693_334..=733_333 => Some("N79"),
+            _ => None,
+        }
+    }
+
+    pub fn infer_lte_band_from_earfcn(earfcn: i32) -> Option<&'static str> {
+        if earfcn <= 0 {
+            return None;
+        }
+        match earfcn {
+            1..=599 => Some("B1"),
+            1200..=1949 => Some("B3"),
+            2400..=2649 => Some("B5"),
+            2750..=3449 => Some("B7"),
+            3450..=3799 => Some("B8"),
+            9210..=9659 => Some("B28"),
+            36200..=36349 => Some("B34"),
+            37750..=38249 => Some("B38"),
+            38250..=38649 => Some("B39"),
+            38650..=39649 => Some("B40"),
+            39650..=41589 => Some("B41"),
+            _ => None,
+        }
+    }
+
+    pub fn parse_rsrp(raw: &str) -> Option<f64> {
+        let c = Self::clean_metric_token(raw);
+        let v = c.parse::<f64>().ok()?;
+        if v.is_finite() && (-150.0..0.0).contains(&v) {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse_rsrq(raw: &str) -> Option<f64> {
+        let c = Self::clean_metric_token(raw);
+        let v = c.parse::<f64>().ok()?;
+        if v.is_finite() && (-40.0..0.0).contains(&v) {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse_sinr(raw: &str, has_valid_carrier: bool) -> Option<f64> {
+        let c = Self::clean_metric_token(raw);
+        let v = c.parse::<f64>().ok()?;
+        if !v.is_finite() || !(-30.0..=60.0).contains(&v) {
+            return None;
+        }
+        if v == 0.0 && !has_valid_carrier {
+            return None;
+        }
+        Some(v)
+    }
+
+    pub fn grade_rsrp(v: f64) -> SignalGrade {
+        if v >= -85.0 {
+            SignalGrade::Excellent
+        } else if v >= -95.0 {
+            SignalGrade::Good
+        } else if v >= -105.0 {
+            SignalGrade::Fair
+        } else {
+            SignalGrade::Poor
+        }
+    }
+
+    pub fn grade_rsrq(v: f64) -> SignalGrade {
+        if v >= -10.0 {
+            SignalGrade::Excellent
+        } else if v >= -14.0 {
+            SignalGrade::Good
+        } else if v >= -18.0 {
+            SignalGrade::Fair
+        } else {
+            SignalGrade::Poor
+        }
+    }
+
+    pub fn grade_sinr(v: f64) -> SignalGrade {
+        if v >= 20.0 {
+            SignalGrade::Excellent
+        } else if v >= 10.0 {
+            SignalGrade::Good
+        } else if v >= 0.0 {
+            SignalGrade::Fair
+        } else {
+            SignalGrade::Poor
+        }
+    }
+
+    fn format_ppp_status(ppp_lower: &str) -> (bool, String) {
+        match ppp_lower {
+            "ipv4_ipv6_connected" => (true, "IPv4 / IPv6 已连接".to_string()),
+            "ppp_connected" | "ipv4_connected" => (true, "IPv4 已连接".to_string()),
+            "ipv6_connected" => (true, "IPv6 已连接".to_string()),
+            "ppp_connecting" => (false, "正在拨号…".to_string()),
+            _ => (false, "未连接".to_string()),
+        }
+    }
+
+    fn map_signal_bars_to_4(bars_0_to_5: i64) -> i32 {
+        match bars_0_to_5 {
+            ..=0 => 0,
+            1 => 1,
+            2 => 2,
+            3 | 4 => 3,
+            _ => 4,
+        }
+    }
+
+    fn parse_valid_temperature(raw: &str) -> Option<i32> {
+        let c = Self::clean_metric_token(raw);
+        let t = c.parse::<i32>().ok()?;
+        if t > -30 && t < 130 {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    fn parse_multi_model_temperature(raw: &str) -> Option<i32> {
+        let c = Self::clean_metric_token(raw);
+        if c.is_empty() {
+            return None;
+        }
+        if let Ok(t) = c.parse::<i32>() {
+            if t > -30 && t < 130 {
+                return Some(t);
+            }
+            if (1_000..130_000).contains(&t) {
+                return Some(t / 1_000);
+            }
+            return None;
+        }
+        if let Ok(d) = c.parse::<f64>() {
+            if !d.is_finite() {
+                return None;
+            }
+            if d > -30.0 && d < 130.0 {
+                return Some(d.round() as i32);
+            }
+            if (1_000.0..130_000.0).contains(&d) {
+                return Some((d / 1_000.0) as i32);
+            }
+        }
+        None
+    }
+
+    fn classify_thermal(temp_c: Option<i32>) -> ThermalLevel {
+        match temp_c {
+            None => ThermalLevel::Unknown,
+            Some(t) if t < 60 => ThermalLevel::Normal,
+            Some(t) if t < 75 => ThermalLevel::Warm,
+            Some(_) => ThermalLevel::Hot,
+        }
+    }
+
+    fn format_band_and_bw(band: &str, bw_khz: Option<f64>) -> String {
+        if let Some(khz) = bw_khz {
+            if khz > 0.0 && khz.is_finite() {
+                let mhz = khz / 1_000.0;
+                if (mhz.round() - mhz).abs() < 1e-6 {
+                    return format!("{band} · {}MHz", mhz.round() as i64);
+                } else {
+                    return format!("{band} · {mhz:.1}MHz");
+                }
+            }
+        }
+        band.to_string()
+    }
+
+    fn normalize_qam_token(token: &str) -> String {
+        let upper = token.trim().to_uppercase();
+        if upper.is_empty() {
+            return String::new();
+        }
+        if let Ok(n) = upper.parse::<u32>() {
+            if n > 0 {
+                return format!("QAM{n}");
+            }
+        }
+        if let Some(prefix) = upper.strip_suffix("QAM") {
+            let p = prefix.trim();
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                return format!("QAM{p}");
+            }
+        }
+        upper
+    }
+
+    fn format_modulation(dl: &str, ul: &str) -> String {
+        let dl_norm = Self::normalize_qam_token(dl);
+        let ul_norm = Self::normalize_qam_token(ul);
+        if dl_norm.is_empty() && ul_norm.is_empty() {
+            return "调制 —".to_string();
+        }
+        let dl_part = if dl_norm.is_empty() { "—" } else { &dl_norm };
+        let ul_part = if ul_norm.is_empty() { "—" } else { &ul_norm };
+        format!("调制 DL {dl_part} · UL {ul_part}")
+    }
+
+    fn compact_modulation_order(token: &str) -> String {
+        let upper = token.trim().to_uppercase();
+        if upper.is_empty() {
+            return String::new();
+        }
+        if let Some(rest) = upper.strip_prefix("QAM") {
+            let r = rest.trim();
+            if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) {
+                return r.to_string();
+            }
+        }
+        if let Some(prefix) = upper.strip_suffix("QAM") {
+            let p = prefix.trim();
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                return p.to_string();
+            }
+        }
+        if matches!(upper.as_str(), "64" | "16" | "256" | "1024") {
+            return upper;
+        }
+        upper.replace(' ', "")
+    }
+
+    fn format_compact_modulation(dl: &str, ul: &str) -> Option<String> {
+        let dl_short = Self::compact_modulation_order(dl);
+        let ul_short = Self::compact_modulation_order(ul);
+        if dl_short.is_empty() && ul_short.is_empty() {
+            return None;
+        }
+        let dl_part = if dl_short.is_empty() { "—" } else { &dl_short };
+        let ul_part = if ul_short.is_empty() { "—" } else { &ul_short };
+        Some(format!("{dl_part} / {ul_part}"))
+    }
+
+    fn format_qci_label(qci: &str) -> Option<String> {
+        if qci.is_empty() || qci == "0" {
+            None
+        } else {
+            Some(format!("QCI {qci}"))
+        }
+    }
+
+    fn format_ambr_kbps(kbps: u64) -> Option<String> {
+        if kbps == 0 {
+            return None;
+        }
+        if kbps >= 1_000_000 {
+            let g = (kbps as f64) / 1_000_000.0;
+            if (g.round() - g).abs() < 1e-6 {
+                return Some(format!("{}G", g.round() as u64));
+            }
+            return Some(format!("{g:.1}G"));
+        }
+        if kbps >= 1_000 {
+            let m = (kbps as f64) / 1_000.0;
+            if (m.round() - m).abs() < 1e-6 {
+                return Some(format!("{}M", m.round() as u64));
+            }
+            return Some(format!("{m:.1}M"));
+        }
+        Some(format!("{kbps}K"))
+    }
+
+    fn format_qci_and_ambr(qci: &str, dl_kbps: Option<u64>, ul_kbps: Option<u64>) -> String {
+        let mut parts = Vec::new();
+        if let Some(ql) = Self::format_qci_label(qci) {
+            parts.push(ql);
+        }
+        let dl_str = dl_kbps.and_then(Self::format_ambr_kbps);
+        let ul_str = ul_kbps.and_then(Self::format_ambr_kbps);
+        if dl_str.is_some() || ul_str.is_some() {
+            parts.push(format!(
+                "↓{} ↑{}",
+                dl_str.as_deref().unwrap_or("—"),
+                ul_str.as_deref().unwrap_or("—")
+            ));
+        }
+        if parts.is_empty() {
+            "—".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    // MARK: - Devices & ACL Parsing
+
+    pub fn parse_host_name_map(data: &[u8]) -> HashMap<String, String> {
+        #[derive(Deserialize)]
+        struct HostItem {
+            hostname: Option<FlexibleScalar>,
+            mac: Option<FlexibleScalar>,
+        }
+        #[derive(Deserialize)]
+        struct HostListWire {
+            devices: Option<Vec<HostItem>>,
+        }
+
+        let Ok(wire) = serde_json::from_slice::<HostListWire>(data) else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        for item in wire.devices.unwrap_or_default() {
+            let raw_mac = item.mac.as_ref().map(|s| s.trimmed()).unwrap_or("");
+            let name = item.hostname.as_ref().map(|s| s.trimmed()).unwrap_or("");
+            if let Some(norm) = MacAddressHelper::normalize(raw_mac) {
+                if !name.is_empty() {
+                    map.insert(norm.wire_lower, name.to_string());
+                }
+            }
+        }
+        map
+    }
+
+    pub fn parse_blacklist_entries(
+        acl: &AclWireResponse,
+        host_name_overrides: &HashMap<String, String>,
+    ) -> Vec<BlockedDevice> {
+        if acl.black_mac_list.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut mac_parts: Vec<&str> = acl.black_mac_list.split(';').collect();
+        if mac_parts.last() == Some(&"") {
+            mac_parts.pop();
+        }
+        let name_parts: Vec<&str> = acl.black_name_list.split(';').collect();
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (idx, raw_mac) in mac_parts.into_iter().enumerate() {
+            let Some(norm) = MacAddressHelper::normalize(raw_mac.trim()) else {
+                continue;
+            };
+            if !seen.insert(norm.wire_lower.clone()) {
+                continue;
+            }
+            let name = host_name_overrides
+                .get(&norm.wire_lower)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    name_parts
+                        .get(idx)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| norm.display_upper.clone());
+            out.push(BlockedDevice::new(
+                norm.wire_lower.clone(),
+                norm.display_upper,
+                norm.wire_lower,
+                name,
+            ));
+        }
+        out
+    }
+
+    pub fn parse_connected_devices(
+        stations: &[RawStationEntry],
+        host_name_overrides: &HashMap<String, String>,
+        user_ip_addr: &str,
+        local_ipv4s: &HashSet<String>,
+        local_macs_lower: &HashSet<String>,
+    ) -> Vec<ConnectedDevice> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for st in stations {
+            let raw_mac = st.mac_addr.as_ref().map(|s| s.trimmed()).unwrap_or("");
+            let Some(norm) = MacAddressHelper::normalize(raw_mac) else {
+                continue;
+            };
+            if !seen.insert(norm.wire_lower.clone()) {
+                continue;
+            }
+            let ip = st.ip_addr.as_ref().map(|s| s.trimmed()).unwrap_or("");
+            let name = host_name_overrides
+                .get(&norm.wire_lower)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    st.hostname
+                        .as_ref()
+                        .map(|s| s.trimmed())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| norm.display_upper.clone());
+            let is_self = local_macs_lower.contains(&norm.wire_lower)
+                || (!ip.is_empty() && local_ipv4s.contains(ip))
+                || (!user_ip_addr.is_empty() && ip == user_ip_addr);
+            let display_ip = if ip.is_empty() { "—" } else { ip };
+            out.push(ConnectedDevice::new(
+                norm.wire_lower.clone(),
+                norm.display_upper,
+                norm.wire_lower,
+                name,
+                display_ip,
+                is_self,
+            ));
+        }
+
+        out.sort_by(|a, b| match (a.is_self, b.is_self) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => natural_case_insensitive_cmp(&a.name, &b.name),
+        });
+        out
+    }
+
+    // MARK: - SMS Parsing
+
+    pub fn parse_sms_capacity(data: &[u8]) -> Option<(usize, usize)> {
+        #[derive(Deserialize)]
+        struct CapWire {
+            sms_nv_total: Option<FlexibleScalar>,
+            sms_nv_rev_total: Option<FlexibleScalar>,
+            sms_nv_send_total: Option<FlexibleScalar>,
+            sms_nv_draftbox_total: Option<FlexibleScalar>,
+        }
+
+        let w: CapWire = serde_json::from_slice(data).ok()?;
+        let raw_total = w.sms_nv_total.and_then(|s| s.int_value());
+        let raw_rev = w.sms_nv_rev_total.and_then(|s| s.int_value());
+        let raw_sent = w.sms_nv_send_total.and_then(|s| s.int_value());
+        let raw_draft = w.sms_nv_draftbox_total.and_then(|s| s.int_value());
+
+        if raw_total.is_none() && raw_rev.is_none() && raw_sent.is_none() {
+            return None;
+        }
+        let total = match raw_total {
+            Some(t) if t > 0 => t as usize,
+            _ => 150,
+        };
+        let used = (raw_rev.unwrap_or(0) + raw_sent.unwrap_or(0) + raw_draft.unwrap_or(0)).max(0)
+            as usize;
+        Some((used, total))
+    }
+
+    pub fn parse_sms_list(data: &[u8], now: SystemTime, tz: CivilTimeZone) -> Vec<SmsItem> {
+        #[derive(Deserialize)]
+        struct RawMsg {
+            id: Option<FlexibleScalar>,
+            number: Option<FlexibleScalar>,
+            content: Option<FlexibleScalar>,
+            date: Option<FlexibleScalar>,
+            tag: Option<FlexibleScalar>,
+            received_all_concat_sms: Option<FlexibleScalar>,
+        }
+        #[derive(Deserialize)]
+        struct ListWire {
+            messages: Option<Vec<RawMsg>>,
+        }
+
+        let Ok(wire) = serde_json::from_slice::<ListWire>(data) else {
+            return Vec::new();
+        };
+
+        let mut seen_ids = HashSet::new();
+        let mut items = Vec::new();
+        for m in wire.messages.unwrap_or_default() {
+            if m.received_all_concat_sms
+                .as_ref()
+                .map(|s| s.trimmed())
+                == Some("0")
+            {
+                continue;
+            }
+            let id = m.id.as_ref().map(|s| s.trimmed()).unwrap_or("");
+            if id.is_empty() || seen_ids.contains(id) {
+                continue;
+            }
+            let tag = match m.tag.as_ref().and_then(|s| s.int_value()) {
+                Some(4) => continue, // Draft skipped before seen_ids
+                Some(code) => SmsTag::from_code(code),
+                None => SmsTag::Unknown,
+            };
+            seen_ids.insert(id.to_string());
+
+            let raw_content = m
+                .content
+                .as_ref()
+                .map(|s| s.string_value.as_str())
+                .unwrap_or("");
+            let body = Self::decode_sms_content(raw_content);
+            let raw_date = m
+                .date
+                .as_ref()
+                .map(|s| s.trimmed().to_string())
+                .unwrap_or_default();
+            let display_time = ZteDateFormatter::format_display_time(&raw_date, now, tz);
+            let number = m
+                .number
+                .as_ref()
+                .map(|s| s.trimmed())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未知号码")
+                .to_string();
+            let otp_code = OtpExtractor::extract_code(&body, tag);
+
+            items.push(SmsItem {
+                id: id.to_string(),
+                number,
+                body,
+                display_time,
+                raw_date,
+                tag,
+                otp_code,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            if let (Ok(ia), Ok(ib)) = (a.id.parse::<i64>(), b.id.parse::<i64>()) {
+                if ia != ib {
+                    return ib.cmp(&ia);
+                }
+            }
+            b.id.cmp(&a.id)
+        });
+        items
+    }
+
+    pub fn decode_sms_content(raw_base64: &str) -> String {
+        let cleaned = raw_base64.trim();
+        if cleaned.is_empty() {
+            return String::new();
+        }
+
+        let b64_compact: String = cleaned
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            .collect();
+        if !b64_compact.is_empty() {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64_compact) {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    return s;
+                }
+            }
+            let rem = b64_compact.len() % 4;
+            if rem != 0 {
+                let mut padded = b64_compact;
+                for _ in 0..(4 - rem) {
+                    padded.push('=');
+                }
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&padded) {
+                    if let Ok(s) = String::from_utf8(bytes) {
+                        return s;
+                    }
+                }
+            }
+        }
+
+        if cleaned.len() >= 4
+            && cleaned.len().is_multiple_of(4)
+            && cleaned.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut units = Vec::with_capacity(cleaned.len() / 4);
+            let mut idx = 0usize;
+            while idx < cleaned.len() {
+                let Ok(unit) = u16::from_str_radix(&cleaned[idx..idx + 4], 16) else {
+                    return raw_base64.to_string();
+                };
+                units.push(unit);
+                idx += 4;
+            }
+            return String::from_utf16_lossy(&units);
+        }
+
+        raw_base64.to_string()
+    }
+
+    // MARK: - Recursive Case-Insensitive Diagnostic Redaction (§3.10)
+
+    const REDACTED_SUBSTRINGS: [&'static str; 16] = [
+        "iccid",
+        "imei",
+        "imsi",
+        "msisdn",
+        "wan_ip",
+        "ipaddr",
+        "ip_addr",
+        "ipv6",
+        "user_ip",
+        "mac",
+        "station_list",
+        "lan_station_list",
+        "ssid",
+        "psk",
+        "passphrase",
+        "password",
+    ];
+
+    const REDACTED_EXACT_TOKENS: [&'static str; 3] = ["ld", "rd", "ad"];
+
+    fn should_redact_diagnostic_key(key: &str) -> bool {
+        let lower = key.to_lowercase();
+        if Self::REDACTED_SUBSTRINGS
+            .iter()
+            .any(|sub| lower.contains(sub))
+        {
+            return true;
+        }
+        if Self::REDACTED_EXACT_TOKENS.contains(&lower.as_str()) {
+            return true;
+        }
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| Self::REDACTED_EXACT_TOKENS.contains(&tok))
+    }
+
+    fn redact_json_node(node: Value) -> Value {
+        match node {
+            Value::Object(map) => {
+                let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+                for (k, v) in map {
+                    if Self::should_redact_diagnostic_key(&k) {
+                        sorted.insert(k, Value::String("<redacted>".to_string()));
+                    } else {
+                        sorted.insert(k, Self::redact_json_node(v));
+                    }
+                }
+                let mut out = serde_json::Map::with_capacity(sorted.len());
+                for (k, v) in sorted {
+                    out.insert(k, v);
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.into_iter().map(Self::redact_json_node).collect()),
+            other => other,
+        }
+    }
+
+    /// Recursively traverses the entire JSON tree (including `network_information` and nested arrays/objects)
+    /// and case-insensitively replaces sensitive identifiers, IPs, MACs, Wi-Fi secrets, and auth nonces with `"<redacted>"`.
+    pub fn redact_diagnostic_payload(data: &[u8]) -> Option<String> {
+        let root: Value = serde_json::from_slice(data).ok()?;
+        if !root.is_object() && !root.is_array() {
+            return None;
+        }
+        let sanitized = Self::redact_json_node(root);
+        serde_json::to_string_pretty(&sanitized).ok()
+    }
+}
+
+fn natural_case_insensitive_cmp(a: &str, b: &str) -> Ordering {
+    let mut ca = a.chars().peekable();
+    let mut cb = b.chars().peekable();
+
+    while let (Some(&xa), Some(&xb)) = (ca.peek(), cb.peek()) {
+        if xa.is_ascii_digit() && xb.is_ascii_digit() {
+            let mut sa = String::new();
+            while let Some(&d) = ca.peek() {
+                if d.is_ascii_digit() {
+                    sa.push(d);
+                    ca.next();
+                } else {
+                    break;
+                }
+            }
+            let mut sb = String::new();
+            while let Some(&d) = cb.peek() {
+                if d.is_ascii_digit() {
+                    sb.push(d);
+                    cb.next();
+                } else {
+                    break;
+                }
+            }
+            let ta = sa.trim_start_matches('0');
+            let tb = sb.trim_start_matches('0');
+            match ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        } else {
+            let la = xa.to_lowercase().to_string();
+            let lb = xb.to_lowercase().to_string();
+            ca.next();
+            cb.next();
+            match la.cmp(&lb) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+    }
+
+    match (ca.peek().is_some(), cb.peek().is_some()) {
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}

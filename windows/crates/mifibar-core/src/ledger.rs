@@ -1,0 +1,1497 @@
+use crate::crypto_validate::{CivilTimeZone, ZteCrypto};
+use crate::models::{SimCardOption, SimSlotScheme, SimTrafficSummary};
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Apple Foundation `Date.timeIntervalSinceReferenceDate` epoch (`2001-01-01 00:00:00 UTC` in Unix seconds).
+/// Ensures 100% JSON compatibility with `com.mifibar.trafficLedger.v1` across macOS and Windows.
+pub const APPLE_REFERENCE_EPOCH_UNIX: f64 = 978_307_200.0;
+
+// MARK: - Pluggable Key-Value Preferences Store (`UserDefaults` / `config.json` Bridge)
+
+pub trait PreferencesStore: Send + Sync {
+    fn has_key(&self, key: &str) -> bool;
+    fn get_string(&self, key: &str) -> Option<String>;
+    fn set_string(&self, key: &str, value: &str);
+    fn get_bool(&self, key: &str) -> Option<bool>;
+    fn set_bool(&self, key: &str, value: bool);
+    fn get_f64(&self, key: &str) -> Option<f64>;
+    fn set_f64(&self, key: &str, value: f64);
+    fn get_string_array(&self, key: &str) -> Option<Vec<String>>;
+    fn set_string_array(&self, key: &str, value: &[String]);
+    fn get_bytes(&self, key: &str) -> Option<Vec<u8>>;
+    fn set_bytes(&self, key: &str, value: &[u8]);
+    fn remove(&self, key: &str);
+}
+
+#[derive(Debug, Clone)]
+enum PrefValue {
+    String(String),
+    Bool(bool),
+    Float(f64),
+    StringArray(Vec<String>),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryPreferencesStore {
+    inner: Arc<Mutex<HashMap<String, PrefValue>>>,
+}
+
+impl InMemoryPreferencesStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PreferencesStore for InMemoryPreferencesStore {
+    fn has_key(&self, key: &str) -> bool {
+        self.inner.lock().unwrap().contains_key(key)
+    }
+
+    fn get_string(&self, key: &str) -> Option<String> {
+        match self.inner.lock().unwrap().get(key)? {
+            PrefValue::String(s) => Some(s.clone()),
+            PrefValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+            PrefValue::Float(f) => Some(f.to_string()),
+            _ => None,
+        }
+    }
+
+    fn set_string(&self, key: &str, value: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), PrefValue::String(value.to_string()));
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.inner.lock().unwrap().get(key)? {
+            PrefValue::Bool(b) => Some(*b),
+            PrefValue::String(s) => s.parse::<bool>().ok(),
+            _ => None,
+        }
+    }
+
+    fn set_bool(&self, key: &str, value: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), PrefValue::Bool(value));
+    }
+
+    fn get_f64(&self, key: &str) -> Option<f64> {
+        match self.inner.lock().unwrap().get(key)? {
+            PrefValue::Float(f) => Some(*f),
+            PrefValue::String(s) => s.parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn set_f64(&self, key: &str, value: f64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), PrefValue::Float(value));
+    }
+
+    fn get_string_array(&self, key: &str) -> Option<Vec<String>> {
+        match self.inner.lock().unwrap().get(key)? {
+            PrefValue::StringArray(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_string_array(&self, key: &str, value: &[String]) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), PrefValue::StringArray(value.to_vec()));
+    }
+
+    fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        match self.inner.lock().unwrap().get(key)? {
+            PrefValue::Bytes(b) => Some(b.clone()),
+            PrefValue::String(s) => Some(s.as_bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    fn set_bytes(&self, key: &str, value: &[u8]) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), PrefValue::Bytes(value.to_vec()));
+    }
+
+    fn remove(&self, key: &str) {
+        self.inner.lock().unwrap().remove(key);
+    }
+}
+
+// MARK: - Apple Reference Date Serde Adapter
+
+pub fn system_time_to_reference_seconds(time: SystemTime) -> f64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs_f64() - APPLE_REFERENCE_EPOCH_UNIX,
+        Err(e) => -(e.duration().as_secs_f64()) - APPLE_REFERENCE_EPOCH_UNIX,
+    }
+}
+
+pub fn reference_seconds_to_system_time(ref_secs: f64) -> SystemTime {
+    let unix_secs = ref_secs + APPLE_REFERENCE_EPOCH_UNIX;
+    if !unix_secs.is_finite() {
+        return UNIX_EPOCH;
+    }
+    if unix_secs >= 0.0 {
+        UNIX_EPOCH + Duration::from_secs_f64(unix_secs)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_secs_f64(-unix_secs))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+pub fn time_interval_since(later: SystemTime, earlier: SystemTime) -> f64 {
+    system_time_to_reference_seconds(later) - system_time_to_reference_seconds(earlier)
+}
+
+mod ref_date_serde {
+    use super::*;
+
+    pub fn serialize<S>(time: &SystemTime, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_f64(system_time_to_reference_seconds(*time))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<SystemTime, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let secs = f64::deserialize(deserializer)?;
+        Ok(reference_seconds_to_system_time(secs))
+    }
+}
+
+mod opt_ref_date_serde {
+    use super::*;
+
+    pub fn serialize<S>(time: &Option<SystemTime>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match time {
+            Some(t) => serializer.serialize_some(&system_time_to_reference_seconds(*t)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<f64>::deserialize(deserializer)?;
+        Ok(opt.map(reference_seconds_to_system_time))
+    }
+}
+
+// MARK: - TrafficLedgerStore
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRecord {
+    pub card_key: String,
+    pub sim_option_raw: String,
+    pub used_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_cycle_key: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_month_key: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_day_key: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_ref_date_serde"
+    )]
+    pub stored_day_start: Option<SystemTime>,
+    pub last_raw_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_raw_time: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_ref_date_serde"
+    )]
+    pub last_sample_at: Option<SystemTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_ref_date_serde"
+    )]
+    pub first_drop_sample_at: Option<SystemTime>,
+    #[serde(rename = "quotaGB", alias = "quotaGb")]
+    pub quota_gb: f64,
+    pub reset_day: i32,
+    #[serde(with = "ref_date_serde")]
+    pub stored_cycle_start: SystemTime,
+    pub pending_drop_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_drop_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_drop_time: Option<u64>,
+    pub needs_reanchor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_pending_quota_edit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_pending_usage_edit: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_observed_card_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_active_sim_raw: Option<String>,
+    #[serde(default)]
+    slot_to_card_key: HashMap<String, String>,
+    #[serde(default)]
+    records: HashMap<String, CardRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedCounters {
+    cycle_bytes: u64,
+    month_bytes: u64,
+    day_bytes: u64,
+    cycle_rolled_over: bool,
+}
+
+struct LedgerInner {
+    tz: CivilTimeZone,
+    state: PersistedState,
+}
+
+/// Thread-safe local anti-reset per-SIM traffic ledger (`1 GB = 1024^3` bytes).
+#[derive(Clone)]
+pub struct TrafficLedgerStore {
+    prefs: Arc<dyn PreferencesStore>,
+    storage_key: String,
+    inner: Arc<Mutex<LedgerInner>>,
+}
+
+impl TrafficLedgerStore {
+    pub const DEFAULT_STORAGE_KEY: &'static str = "com.mifibar.trafficLedger.v1";
+    pub const MAX_SUPPORTED_GB: f64 = 1_048_576.0; // 1 PiB
+    const MAX_FRESH_RESET_UPTIME_SECONDS: u64 = 600; // 10 minutes
+    const MAX_ZERO_START_BYTES_PER_SECOND: u64 = 134_217_728; // 128 MiB/s
+    const ZERO_START_BURST_ALLOWANCE_BYTES: u64 = 67_108_864; // 64 MiB
+    const LIVE_BOUNDARY_TOLERANCE_SECONDS: f64 = 30.0;
+
+    pub fn new(
+        prefs: Arc<dyn PreferencesStore>,
+        storage_key: impl Into<String>,
+        tz: CivilTimeZone,
+    ) -> Self {
+        let key = storage_key.into();
+        let state = prefs
+            .get_bytes(&key)
+            .and_then(|bytes| serde_json::from_slice::<PersistedState>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            prefs,
+            storage_key: key,
+            inner: Arc::new(Mutex::new(LedgerInner { tz, state })),
+        }
+    }
+
+    pub fn with_defaults(prefs: Arc<dyn PreferencesStore>) -> Self {
+        Self::new(prefs, Self::DEFAULT_STORAGE_KEY, CivilTimeZone::current())
+    }
+
+    pub fn set_time_zone(&self, tz: CivilTimeZone) {
+        self.inner.lock().unwrap().tz = tz;
+    }
+
+    pub fn time_zone(&self) -> CivilTimeZone {
+        self.inner.lock().unwrap().tz
+    }
+
+    fn persist_locked(&self, state: &PersistedState) {
+        if let Ok(bytes) = serde_json::to_vec(state) {
+            self.prefs.set_bytes(&self.storage_key, &bytes);
+        }
+    }
+
+    fn sanitize_gb(value: f64) -> f64 {
+        if !value.is_finite() {
+            return 0.0;
+        }
+        value.clamp(0.0, Self::MAX_SUPPORTED_GB)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn is_confirmed_zero_start_reset(
+        previous_raw_bytes: u64,
+        previous_raw_time: Option<u64>,
+        previous_sample_at: Option<SystemTime>,
+        first_drop_bytes: u64,
+        first_drop_time: Option<u64>,
+        confirmed_bytes: u64,
+        confirmed_time: Option<u64>,
+        now: SystemTime,
+    ) -> bool {
+        let (Some(prev_time), Some(drop_time), Some(cur_time)) =
+            (previous_raw_time, first_drop_time, confirmed_time)
+        else {
+            return false;
+        };
+        if cur_time < drop_time || confirmed_bytes < first_drop_bytes {
+            return false;
+        }
+
+        if let Some(prev_at) = previous_sample_at {
+            let wall_elapsed = time_interval_since(now, prev_at);
+            if wall_elapsed > 0.0 {
+                if (cur_time as f64) > wall_elapsed + 15.0 {
+                    return false;
+                }
+            } else if cur_time >= prev_time {
+                return false;
+            }
+        } else if cur_time >= prev_time {
+            return false;
+        }
+
+        if drop_time > Self::MAX_FRESH_RESET_UPTIME_SECONDS
+            || drop_time.saturating_mul(2) > prev_time
+        {
+            return false;
+        }
+
+        let max_plausible = drop_time
+            .saturating_mul(Self::MAX_ZERO_START_BYTES_PER_SECOND)
+            .saturating_add(Self::ZERO_START_BURST_ALLOWANCE_BYTES);
+        if first_drop_bytes > max_plausible {
+            return false;
+        }
+        if first_drop_bytes >= 1_073_741_824
+            && first_drop_bytes.saturating_mul(2) > previous_raw_bytes
+        {
+            return false;
+        }
+        true
+    }
+
+    // MARK: - Card Key & Civil Period Helpers
+
+    pub fn fallback_slot_key(sim: SimCardOption, scheme: SimSlotScheme) -> String {
+        match scheme {
+            SimSlotScheme::F50ProDualPhysicalAndEsim | SimSlotScheme::V50SinglePhysicalAndEsim => {
+                format!("slot:{}", sim.raw_value())
+            }
+            SimSlotScheme::DualSlot01 => format!("slot:dual01:{}", sim.raw_value()),
+            SimSlotScheme::SinglePhysical => format!("slot:single:{}", sim.raw_value()),
+        }
+    }
+
+    pub fn slot_binding_key(sim: SimCardOption, scheme: SimSlotScheme) -> String {
+        match scheme {
+            SimSlotScheme::F50ProDualPhysicalAndEsim | SimSlotScheme::V50SinglePhysicalAndEsim => {
+                sim.raw_value().to_string()
+            }
+            SimSlotScheme::DualSlot01 => format!("dual01:{}", sim.raw_value()),
+            SimSlotScheme::SinglePhysical => format!("single:{}", sim.raw_value()),
+        }
+    }
+
+    pub fn canonical_card_key(
+        sim: SimCardOption,
+        iccid: &str,
+        scheme: SimSlotScheme,
+    ) -> Option<String> {
+        if sim.is_built_in_esim_for(scheme) {
+            return Some(Self::fallback_slot_key(sim, scheme));
+        }
+        let trimmed = iccid.trim();
+        if trimmed.chars().count() >= 10 {
+            return Some(format!("iccid:{}", ZteCrypto::short_card_hash(trimmed)));
+        }
+        match scheme {
+            SimSlotScheme::F50ProDualPhysicalAndEsim | SimSlotScheme::V50SinglePhysicalAndEsim => {
+                None
+            }
+            SimSlotScheme::DualSlot01 | SimSlotScheme::SinglePhysical => {
+                Some(Self::fallback_slot_key(sim, scheme))
+            }
+        }
+    }
+
+    fn storage_key_for_option_locked(
+        state: &PersistedState,
+        option: SimCardOption,
+        scheme: SimSlotScheme,
+    ) -> String {
+        if option.is_built_in_esim_for(scheme) {
+            return Self::fallback_slot_key(option, scheme);
+        }
+        let binding_key = Self::slot_binding_key(option, scheme);
+        if let Some(bound) = state.slot_to_card_key.get(&binding_key) {
+            return bound.clone();
+        }
+        Self::fallback_slot_key(option, scheme)
+    }
+
+    fn recorded_last_active_sim_locked(state: &PersistedState) -> Option<SimCardOption> {
+        state
+            .last_active_sim_raw
+            .as_deref()
+            .and_then(SimCardOption::from_raw)
+    }
+
+    fn default_sim_option_locked(state: &PersistedState, scheme: SimSlotScheme) -> SimCardOption {
+        match scheme {
+            SimSlotScheme::SinglePhysical | SimSlotScheme::V50SinglePhysicalAndEsim => {
+                Self::recorded_last_active_sim_locked(state).unwrap_or(SimCardOption::Sim1)
+            }
+            SimSlotScheme::DualSlot01 | SimSlotScheme::F50ProDualPhysicalAndEsim => {
+                Self::recorded_last_active_sim_locked(state).unwrap_or(SimCardOption::Sim2)
+            }
+        }
+    }
+
+    pub fn day_start(&self, date: SystemTime) -> SystemTime {
+        let tz = self.time_zone();
+        Self::day_start_in_tz(date, tz)
+    }
+
+    pub fn month_start(&self, date: SystemTime) -> SystemTime {
+        let tz = self.time_zone();
+        Self::month_start_in_tz(date, tz)
+    }
+
+    pub fn billing_cycle_start(&self, date: SystemTime, reset_day: i32) -> SystemTime {
+        let tz = self.time_zone();
+        Self::billing_cycle_start_in_tz(date, reset_day, tz)
+    }
+
+    pub fn day_key(&self, date: SystemTime) -> i32 {
+        Self::day_key_in_tz(date, self.time_zone())
+    }
+
+    pub fn month_key(&self, date: SystemTime) -> i32 {
+        Self::month_key_in_tz(date, self.time_zone())
+    }
+
+    pub fn cycle_key(&self, date: SystemTime, reset_day: i32) -> i32 {
+        Self::cycle_key_in_tz(date, reset_day, self.time_zone())
+    }
+
+    fn day_start_in_tz(date: SystemTime, tz: CivilTimeZone) -> SystemTime {
+        let dt = tz.to_datetime(date);
+        tz.make_time(dt.year(), dt.month(), dt.day(), 0, 0, 0)
+            .unwrap_or(date)
+    }
+
+    fn month_start_in_tz(date: SystemTime, tz: CivilTimeZone) -> SystemTime {
+        let dt = tz.to_datetime(date);
+        tz.make_time(dt.year(), dt.month(), 1, 0, 0, 0)
+            .unwrap_or_else(|| Self::day_start_in_tz(date, tz))
+    }
+
+    fn billing_cycle_start_in_tz(date: SystemTime, reset_day: i32, tz: CivilTimeZone) -> SystemTime {
+        let clamped_day = reset_day.clamp(1, 28) as u32;
+        let dt = tz.to_datetime(date);
+        let year = dt.year();
+        let month = dt.month();
+        let day = dt.day();
+
+        let Some(this_month_reset) = tz.make_time(year, month, clamped_day, 0, 0, 0) else {
+            return date;
+        };
+        if day >= clamped_day {
+            this_month_reset
+        } else {
+            let (prev_year, prev_month) = if month == 1 {
+                (year - 1, 12)
+            } else {
+                (year, month - 1)
+            };
+            let prev_date = NaiveDate::from_ymd_opt(prev_year, prev_month, clamped_day);
+            prev_date
+                .and_then(|d| tz.make_time(d.year(), d.month(), d.day(), 0, 0, 0))
+                .unwrap_or(this_month_reset)
+        }
+    }
+
+    fn day_key_in_tz(date: SystemTime, tz: CivilTimeZone) -> i32 {
+        let dt = tz.to_datetime(date);
+        dt.year() * 10_000 + (dt.month() as i32) * 100 + (dt.day() as i32)
+    }
+
+    fn month_key_in_tz(date: SystemTime, tz: CivilTimeZone) -> i32 {
+        let dt = tz.to_datetime(date);
+        dt.year() * 100 + (dt.month() as i32)
+    }
+
+    fn cycle_key_in_tz(date: SystemTime, reset_day: i32, tz: CivilTimeZone) -> i32 {
+        let start = Self::billing_cycle_start_in_tz(date, reset_day, tz);
+        Self::day_key_in_tz(start, tz)
+    }
+
+    fn resolve_counters(rec: &CardRecord, now: SystemTime, tz: CivilTimeZone) -> ResolvedCounters {
+        let cur_cycle_key = Self::cycle_key_in_tz(now, rec.reset_day, tz);
+        let prev_cycle_key = rec
+            .stored_cycle_key
+            .unwrap_or_else(|| Self::day_key_in_tz(rec.stored_cycle_start, tz));
+        let cycle_rolled = cur_cycle_key > prev_cycle_key;
+        let effective_cycle = if cycle_rolled { 0 } else { rec.used_bytes };
+
+        let cur_month_key = Self::month_key_in_tz(now, tz);
+        let effective_month = if let Some(prev_month_key) = rec.stored_month_key {
+            if cur_month_key > prev_month_key {
+                0
+            } else {
+                rec.monthly_used_bytes.unwrap_or(0)
+            }
+        } else {
+            let sample_in_cur_month = rec
+                .last_sample_at
+                .map(|t| Self::month_key_in_tz(t, tz) == cur_month_key)
+                .unwrap_or(false);
+            if !cycle_rolled && ((prev_cycle_key / 100) == cur_month_key || sample_in_cur_month) {
+                rec.used_bytes
+            } else {
+                0
+            }
+        };
+
+        let cur_day_key = Self::day_key_in_tz(now, tz);
+        let prev_day_key = rec
+            .stored_day_key
+            .or_else(|| rec.stored_day_start.map(|t| Self::day_key_in_tz(t, tz)));
+        let raw_day = if let Some(pd) = prev_day_key {
+            if cur_day_key > pd {
+                0
+            } else {
+                rec.daily_used_bytes.unwrap_or(0)
+            }
+        } else {
+            0
+        };
+        let effective_day = raw_day.min(effective_month);
+
+        ResolvedCounters {
+            cycle_bytes: effective_cycle,
+            month_bytes: effective_month,
+            day_bytes: effective_day,
+            cycle_rolled_over: cycle_rolled,
+        }
+    }
+
+    fn settle_period_rollovers(
+        rec: &mut CardRecord,
+        now: SystemTime,
+        tz: CivilTimeZone,
+    ) -> ResolvedCounters {
+        let resolved = Self::resolve_counters(rec, now, tz);
+        rec.used_bytes = resolved.cycle_bytes;
+        rec.monthly_used_bytes = Some(resolved.month_bytes);
+        rec.daily_used_bytes = Some(resolved.day_bytes);
+
+        rec.stored_cycle_start = Self::billing_cycle_start_in_tz(now, rec.reset_day, tz);
+        rec.stored_cycle_key = Some(Self::cycle_key_in_tz(now, rec.reset_day, tz));
+        rec.stored_month_key = Some(Self::month_key_in_tz(now, tz));
+        rec.stored_day_key = Some(Self::day_key_in_tz(now, tz));
+        rec.stored_day_start = Some(Self::day_start_in_tz(now, tz));
+        resolved
+    }
+
+    fn period_credit_for_monotonic_delta(
+        delta: u64,
+        period_start: SystemTime,
+        prev_sample_at: Option<SystemTime>,
+        now: SystemTime,
+    ) -> u64 {
+        let Some(prev_at) = prev_sample_at else {
+            return 0;
+        };
+        if time_interval_since(prev_at, period_start) >= 0.0 {
+            return delta;
+        }
+        if time_interval_since(now, period_start) >= 0.0
+            && time_interval_since(period_start, prev_at) <= Self::LIVE_BOUNDARY_TOLERANCE_SECONDS
+        {
+            return delta;
+        }
+        0
+    }
+
+    fn period_credit_for_confirmed_drop(
+        current: u64,
+        post_drop_delta: u64,
+        is_zero_start: bool,
+        period_start: SystemTime,
+        prev_sample_at: Option<SystemTime>,
+        first_drop_sample_at: Option<SystemTime>,
+        now: SystemTime,
+    ) -> u64 {
+        let anchored_in_period = prev_sample_at
+            .map(|p| time_interval_since(p, period_start) >= 0.0)
+            .unwrap_or(false);
+        if is_zero_start && anchored_in_period {
+            return current;
+        }
+        let live_boundary_cross = prev_sample_at
+            .map(|p| {
+                time_interval_since(p, period_start) < 0.0
+                    && time_interval_since(now, period_start) >= 0.0
+                    && time_interval_since(period_start, p) <= Self::LIVE_BOUNDARY_TOLERANCE_SECONDS
+            })
+            .unwrap_or(false);
+        let first_drop_in_period = first_drop_sample_at
+            .map(|f| time_interval_since(f, period_start) >= 0.0)
+            .unwrap_or(false);
+        let first_drop_boundary_cross = first_drop_sample_at
+            .map(|f| {
+                time_interval_since(f, period_start) < 0.0
+                    && time_interval_since(now, period_start) >= 0.0
+                    && time_interval_since(period_start, f) <= Self::LIVE_BOUNDARY_TOLERANCE_SECONDS
+            })
+            .unwrap_or(false);
+
+        if anchored_in_period
+            || live_boundary_cross
+            || first_drop_in_period
+            || first_drop_boundary_cross
+        {
+            post_drop_delta
+        } else {
+            0
+        }
+    }
+
+    fn apply_calibrated_target_bytes(
+        target_bytes: u64,
+        rec: &mut CardRecord,
+        now: SystemTime,
+        tz: CivilTimeZone,
+    ) {
+        let old_cycle = rec.used_bytes;
+        let old_monthly = rec.monthly_used_bytes.unwrap_or(old_cycle);
+        let cur_month_start_key = Self::month_key_in_tz(now, tz) * 100 + 1;
+        let cur_cycle_start_key = Self::cycle_key_in_tz(now, rec.reset_day, tz);
+
+        let new_monthly = if cur_cycle_start_key == cur_month_start_key {
+            target_bytes
+        } else if cur_month_start_key < cur_cycle_start_key {
+            let pre_cycle_month = old_monthly.saturating_sub(old_cycle);
+            pre_cycle_month.saturating_add(target_bytes)
+        } else {
+            let pre_month_cycle = old_cycle.saturating_sub(old_monthly);
+            target_bytes.saturating_sub(pre_month_cycle)
+        };
+
+        rec.used_bytes = target_bytes;
+        rec.monthly_used_bytes = Some(new_monthly);
+        rec.daily_used_bytes = Some(rec.daily_used_bytes.unwrap_or(0).min(new_monthly));
+    }
+
+    // MARK: - Live Telemetry Ingestion
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_reading(
+        &self,
+        sim: Option<SimCardOption>,
+        iccid: &str,
+        modem_main_state: &str,
+        is_switching_sim: bool,
+        rx_bytes: Option<u64>,
+        tx_bytes: Option<u64>,
+        monthly_time_seconds: Option<u64>,
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) {
+        if is_switching_sim || modem_main_state != "modem_init_complete" {
+            return;
+        }
+        let (Some(sim), Some(rx), Some(tx)) = (sim, rx_bytes, tx_bytes) else {
+            return;
+        };
+        let Some(card_key) = Self::canonical_card_key(sim, iccid, scheme) else {
+            return;
+        };
+
+        let mut guard = self.inner.lock().unwrap();
+        let tz = guard.tz;
+        let state = &mut guard.state;
+
+        let current = rx.wrapping_add(tx);
+        let today_start = Self::day_start_in_tz(now, tz);
+        let cur_month_start = Self::month_start_in_tz(now, tz);
+        let is_first_ever_card = state.last_observed_card_key.is_none();
+        let previous_card_key = state.last_observed_card_key.clone();
+        let fallback_slot_key = Self::fallback_slot_key(sim, scheme);
+        let mut migrated_from_live_fallback_slot = false;
+
+        if fallback_slot_key != card_key {
+            if let Some(preconfig) = state.records.remove(&fallback_slot_key) {
+                if let Some(mut existing) = state.records.remove(&card_key) {
+                    Self::settle_period_rollovers(&mut existing, now, tz);
+                    if preconfig.has_pending_quota_edit == Some(true) {
+                        existing.quota_gb = preconfig.quota_gb;
+                        existing.reset_day = preconfig.reset_day;
+                        existing.stored_cycle_start =
+                            Self::billing_cycle_start_in_tz(now, existing.reset_day, tz);
+                        existing.stored_cycle_key =
+                            Some(Self::cycle_key_in_tz(now, existing.reset_day, tz));
+                    }
+                    if preconfig.has_pending_usage_edit == Some(true) {
+                        let pre_resolved = Self::resolve_counters(&preconfig, now, tz);
+                        if pre_resolved.cycle_bytes == 0 && pre_resolved.month_bytes == 0 {
+                            existing.used_bytes = 0;
+                            existing.monthly_used_bytes = Some(0);
+                            existing.daily_used_bytes = Some(0);
+                        } else {
+                            Self::apply_calibrated_target_bytes(
+                                pre_resolved.cycle_bytes,
+                                &mut existing,
+                                now,
+                                tz,
+                            );
+                        }
+                        existing.needs_reanchor = true;
+                    }
+                    existing.has_pending_quota_edit = None;
+                    existing.has_pending_usage_edit = None;
+                    if previous_card_key.as_deref() == Some(fallback_slot_key.as_str())
+                        && preconfig.has_pending_usage_edit != Some(true)
+                        && !existing.needs_reanchor
+                    {
+                        migrated_from_live_fallback_slot = true;
+                    }
+                    state.records.insert(card_key.clone(), existing);
+                } else {
+                    let mut migrated = preconfig;
+                    migrated.card_key = card_key.clone();
+                    if previous_card_key.as_deref() == Some(fallback_slot_key.as_str())
+                        && migrated.last_sample_at.is_some()
+                        && !migrated.needs_reanchor
+                    {
+                        migrated_from_live_fallback_slot = true;
+                        state.records.insert(card_key.clone(), migrated);
+                    } else {
+                        let pre_resolved = Self::settle_period_rollovers(&mut migrated, now, tz);
+                        if !pre_resolved.cycle_rolled_over
+                            && is_first_ever_card
+                            && migrated.has_pending_usage_edit != Some(true)
+                        {
+                            migrated.used_bytes = current;
+                            migrated.monthly_used_bytes = Some(current);
+                            migrated.daily_used_bytes = Some(0);
+                        }
+                        migrated.last_raw_bytes = current;
+                        migrated.last_raw_time = monthly_time_seconds;
+                        migrated.last_sample_at = Some(now);
+                        migrated.first_drop_sample_at = None;
+                        migrated.needs_reanchor = false;
+                        migrated.pending_drop_count = 0;
+                        migrated.pending_drop_bytes = None;
+                        migrated.pending_drop_time = None;
+                        migrated.has_pending_quota_edit = None;
+                        migrated.has_pending_usage_edit = None;
+                        state.records.insert(card_key.clone(), migrated);
+                    }
+                }
+            }
+        }
+
+        // Unbind old tray slot within the same slot scheme namespace if physical SIM moved trays
+        let binding_key = Self::slot_binding_key(sim, scheme);
+        state.slot_to_card_key.retain(|slot_key, bound_key| {
+            if bound_key == &card_key && slot_key != &binding_key {
+                let same_ns = match scheme {
+                    SimSlotScheme::F50ProDualPhysicalAndEsim
+                    | SimSlotScheme::V50SinglePhysicalAndEsim => !slot_key.contains(':'),
+                    SimSlotScheme::DualSlot01 => slot_key.starts_with("dual01:"),
+                    SimSlotScheme::SinglePhysical => slot_key.starts_with("single:"),
+                };
+                !same_ns
+            } else {
+                true
+            }
+        });
+        state.slot_to_card_key.insert(binding_key, card_key.clone());
+        state.last_active_sim_raw = Some(sim.raw_value().to_string());
+
+        let Some(mut record) = state.records.remove(&card_key) else {
+            let cycle_start = Self::billing_cycle_start_in_tz(now, 1, tz);
+            let initial_used = if is_first_ever_card { current } else { 0 };
+            let created = CardRecord {
+                card_key: card_key.clone(),
+                sim_option_raw: sim.raw_value().to_string(),
+                used_bytes: initial_used,
+                stored_cycle_key: Some(Self::cycle_key_in_tz(now, 1, tz)),
+                monthly_used_bytes: Some(initial_used),
+                stored_month_key: Some(Self::month_key_in_tz(now, tz)),
+                daily_used_bytes: Some(0),
+                stored_day_key: Some(Self::day_key_in_tz(now, tz)),
+                stored_day_start: Some(today_start),
+                last_raw_bytes: current,
+                last_raw_time: monthly_time_seconds,
+                last_sample_at: Some(now),
+                first_drop_sample_at: None,
+                quota_gb: 0.0,
+                reset_day: 1,
+                stored_cycle_start: cycle_start,
+                pending_drop_count: 0,
+                pending_drop_bytes: None,
+                pending_drop_time: None,
+                needs_reanchor: false,
+                has_pending_quota_edit: None,
+                has_pending_usage_edit: None,
+            };
+            state.records.insert(card_key.clone(), created);
+            state.last_observed_card_key = Some(card_key);
+            self.persist_locked(state);
+            return;
+        };
+
+        record.sim_option_raw = sim.raw_value().to_string();
+        let prev_sample_at = record.last_sample_at;
+        let cur_cycle_start = Self::billing_cycle_start_in_tz(now, record.reset_day, tz);
+
+        let had_first_connect_quota_only = is_first_ever_card
+            && record.has_pending_quota_edit == Some(true)
+            && record.has_pending_usage_edit != Some(true);
+
+        Self::settle_period_rollovers(&mut record, now, tz);
+
+        if had_first_connect_quota_only {
+            record.used_bytes = current;
+            record.monthly_used_bytes = Some(current);
+            record.daily_used_bytes = Some(0);
+        }
+        record.has_pending_quota_edit = None;
+        record.has_pending_usage_edit = None;
+
+        if (previous_card_key.as_deref() != Some(card_key.as_str())
+            && !migrated_from_live_fallback_slot)
+            || record.needs_reanchor
+        {
+            record.last_raw_bytes = current;
+            record.last_raw_time = monthly_time_seconds;
+            record.last_sample_at = Some(now);
+            record.first_drop_sample_at = None;
+            record.pending_drop_count = 0;
+            record.pending_drop_bytes = None;
+            record.pending_drop_time = None;
+            record.needs_reanchor = false;
+            state.records.insert(card_key.clone(), record);
+            state.last_observed_card_key = Some(card_key);
+            self.persist_locked(state);
+            return;
+        }
+
+        // Reject transient `0` modem glitch when `flux_monthly_time` did NOT drop
+        if current == 0
+            && record.last_raw_bytes > 0
+            && matches!(
+                (monthly_time_seconds, record.last_raw_time),
+                (Some(cur_t), Some(prev_t)) if prev_t > 0 && cur_t >= prev_t
+            )
+        {
+            state.records.insert(card_key, record);
+            return;
+        }
+
+        let time_dropped = matches!(
+            (monthly_time_seconds, record.last_raw_time),
+            (Some(cur_t), Some(prev_t)) if cur_t < prev_t
+        );
+
+        if current < record.last_raw_bytes || time_dropped {
+            let dropped_further = if record.pending_drop_count >= 1 {
+                record
+                    .pending_drop_bytes
+                    .is_some_and(|prev_b| current < prev_b)
+                    || matches!(
+                        (monthly_time_seconds, record.pending_drop_time),
+                        (Some(cur_t), Some(prev_dt)) if cur_t < prev_dt
+                    )
+            } else {
+                false
+            };
+
+            if record.pending_drop_count == 0 || dropped_further {
+                record.pending_drop_count = 1;
+                record.pending_drop_bytes = Some(current);
+                record.pending_drop_time = monthly_time_seconds;
+                record.first_drop_sample_at = Some(now);
+            } else {
+                let first_drop_bytes = record.pending_drop_bytes.unwrap_or(current);
+                let first_drop_time = record.pending_drop_time.or(monthly_time_seconds);
+                let first_drop_at = record.first_drop_sample_at;
+                let is_zero_start = Self::is_confirmed_zero_start_reset(
+                    record.last_raw_bytes,
+                    record.last_raw_time,
+                    prev_sample_at,
+                    first_drop_bytes,
+                    first_drop_time,
+                    current,
+                    monthly_time_seconds,
+                    now,
+                );
+                let post_drop_delta = current.saturating_sub(first_drop_bytes);
+
+                let cycle_credit = Self::period_credit_for_confirmed_drop(
+                    current,
+                    post_drop_delta,
+                    is_zero_start,
+                    cur_cycle_start,
+                    prev_sample_at,
+                    first_drop_at,
+                    now,
+                );
+                let month_credit = Self::period_credit_for_confirmed_drop(
+                    current,
+                    post_drop_delta,
+                    is_zero_start,
+                    cur_month_start,
+                    prev_sample_at,
+                    first_drop_at,
+                    now,
+                );
+                let day_credit = Self::period_credit_for_confirmed_drop(
+                    current,
+                    post_drop_delta,
+                    is_zero_start,
+                    today_start,
+                    prev_sample_at,
+                    first_drop_at,
+                    now,
+                );
+
+                record.used_bytes = record.used_bytes.saturating_add(cycle_credit);
+                let new_month = record
+                    .monthly_used_bytes
+                    .unwrap_or(0)
+                    .saturating_add(month_credit);
+                record.monthly_used_bytes = Some(new_month);
+                record.daily_used_bytes = Some(
+                    record
+                        .daily_used_bytes
+                        .unwrap_or(0)
+                        .saturating_add(day_credit)
+                        .min(new_month),
+                );
+                record.last_raw_bytes = current;
+                record.last_raw_time = monthly_time_seconds;
+                record.last_sample_at = Some(now);
+                record.first_drop_sample_at = None;
+                record.pending_drop_count = 0;
+                record.pending_drop_bytes = None;
+                record.pending_drop_time = None;
+            }
+        } else {
+            let delta = current - record.last_raw_bytes;
+            let cycle_delta = Self::period_credit_for_monotonic_delta(
+                delta,
+                cur_cycle_start,
+                prev_sample_at,
+                now,
+            );
+            let month_delta = Self::period_credit_for_monotonic_delta(
+                delta,
+                cur_month_start,
+                prev_sample_at,
+                now,
+            );
+            let day_delta =
+                Self::period_credit_for_monotonic_delta(delta, today_start, prev_sample_at, now);
+
+            record.used_bytes = record.used_bytes.saturating_add(cycle_delta);
+            let new_month = record
+                .monthly_used_bytes
+                .unwrap_or(0)
+                .saturating_add(month_delta);
+            record.monthly_used_bytes = Some(new_month);
+            record.daily_used_bytes = Some(
+                record
+                    .daily_used_bytes
+                    .unwrap_or(0)
+                    .saturating_add(day_delta)
+                    .min(new_month),
+            );
+            record.last_raw_bytes = current;
+            record.last_raw_time = monthly_time_seconds;
+            record.last_sample_at = Some(now);
+            record.first_drop_sample_at = None;
+            record.pending_drop_count = 0;
+            record.pending_drop_bytes = None;
+            record.pending_drop_time = None;
+        }
+
+        state.records.insert(card_key.clone(), record);
+        state.last_observed_card_key = Some(card_key);
+        self.persist_locked(state);
+    }
+
+    // MARK: - Queries & Local Mutations
+
+    pub fn recorded_last_active_sim(&self) -> Option<SimCardOption> {
+        let guard = self.inner.lock().unwrap();
+        Self::recorded_last_active_sim_locked(&guard.state)
+    }
+
+    pub fn last_active_sim(&self) -> SimCardOption {
+        self.recorded_last_active_sim()
+            .unwrap_or(SimCardOption::Sim2)
+    }
+
+    pub fn has_record(&self, card: SimCardOption, scheme: SimSlotScheme) -> bool {
+        let guard = self.inner.lock().unwrap();
+        let key = Self::storage_key_for_option_locked(&guard.state, card, scheme);
+        guard.state.records.contains_key(&key)
+    }
+
+    pub fn has_pending_drop_confirmation(
+        &self,
+        card: Option<SimCardOption>,
+        scheme: SimSlotScheme,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap();
+        let target = card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scheme));
+        let key = Self::storage_key_for_option_locked(&guard.state, target, scheme);
+        guard
+            .state
+            .records
+            .get(&key)
+            .is_some_and(|r| r.pending_drop_count >= 1)
+    }
+
+    pub fn summary(
+        &self,
+        card: Option<SimCardOption>,
+        scheme: SimSlotScheme,
+        live_device_raw_bytes: Option<u64>,
+        now: SystemTime,
+    ) -> SimTrafficSummary {
+        let guard = self.inner.lock().unwrap();
+        let target = card.unwrap_or_else(|| Self::default_sim_option_locked(&guard.state, scheme));
+        let key = Self::storage_key_for_option_locked(&guard.state, target, scheme);
+        if let Some(rec) = guard.state.records.get(&key) {
+            let resolved = Self::resolve_counters(rec, now, guard.tz);
+            let dev_bytes = live_device_raw_bytes.unwrap_or(rec.last_raw_bytes);
+            return SimTrafficSummary::new(
+                target.short_title_for(scheme),
+                resolved.cycle_bytes,
+                resolved.day_bytes,
+                dev_bytes,
+                rec.quota_gb,
+                rec.reset_day,
+            );
+        }
+        SimTrafficSummary::new(
+            target.short_title_for(scheme),
+            0,
+            0,
+            live_device_raw_bytes.unwrap_or(0),
+            0.0,
+            1,
+        )
+    }
+
+    pub fn save_quota(
+        &self,
+        card: SimCardOption,
+        scheme: SimSlotScheme,
+        quota_gb: f64,
+        reset_day: i32,
+        now: SystemTime,
+    ) {
+        let clamped_day = reset_day.clamp(1, 28);
+        let clean_quota = Self::sanitize_gb(quota_gb);
+
+        let mut guard = self.inner.lock().unwrap();
+        let tz = guard.tz;
+        let state = &mut guard.state;
+        let key = Self::storage_key_for_option_locked(state, card, scheme);
+        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let new_cycle = Self::billing_cycle_start_in_tz(now, clamped_day, tz);
+        let new_cycle_key = Self::cycle_key_in_tz(now, clamped_day, tz);
+        let today_start = Self::day_start_in_tz(now, tz);
+
+        if let Some(mut rec) = state.records.remove(&key) {
+            let settled = Self::settle_period_rollovers(&mut rec, now, tz);
+            if settled.cycle_rolled_over {
+                rec.first_drop_sample_at = None;
+                rec.pending_drop_count = 0;
+                rec.pending_drop_bytes = None;
+                rec.pending_drop_time = None;
+                rec.needs_reanchor = true;
+            }
+            rec.quota_gb = clean_quota;
+            rec.reset_day = clamped_day;
+            rec.stored_cycle_start = new_cycle;
+            rec.stored_cycle_key = Some(new_cycle_key);
+            if (key == fallback_key && !card.is_built_in_esim_for(scheme))
+                || (state.last_observed_card_key.is_none() && rec.last_sample_at.is_none())
+            {
+                rec.has_pending_quota_edit = Some(true);
+            }
+            state.records.insert(key, rec);
+        } else {
+            state.records.insert(
+                key.clone(),
+                CardRecord {
+                    card_key: key,
+                    sim_option_raw: card.raw_value().to_string(),
+                    used_bytes: 0,
+                    stored_cycle_key: Some(new_cycle_key),
+                    monthly_used_bytes: Some(0),
+                    stored_month_key: Some(Self::month_key_in_tz(now, tz)),
+                    daily_used_bytes: Some(0),
+                    stored_day_key: Some(Self::day_key_in_tz(now, tz)),
+                    stored_day_start: Some(today_start),
+                    last_raw_bytes: 0,
+                    last_raw_time: None,
+                    last_sample_at: None,
+                    first_drop_sample_at: None,
+                    quota_gb: clean_quota,
+                    reset_day: clamped_day,
+                    stored_cycle_start: new_cycle,
+                    pending_drop_count: 0,
+                    pending_drop_bytes: None,
+                    pending_drop_time: None,
+                    needs_reanchor: true,
+                    has_pending_quota_edit: Some(true),
+                    has_pending_usage_edit: None,
+                },
+            );
+        }
+        self.persist_locked(state);
+    }
+
+    pub fn calibrate_usage(
+        &self,
+        card: SimCardOption,
+        scheme: SimSlotScheme,
+        used_gb: f64,
+        current_online_raw_bytes: Option<u64>,
+        is_currently_active_card: bool,
+        now: SystemTime,
+    ) {
+        let clamped_used = Self::sanitize_gb(used_gb);
+        let target_bytes = (clamped_used * SimTrafficSummary::BYTES_PER_GIB) as u64;
+
+        let mut guard = self.inner.lock().unwrap();
+        let tz = guard.tz;
+        let state = &mut guard.state;
+        let key = Self::storage_key_for_option_locked(state, card, scheme);
+        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let has_live_anchor = is_currently_active_card && current_online_raw_bytes.is_some();
+        let today_start = Self::day_start_in_tz(now, tz);
+
+        if let Some(mut rec) = state.records.remove(&key) {
+            Self::settle_period_rollovers(&mut rec, now, tz);
+            Self::apply_calibrated_target_bytes(target_bytes, &mut rec, now, tz);
+            rec.last_raw_time = None;
+            rec.first_drop_sample_at = None;
+            rec.pending_drop_count = 0;
+            rec.pending_drop_bytes = None;
+            rec.pending_drop_time = None;
+            if let Some(raw) = current_online_raw_bytes.filter(|_| is_currently_active_card) {
+                rec.last_raw_bytes = raw;
+                rec.last_sample_at = Some(now);
+                rec.needs_reanchor = false;
+                rec.has_pending_quota_edit = None;
+                rec.has_pending_usage_edit = None;
+            } else {
+                rec.last_sample_at = None;
+                rec.needs_reanchor = true;
+                if (!card.is_built_in_esim_for(scheme) && key == fallback_key)
+                    || state.last_observed_card_key.is_none()
+                {
+                    rec.has_pending_usage_edit = Some(true);
+                }
+            }
+            state.records.insert(key, rec);
+        } else {
+            let cycle_start = Self::billing_cycle_start_in_tz(now, 1, tz);
+            let raw = if is_currently_active_card {
+                current_online_raw_bytes.unwrap_or(0)
+            } else {
+                0
+            };
+            state.records.insert(
+                key.clone(),
+                CardRecord {
+                    card_key: key,
+                    sim_option_raw: card.raw_value().to_string(),
+                    used_bytes: target_bytes,
+                    stored_cycle_key: Some(Self::cycle_key_in_tz(now, 1, tz)),
+                    monthly_used_bytes: Some(target_bytes),
+                    stored_month_key: Some(Self::month_key_in_tz(now, tz)),
+                    daily_used_bytes: Some(0),
+                    stored_day_key: Some(Self::day_key_in_tz(now, tz)),
+                    stored_day_start: Some(today_start),
+                    last_raw_bytes: raw,
+                    last_raw_time: None,
+                    last_sample_at: if has_live_anchor { Some(now) } else { None },
+                    first_drop_sample_at: None,
+                    quota_gb: 0.0,
+                    reset_day: 1,
+                    stored_cycle_start: cycle_start,
+                    pending_drop_count: 0,
+                    pending_drop_bytes: None,
+                    pending_drop_time: None,
+                    needs_reanchor: !has_live_anchor,
+                    has_pending_quota_edit: None,
+                    has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
+                },
+            );
+        }
+        self.persist_locked(state);
+    }
+
+    pub fn reset_usage(
+        &self,
+        card: SimCardOption,
+        scheme: SimSlotScheme,
+        current_online_raw_bytes: Option<u64>,
+        is_currently_active_card: bool,
+        now: SystemTime,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        let tz = guard.tz;
+        let state = &mut guard.state;
+        let key = Self::storage_key_for_option_locked(state, card, scheme);
+        let fallback_key = Self::fallback_slot_key(card, scheme);
+        let has_live_anchor = is_currently_active_card && current_online_raw_bytes.is_some();
+        let today_start = Self::day_start_in_tz(now, tz);
+
+        if let Some(mut rec) = state.records.remove(&key) {
+            Self::settle_period_rollovers(&mut rec, now, tz);
+            rec.used_bytes = 0;
+            rec.monthly_used_bytes = Some(0);
+            rec.daily_used_bytes = Some(0);
+            rec.last_raw_time = None;
+            rec.first_drop_sample_at = None;
+            rec.pending_drop_count = 0;
+            rec.pending_drop_bytes = None;
+            rec.pending_drop_time = None;
+            if let Some(raw) = current_online_raw_bytes.filter(|_| is_currently_active_card) {
+                rec.last_raw_bytes = raw;
+                rec.last_sample_at = Some(now);
+                rec.needs_reanchor = false;
+                rec.has_pending_quota_edit = None;
+                rec.has_pending_usage_edit = None;
+            } else {
+                rec.last_sample_at = None;
+                rec.needs_reanchor = true;
+                if (!card.is_built_in_esim_for(scheme) && key == fallback_key)
+                    || state.last_observed_card_key.is_none()
+                {
+                    rec.has_pending_usage_edit = Some(true);
+                }
+            }
+            state.records.insert(key, rec);
+        } else {
+            let cycle_start = Self::billing_cycle_start_in_tz(now, 1, tz);
+            let raw = if is_currently_active_card {
+                current_online_raw_bytes.unwrap_or(0)
+            } else {
+                0
+            };
+            state.records.insert(
+                key.clone(),
+                CardRecord {
+                    card_key: key,
+                    sim_option_raw: card.raw_value().to_string(),
+                    used_bytes: 0,
+                    stored_cycle_key: Some(Self::cycle_key_in_tz(now, 1, tz)),
+                    monthly_used_bytes: Some(0),
+                    stored_month_key: Some(Self::month_key_in_tz(now, tz)),
+                    daily_used_bytes: Some(0),
+                    stored_day_key: Some(Self::day_key_in_tz(now, tz)),
+                    stored_day_start: Some(today_start),
+                    last_raw_bytes: raw,
+                    last_raw_time: None,
+                    last_sample_at: if has_live_anchor { Some(now) } else { None },
+                    first_drop_sample_at: None,
+                    quota_gb: 0.0,
+                    reset_day: 1,
+                    stored_cycle_start: cycle_start,
+                    pending_drop_count: 0,
+                    pending_drop_bytes: None,
+                    pending_drop_time: None,
+                    needs_reanchor: !has_live_anchor,
+                    has_pending_quota_edit: None,
+                    has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
+                },
+            );
+        }
+        self.persist_locked(state);
+    }
+
+    pub fn last_offline_hint(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        preferred_sim: Option<SimCardOption>,
+        now: SystemTime,
+    ) -> String {
+        let valid_slots: &[SimCardOption] = if supported_cards.is_empty() {
+            &SimCardOption::ALL_CASES
+        } else {
+            supported_cards
+        };
+
+        let resolved_card = {
+            let guard = self.inner.lock().unwrap();
+            let has_rec = |c: SimCardOption| {
+                let k = Self::storage_key_for_option_locked(&guard.state, c, scheme);
+                guard.state.records.contains_key(&k)
+            };
+            if let Some(pref) = preferred_sim.filter(|p| valid_slots.contains(p) && has_rec(*p)) {
+                Some(pref)
+            } else if let Some(last) = Self::recorded_last_active_sim_locked(&guard.state)
+                .filter(|l| valid_slots.contains(l) && has_rec(*l))
+            {
+                Some(last)
+            } else {
+                valid_slots.iter().copied().find(|&c| has_rec(c))
+            }
+        };
+
+        let Some(target) = resolved_card else {
+            return String::new();
+        };
+        let sum = self.summary(Some(target), scheme, None, now);
+        format!(
+            "上次本地记录：{} {:.2} GB（{}）",
+            sum.cycle_used_label(),
+            sum.used_gb,
+            target.short_title_for(scheme)
+        )
+    }
+
+    pub fn total_current_cycle_used_bytes(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> u64 {
+        let guard = self.inner.lock().unwrap();
+        let slots: &[SimCardOption] = if supported_cards.is_empty() {
+            &SimCardOption::ALL_CASES
+        } else {
+            supported_cards
+        };
+        let active_keys: HashSet<String> = slots
+            .iter()
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .collect();
+        let mut total = 0u64;
+        for key in active_keys {
+            if let Some(rec) = guard.state.records.get(&key) {
+                let resolved = Self::resolve_counters(rec, now, guard.tz);
+                total = total.saturating_add(resolved.cycle_bytes);
+            }
+        }
+        total
+    }
+
+    pub fn total_current_cycle_used_gb(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> f64 {
+        (self.total_current_cycle_used_bytes(supported_cards, scheme, now) as f64)
+            / SimTrafficSummary::BYTES_PER_GIB
+    }
+
+    pub fn total_current_month_used_bytes(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> u64 {
+        let guard = self.inner.lock().unwrap();
+        let slots: &[SimCardOption] = if supported_cards.is_empty() {
+            &SimCardOption::ALL_CASES
+        } else {
+            supported_cards
+        };
+        let active_keys: HashSet<String> = slots
+            .iter()
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .collect();
+        let mut total = 0u64;
+        for key in active_keys {
+            if let Some(rec) = guard.state.records.get(&key) {
+                let resolved = Self::resolve_counters(rec, now, guard.tz);
+                total = total.saturating_add(resolved.month_bytes);
+            }
+        }
+        total
+    }
+
+    pub fn total_current_month_used_gb(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> f64 {
+        (self.total_current_month_used_bytes(supported_cards, scheme, now) as f64)
+            / SimTrafficSummary::BYTES_PER_GIB
+    }
+
+    pub fn total_today_used_bytes(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> u64 {
+        let guard = self.inner.lock().unwrap();
+        let slots: &[SimCardOption] = if supported_cards.is_empty() {
+            &SimCardOption::ALL_CASES
+        } else {
+            supported_cards
+        };
+        let active_keys: HashSet<String> = slots
+            .iter()
+            .map(|&c| Self::storage_key_for_option_locked(&guard.state, c, scheme))
+            .collect();
+        let mut total = 0u64;
+        for key in active_keys {
+            if let Some(rec) = guard.state.records.get(&key) {
+                let resolved = Self::resolve_counters(rec, now, guard.tz);
+                total = total.saturating_add(resolved.day_bytes);
+            }
+        }
+        total
+    }
+
+    pub fn total_today_used_gb(
+        &self,
+        supported_cards: &[SimCardOption],
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) -> f64 {
+        (self.total_today_used_bytes(supported_cards, scheme, now) as f64)
+            / SimTrafficSummary::BYTES_PER_GIB
+    }
+}
