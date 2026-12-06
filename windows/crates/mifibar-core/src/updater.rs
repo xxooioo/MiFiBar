@@ -128,6 +128,7 @@ pub enum AppUpdateError {
     NetworkFailed(String),
     InvalidReleasePayload,
     MissingDownloadAsset,
+    MissingDownloadAssetAtVersion(String),
     MissingChecksum,
     SizeMismatch { expected: u64, actual: u64 },
     ChecksumMismatch,
@@ -157,7 +158,9 @@ impl fmt::Display for AppUpdateError {
                 }
             }
             Self::InvalidReleasePayload => write!(f, "更新服务器返回的数据格式无效"),
-            Self::MissingDownloadAsset => write!(f, "未在最新发布中找到 Windows 安装包附件"),
+            Self::MissingDownloadAsset | Self::MissingDownloadAssetAtVersion(_) => {
+                write!(f, "未在最新发布中找到 Windows 安装包附件")
+            }
             Self::MissingChecksum => write!(f, "未找到安装包 SHA-256 校验信息，已中止更新"),
             Self::SizeMismatch { .. } => write!(f, "安装包下载不完整，请重试"),
             Self::ChecksumMismatch => write!(f, "安装包 SHA-256 校验未通过，已放弃替换"),
@@ -538,7 +541,7 @@ impl UpdateFeedSource for GitHubReleaseSource {
             let list: Vec<WireRelease> = serde_json::from_slice(&resp.body)
                 .map_err(|_| AppUpdateError::InvalidReleasePayload)?;
             let mut best: Option<(SemanticVersion, AvailableRelease)> = None;
-            let mut saw_valid_tag_without_asset = false;
+            let mut highest_missing_asset_ver: Option<SemanticVersion> = None;
 
             for wire in list {
                 if wire.draft == Some(true) {
@@ -565,7 +568,12 @@ impl UpdateFeedSource for GitHubReleaseSource {
                         }
                     }
                     Err(AppUpdateError::MissingDownloadAsset) => {
-                        saw_valid_tag_without_asset = true;
+                        if highest_missing_asset_ver
+                            .as_ref()
+                            .is_none_or(|prev| &semver > prev)
+                        {
+                            highest_missing_asset_ver = Some(semver);
+                        }
                     }
                     Err(_) => continue,
                 }
@@ -574,8 +582,10 @@ impl UpdateFeedSource for GitHubReleaseSource {
             if let Some((_, rel)) = best {
                 return Ok(rel);
             }
-            if saw_valid_tag_without_asset {
-                return Err(AppUpdateError::MissingDownloadAsset);
+            if let Some(ver) = highest_missing_asset_ver {
+                return Err(AppUpdateError::MissingDownloadAssetAtVersion(
+                    ver.to_string(),
+                ));
             }
             return Err(AppUpdateError::InvalidReleasePayload);
         }
@@ -587,7 +597,13 @@ impl UpdateFeedSource for GitHubReleaseSource {
         }
         let semver = Self::parse_tag_for_platform(&wire.tag_name, self.platform)
             .ok_or(AppUpdateError::InvalidReleasePayload)?;
-        self.make_available_release(wire, semver, false)
+        match self.make_available_release(wire, semver.clone(), false) {
+            Ok(rel) => Ok(rel),
+            Err(AppUpdateError::MissingDownloadAsset) => Err(
+                AppUpdateError::MissingDownloadAssetAtVersion(semver.to_string()),
+            ),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -883,7 +899,7 @@ impl DefaultUpdateEnvironment {
 
 impl Default for DefaultUpdateEnvironment {
     fn default() -> Self {
-        Self::new("1.2.0")
+        Self::new(env!("CARGO_PKG_VERSION"))
     }
 }
 
@@ -1013,6 +1029,14 @@ impl AppUpdater {
                     }
                 }
                 Err(AppUpdateError::Cancelled) => return Err(AppUpdateError::Cancelled),
+                Err(AppUpdateError::MissingDownloadAssetAtVersion(ver)) => {
+                    if let Some(tag_semver) = SemanticVersion::parse(&ver) {
+                        if tag_semver <= current_semver {
+                            return Ok(None);
+                        }
+                    }
+                    last_error = Some(AppUpdateError::MissingDownloadAsset);
+                }
                 Err(err) => {
                     last_error = Some(err);
                 }

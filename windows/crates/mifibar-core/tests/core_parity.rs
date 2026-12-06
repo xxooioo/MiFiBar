@@ -5999,4 +5999,55 @@ async fn dual_channel_preview_and_stable_update_routing() {
     };
     assert_eq!(gh_higher_stable.version, "1.1.3");
     assert!(!gh_higher_stable.is_prerelease);
+
+    // 7. Preview-installed client on stable channel (`includePrereleaseUpdates == false`):
+    //    CNB `latest-windows.json` 404 + GitHub `releases/latest` is an older/equal macOS-only
+    //    release (`v1.0.9`, no `.exe`) -> reports UpToDate instead of MissingDownloadAsset;
+    //    a newer `v1.2.0` release missing `.exe` still surfaces MissingDownloadAsset.
+    vm.set_include_prerelease_updates(false);
+    {
+        let mut g = transport.state.lock().unwrap();
+        g.cnb_stable_json = Some((404, "Not Found".to_string()));
+        g.github_latest_json = Some((
+            200,
+            format!(
+                r#"{{
+                  "tag_name": "v1.0.9",
+                  "body": "macOS-only baseline",
+                  "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.0.9",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [{{"name": "MiFiBar-macOS-universal.zip", "size": 2000, "digest": "sha256:{sha_a}", "browser_download_url": "https://example.com/mac-109.zip"}}]
+                }}"#
+            ),
+        ));
+    }
+    vm.check_for_updates().await;
+    assert_eq!(
+        vm.update_state(),
+        AppUpdateState::UpToDate {
+            checked_version: "1.0.9".to_string()
+        }
+    );
+
+    transport.state.lock().unwrap().github_latest_json = Some((
+        200,
+        format!(
+            r#"{{
+              "tag_name": "v1.2.0",
+              "body": "Broken newer release without Windows installer",
+              "html_url": "https://github.com/xxooioo/MiFiBar/releases/tag/v1.2.0",
+              "draft": false,
+              "prerelease": false,
+              "assets": [{{"name": "MiFiBar-macOS-universal.zip", "size": 2000, "digest": "sha256:{sha_a}", "browser_download_url": "https://example.com/mac-120.zip"}}]
+            }}"#
+        ),
+    ));
+    vm.check_for_updates().await;
+    match vm.update_state() {
+        AppUpdateState::Failed { message, .. } => {
+            assert!(message.contains("Windows 安装包"));
+        }
+        other => panic!("expected MissingDownloadAsset failure for newer v1.2.0, got {other:?}"),
+    }
 }
