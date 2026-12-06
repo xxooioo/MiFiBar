@@ -402,24 +402,32 @@ struct SettingsView: View {
                 HStack(spacing: 2) {
                     ForEach(cards) { card in
                         let isSelected = (selectedQuotaCard == card)
+                        let cardHasGap = viewModel.trafficSummary(for: card).hasPossibleGap
                         Button {
                             selectedQuotaCard = card
                             loadQuotaFields(for: card)
                         } label: {
-                            Text(card.shortTitle(for: scheme))
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                                .foregroundColor(isSelected ? theme.text : theme.muted)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
-                                .padding(.horizontal, 2)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(isSelected ? theme.card : Color.clear)
-                                        .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
-                                )
-                                .contentShape(Rectangle())
+                            HStack(spacing: 3) {
+                                Text(card.shortTitle(for: scheme))
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                    .foregroundColor(isSelected ? theme.text : theme.muted)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                if cardHasGap {
+                                    Circle()
+                                        .fill(theme.orange)
+                                        .frame(width: 5, height: 5)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? theme.card : Color.clear)
+                                    .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
+                            )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
                     }
@@ -428,6 +436,41 @@ struct SettingsView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(theme.track)
+                )
+            }
+
+            if summary.hasPossibleGap {
+                HStack(alignment: .center, spacing: 6) {
+                    Circle()
+                        .fill(theme.orange)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(summary.gapNoticeText(now: viewModel.currentNow))
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        viewModel.dismissTrafficGapWarning(for: selectedQuotaCard)
+                    } label: {
+                        Text("忽略")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.orange)
+                            .underline()
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MagpieButtonStyle(pressScale: 0.96))
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.orange.opacity(theme.isDark ? 0.13 : 0.09))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(theme.orange.opacity(theme.isDark ? 0.32 : 0.26), lineWidth: 1)
                 )
             }
 
@@ -1005,13 +1048,8 @@ struct SettingsView: View {
                 }
 
                 if !release.releaseNotes.isEmpty {
-                    Text(release.releaseNotes)
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.text)
-                        .lineSpacing(2.5)
-                        .lineLimit(8)
+                    MagpieReleaseNotesBox(text: release.releaseNotes, maxHeight: 124)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(9)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(theme.canvas)
@@ -1020,6 +1058,7 @@ struct SettingsView: View {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(theme.hairline, lineWidth: 1)
                         )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 if canReplaceInPlace {
@@ -1388,8 +1427,16 @@ struct SettingsView: View {
         isPasswordVisible = false
         isConfirmingClearPassword = false
         viewModel.clearConnectionFeedback()
-        selectedQuotaCard = viewModel.preferredQuotaSim
-        loadQuotaFields(for: selectedQuotaCard)
+        if let pendingCard = viewModel.consumePendingCalibrationCard() {
+            selectedQuotaCard = pendingCard
+            loadQuotaFields(for: pendingCard)
+            let summary = viewModel.trafficSummary(for: pendingCard)
+            calibrateGBDraft = String(format: "%.2f", summary.usedGB)
+            isCalibrateOpen = true
+        } else {
+            selectedQuotaCard = viewModel.preferredQuotaSim
+            loadQuotaFields(for: selectedQuotaCard)
+        }
         customHexDraft = viewModel.customAccentHex ?? theme.accentHex
     }
 

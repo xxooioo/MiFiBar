@@ -85,6 +85,8 @@ export interface SimTrafficSummary {
   remainingGB: number;
   progressFraction: number;
   isOverQuota: boolean;
+  hasPossibleGap?: boolean;
+  gapNoticeText?: string | null;
 }
 
 export interface SimCardSlotDto {

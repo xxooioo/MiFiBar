@@ -1,6 +1,6 @@
 use crate::crypto_validate::{CivilTimeZone, ZteCrypto};
 use crate::models::{SimCardOption, SimSlotScheme, SimTrafficSummary};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Timelike};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -258,6 +258,14 @@ pub struct CardRecord {
     pub has_pending_quota_edit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_pending_usage_edit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_cycle_key: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_ref_date_serde"
+    )]
+    pub last_gap_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -279,6 +287,8 @@ struct ResolvedCounters {
     month_bytes: u64,
     day_bytes: u64,
     cycle_rolled_over: bool,
+    has_possible_gap: bool,
+    last_gap_at: Option<SystemTime>,
 }
 
 struct LedgerInner {
@@ -615,6 +625,12 @@ impl TrafficLedgerStore {
             .unwrap_or_else(|| Self::day_key_in_tz(rec.stored_cycle_start, tz));
         let cycle_rolled = cur_cycle_key > prev_cycle_key;
         let effective_cycle = if cycle_rolled { 0 } else { rec.used_bytes };
+        let has_possible_gap = !cycle_rolled && rec.gap_cycle_key == Some(cur_cycle_key);
+        let active_gap_at = if has_possible_gap {
+            rec.last_gap_at
+        } else {
+            None
+        };
 
         let cur_month_key = Self::month_key_in_tz(now, tz);
         let effective_month = if let Some(prev_month_key) = rec.stored_month_key {
@@ -655,6 +671,8 @@ impl TrafficLedgerStore {
             month_bytes: effective_month,
             day_bytes: effective_day,
             cycle_rolled_over: cycle_rolled,
+            has_possible_gap,
+            last_gap_at: active_gap_at,
         }
     }
 
@@ -667,6 +685,10 @@ impl TrafficLedgerStore {
         rec.used_bytes = resolved.cycle_bytes;
         rec.monthly_used_bytes = Some(resolved.month_bytes);
         rec.daily_used_bytes = Some(resolved.day_bytes);
+        if !resolved.has_possible_gap {
+            rec.gap_cycle_key = None;
+            rec.last_gap_at = None;
+        }
 
         rec.stored_cycle_start = Self::billing_cycle_start_in_tz(now, rec.reset_day, tz);
         rec.stored_cycle_key = Some(Self::cycle_key_in_tz(now, rec.reset_day, tz));
@@ -674,6 +696,36 @@ impl TrafficLedgerStore {
         rec.stored_day_key = Some(Self::day_key_in_tz(now, tz));
         rec.stored_day_start = Some(Self::day_start_in_tz(now, tz));
         resolved
+    }
+
+    fn format_gap_notice_in_tz(
+        gap_at: Option<SystemTime>,
+        now: SystemTime,
+        tz: CivilTimeZone,
+    ) -> String {
+        let Some(gap_time) = gap_at else {
+            return "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记".to_string();
+        };
+        let gap_dt = tz.to_datetime(gap_time);
+        let now_dt = tz.to_datetime(now);
+        if gap_dt.year() == now_dt.year()
+            && gap_dt.month() == now_dt.month()
+            && gap_dt.day() == now_dt.day()
+        {
+            format!(
+                "今日 {:02}:{:02} 检测到随身 Wi-Fi 重启，离线期间流量可能漏记",
+                gap_dt.hour(),
+                gap_dt.minute()
+            )
+        } else {
+            format!(
+                "{:02}-{:02} {:02}:{:02} 检测到随身 Wi-Fi 重启，离线期间流量可能漏记",
+                gap_dt.month(),
+                gap_dt.day(),
+                gap_dt.hour(),
+                gap_dt.minute()
+            )
+        }
     }
 
     fn period_credit_for_monotonic_delta(
@@ -812,10 +864,13 @@ impl TrafficLedgerStore {
                     if preconfig.has_pending_quota_edit == Some(true) {
                         existing.quota_gb = preconfig.quota_gb;
                         existing.reset_day = preconfig.reset_day;
+                        let updated_cycle_key = Self::cycle_key_in_tz(now, existing.reset_day, tz);
+                        if existing.gap_cycle_key.is_some() {
+                            existing.gap_cycle_key = Some(updated_cycle_key);
+                        }
                         existing.stored_cycle_start =
                             Self::billing_cycle_start_in_tz(now, existing.reset_day, tz);
-                        existing.stored_cycle_key =
-                            Some(Self::cycle_key_in_tz(now, existing.reset_day, tz));
+                        existing.stored_cycle_key = Some(updated_cycle_key);
                     }
                     if preconfig.has_pending_usage_edit == Some(true) {
                         let pre_resolved = Self::resolve_counters(&preconfig, now, tz);
@@ -831,6 +886,8 @@ impl TrafficLedgerStore {
                                 tz,
                             );
                         }
+                        existing.gap_cycle_key = None;
+                        existing.last_gap_at = None;
                         existing.needs_reanchor = true;
                     }
                     existing.has_pending_quota_edit = None;
@@ -844,6 +901,9 @@ impl TrafficLedgerStore {
                         // accumulated while ICCID was temporarily absent.
                         if let Some(pre_sample_at) = preconfig.last_sample_at {
                             let pre_resolved = Self::resolve_counters(&preconfig, now, tz);
+                            let existing_cycle_start =
+                                Self::billing_cycle_start_in_tz(now, existing.reset_day, tz);
+                            let existing_prev_sample_at = existing.last_sample_at;
                             if preconfig.last_raw_bytes < existing.last_raw_bytes {
                                 existing.used_bytes =
                                     existing.used_bytes.saturating_add(pre_resolved.cycle_bytes);
@@ -859,6 +919,20 @@ impl TrafficLedgerStore {
                                         .saturating_add(pre_resolved.day_bytes)
                                         .min(new_month),
                                 );
+                                if pre_resolved.has_possible_gap
+                                    || existing_prev_sample_at
+                                        .is_some_and(|prev_at| prev_at >= existing_cycle_start)
+                                {
+                                    existing.gap_cycle_key = Some(
+                                        existing.stored_cycle_key.unwrap_or_else(|| {
+                                            Self::cycle_key_in_tz(now, existing.reset_day, tz)
+                                        }),
+                                    );
+                                    existing.last_gap_at = pre_resolved
+                                        .last_gap_at
+                                        .or(preconfig.first_drop_sample_at)
+                                        .or(Some(pre_sample_at));
+                                }
                                 existing.last_raw_bytes = preconfig.last_raw_bytes;
                                 existing.last_raw_time = preconfig.last_raw_time;
                                 existing.last_sample_at = Some(pre_sample_at);
@@ -869,10 +943,9 @@ impl TrafficLedgerStore {
                             } else if pre_resolved.cycle_bytes > 0
                                 || pre_resolved.month_bytes > 0
                                 || pre_resolved.day_bytes > 0
+                                || pre_resolved.has_possible_gap
                             {
                                 let gap = preconfig.last_raw_bytes - existing.last_raw_bytes;
-                                let existing_cycle_start =
-                                    Self::billing_cycle_start_in_tz(now, existing.reset_day, tz);
                                 let cycle_credit = Self::period_credit_for_monotonic_delta(
                                     gap,
                                     existing_cycle_start,
@@ -908,6 +981,15 @@ impl TrafficLedgerStore {
                                         .saturating_add(day_credit)
                                         .min(new_month),
                                 );
+                                if pre_resolved.has_possible_gap {
+                                    existing.gap_cycle_key = Some(
+                                        existing.stored_cycle_key.unwrap_or_else(|| {
+                                            Self::cycle_key_in_tz(now, existing.reset_day, tz)
+                                        }),
+                                    );
+                                    existing.last_gap_at =
+                                        pre_resolved.last_gap_at.or(existing.last_gap_at);
+                                }
                                 existing.last_raw_bytes = preconfig.last_raw_bytes;
                                 existing.last_raw_time = preconfig.last_raw_time;
                                 existing.last_sample_at = Some(pre_sample_at);
@@ -938,6 +1020,8 @@ impl TrafficLedgerStore {
                             migrated.monthly_used_bytes = Some(current);
                             migrated.daily_used_bytes = Some(0);
                         }
+                        migrated.gap_cycle_key = None;
+                        migrated.last_gap_at = None;
                         migrated.last_raw_bytes = current;
                         migrated.last_raw_time = monthly_time_seconds;
                         migrated.last_sample_at = Some(now);
@@ -1013,6 +1097,8 @@ impl TrafficLedgerStore {
                 needs_reanchor: false,
                 has_pending_quota_edit: None,
                 has_pending_usage_edit: None,
+                gap_cycle_key: None,
+                last_gap_at: None,
             };
             state.records.insert(card_key.clone(), created);
             state.last_observed_card_key = Some(card_key);
@@ -1149,6 +1235,36 @@ impl TrafficLedgerStore {
                         .saturating_add(day_credit)
                         .min(new_month),
                 );
+
+                let anchored_in_cycle =
+                    prev_sample_at.is_some_and(|prev_at| prev_at >= cur_cycle_start);
+                let pre_reboot_blind_seconds = prev_sample_at.map_or(0.0, |prev_at| {
+                    let ref_at = first_drop_at.unwrap_or(now);
+                    let elapsed = time_interval_since(ref_at, prev_at).max(0.0);
+                    let up_after_reset =
+                        first_drop_time.or(monthly_time_seconds).unwrap_or(0) as f64;
+                    (elapsed - up_after_reset).max(0.0)
+                });
+                let missed_post_reset_in_cur_cycle = !anchored_in_cycle
+                    && first_drop_at.unwrap_or(now) >= cur_cycle_start
+                    && first_drop_bytes > 0
+                    && cycle_credit < current;
+
+                let should_mark_cycle_gap = if anchored_in_cycle {
+                    !is_zero_start
+                        || pre_reboot_blind_seconds > (Self::MAX_FRESH_RESET_UPTIME_SECONDS as f64)
+                } else {
+                    missed_post_reset_in_cur_cycle
+                };
+                if should_mark_cycle_gap {
+                    record.gap_cycle_key = Some(
+                        record
+                            .stored_cycle_key
+                            .unwrap_or_else(|| Self::cycle_key_in_tz(now, record.reset_day, tz)),
+                    );
+                    record.last_gap_at = Some(first_drop_at.unwrap_or(now));
+                }
+
                 record.last_raw_bytes = current;
                 record.last_raw_time = monthly_time_seconds;
                 record.last_sample_at = Some(now);
@@ -1212,7 +1328,9 @@ impl TrafficLedgerStore {
             || record.first_drop_sample_at != record_before.first_drop_sample_at
             || record.needs_reanchor != record_before.needs_reanchor
             || record.has_pending_quota_edit != record_before.has_pending_quota_edit
-            || record.has_pending_usage_edit != record_before.has_pending_usage_edit;
+            || record.has_pending_usage_edit != record_before.has_pending_usage_edit
+            || record.gap_cycle_key != record_before.gap_cycle_key
+            || record.last_gap_at != record_before.last_gap_at;
 
         state.records.insert(card_key.clone(), record);
         state.last_observed_card_key = Some(card_key);
@@ -1279,6 +1397,9 @@ impl TrafficLedgerStore {
         if let Some(rec) = guard.state.records.get(&key) {
             let resolved = Self::resolve_counters(rec, now, guard.tz);
             let dev_bytes = live_device_raw_bytes.unwrap_or(rec.last_raw_bytes);
+            let gap_notice = resolved
+                .has_possible_gap
+                .then(|| Self::format_gap_notice_in_tz(resolved.last_gap_at, now, guard.tz));
             return SimTrafficSummary::new(
                 target.short_title_for(scheme),
                 resolved.cycle_bytes,
@@ -1286,7 +1407,8 @@ impl TrafficLedgerStore {
                 dev_bytes,
                 rec.quota_gb,
                 rec.reset_day,
-            );
+            )
+            .with_gap(resolved.has_possible_gap, gap_notice);
         }
         SimTrafficSummary::new(
             target.short_title_for(scheme),
@@ -1325,7 +1447,11 @@ impl TrafficLedgerStore {
                 rec.pending_drop_count = 0;
                 rec.pending_drop_bytes = None;
                 rec.pending_drop_time = None;
+                rec.gap_cycle_key = None;
+                rec.last_gap_at = None;
                 rec.needs_reanchor = true;
+            } else if rec.gap_cycle_key.is_some() {
+                rec.gap_cycle_key = Some(new_cycle_key);
             }
             rec.quota_gb = clean_quota;
             rec.reset_day = clamped_day;
@@ -1363,6 +1489,8 @@ impl TrafficLedgerStore {
                     needs_reanchor: true,
                     has_pending_quota_edit: Some(true),
                     has_pending_usage_edit: None,
+                    gap_cycle_key: None,
+                    last_gap_at: None,
                 },
             );
         }
@@ -1392,6 +1520,8 @@ impl TrafficLedgerStore {
         if let Some(mut rec) = state.records.remove(&key) {
             Self::settle_period_rollovers(&mut rec, now, tz);
             Self::apply_calibrated_target_bytes(target_bytes, &mut rec, now, tz);
+            rec.gap_cycle_key = None;
+            rec.last_gap_at = None;
             rec.last_raw_time = None;
             rec.first_drop_sample_at = None;
             rec.pending_drop_count = 0;
@@ -1445,6 +1575,8 @@ impl TrafficLedgerStore {
                     needs_reanchor: !has_live_anchor,
                     has_pending_quota_edit: None,
                     has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
+                    gap_cycle_key: None,
+                    last_gap_at: None,
                 },
             );
         }
@@ -1472,6 +1604,8 @@ impl TrafficLedgerStore {
             rec.used_bytes = 0;
             rec.monthly_used_bytes = Some(0);
             rec.daily_used_bytes = Some(0);
+            rec.gap_cycle_key = None;
+            rec.last_gap_at = None;
             rec.last_raw_time = None;
             rec.first_drop_sample_at = None;
             rec.pending_drop_count = 0;
@@ -1525,9 +1659,34 @@ impl TrafficLedgerStore {
                     needs_reanchor: !has_live_anchor,
                     has_pending_quota_edit: None,
                     has_pending_usage_edit: if !has_live_anchor { Some(true) } else { None },
+                    gap_cycle_key: None,
+                    last_gap_at: None,
                 },
             );
         }
+        self.persist_locked(&mut guard, now);
+    }
+
+    pub fn dismiss_gap_warning(
+        &self,
+        card: SimCardOption,
+        scheme: SimSlotScheme,
+        now: SystemTime,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        let tz = guard.tz;
+        let key = Self::storage_key_for_option_locked(&guard.state, card, scheme);
+        let Some(mut rec) = guard.state.records.remove(&key) else {
+            return;
+        };
+        Self::settle_period_rollovers(&mut rec, now, tz);
+        if rec.gap_cycle_key.is_none() && rec.last_gap_at.is_none() {
+            guard.state.records.insert(key, rec);
+            return;
+        }
+        rec.gap_cycle_key = None;
+        rec.last_gap_at = None;
+        guard.state.records.insert(key, rec);
         self.persist_locked(&mut guard, now);
     }
 
@@ -1693,6 +1852,9 @@ impl TrafficLedgerStore {
         if let Some(rec) = state.records.get(&key) {
             let resolved = Self::resolve_counters(rec, now, tz);
             let dev_bytes = live_device_raw_bytes.unwrap_or(rec.last_raw_bytes);
+            let gap_notice = resolved
+                .has_possible_gap
+                .then(|| Self::format_gap_notice_in_tz(resolved.last_gap_at, now, tz));
             return SimTrafficSummary::new(
                 target.short_title_for(scheme),
                 resolved.cycle_bytes,
@@ -1700,7 +1862,8 @@ impl TrafficLedgerStore {
                 dev_bytes,
                 rec.quota_gb,
                 rec.reset_day,
-            );
+            )
+            .with_gap(resolved.has_possible_gap, gap_notice);
         }
         SimTrafficSummary::new(
             target.short_title_for(scheme),

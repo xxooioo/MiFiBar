@@ -83,6 +83,10 @@ export const HostIpc = {
     return invoke<boolean>("reset_local_usage", { cardRaw });
   },
 
+  dismissTrafficGapWarning(cardRaw: string): Promise<boolean> {
+    return invoke<boolean>("dismiss_traffic_gap_warning", { cardRaw });
+  },
+
   showValidationToast(message: string): Promise<void> {
     return invoke<void>("show_validation_toast", { message });
   },

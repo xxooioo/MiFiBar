@@ -458,6 +458,15 @@ pub fn reset_local_usage(card_raw: String, state: State<'_, ManagedAppState>) ->
 }
 
 #[tauri::command]
+pub fn dismiss_traffic_gap_warning(card_raw: String, state: State<'_, ManagedAppState>) -> bool {
+    let Some(card) = SimCardOption::from_raw(card_raw.trim()) else {
+        return false;
+    };
+    state.vm.dismiss_traffic_gap_warning(card);
+    true
+}
+
+#[tauri::command]
 pub fn show_validation_toast(message: String, state: State<'_, ManagedAppState>) {
     state.vm.show_toast(message, false, None);
 }

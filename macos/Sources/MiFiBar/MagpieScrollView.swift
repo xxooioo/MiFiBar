@@ -412,3 +412,255 @@ final class MagpieThinOverlayScroller: NSScroller {
         NSBezierPath(roundedRect: drawRect, xRadius: width * 0.5, yRadius: width * 0.5).fill()
     }
 }
+
+// MARK: - Height-Capped Read-Only Release Notes Box (Adaptive Height + Boundary Wheel Pass-Through)
+
+/// Read-only multiline text container with adaptive height up to `maxHeight`:
+/// - Short text (`<= maxHeight`): shrinks to exact text height with zero blank space and zero scrollbar.
+/// - Long text (`> maxHeight`): caps at `maxHeight`, displays the zero-gutter `MagpieOverlayScrollBarView`
+///   (immune to `AppleShowScrollBars=Always` / external mouse `.legacy` scrollers), never steals first-responder focus,
+///   and forwards boundary wheel/trackpad gestures to the enclosing `SettingsView` scroll view without trapping scroll.
+struct MagpieReleaseNotesBox: NSViewRepresentable {
+    let text: String
+    var maxHeight: CGFloat = 124
+    @Environment(\.magpieTheme) private var theme
+
+    func makeNSView(context: Context) -> CappedReleaseNotesNSView {
+        let view = CappedReleaseNotesNSView()
+        view.apply(text: text, textColor: NSColor(theme.text), isDark: theme.isDark)
+        return view
+    }
+
+    func updateNSView(_ nsView: CappedReleaseNotesNSView, context: Context) {
+        nsView.apply(text: text, textColor: NSColor(theme.text), isDark: theme.isDark)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CappedReleaseNotesNSView, context: Context) -> CGSize? {
+        let proposedWidth = proposal.width ?? 320
+        guard proposedWidth.isFinite, proposedWidth > 24 else { return nil }
+        let docHeight = nsView.measuredDocumentHeight(forWidth: proposedWidth)
+        let clampedHeight = min(maxHeight, max(24, docHeight))
+        return CGSize(width: proposedWidth, height: clampedHeight)
+    }
+}
+
+@MainActor
+final class CappedReleaseNotesNSView: NSView {
+    private let scrollView = PassThroughNotesScrollView()
+    private let textView = NonFocusableNotesTextView()
+    private let barView = MagpieOverlayScrollBarView()
+    private var clipBoundsObserver: NSObjectProtocol?
+
+    private var currentText: String = ""
+    private var lastAppliedIsDark: Bool?
+    private var lastMeasuredWidth: CGFloat = -1
+    private var cachedDocHeight: CGFloat = 24
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupSubviews()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupSubviews()
+    }
+
+    deinit {
+        if let token = clipBoundsObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func setupSubviews() {
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScrollElasticity = .none
+        scrollView.horizontalScrollElasticity = .none
+
+        textView.drawsBackground = false
+        textView.isEditable = false
+        textView.isSelectable = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.textContainerInset = NSSize(width: 9, height: 8)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+        scrollView.documentView = textView
+        barView.scrollView = scrollView
+
+        addSubview(scrollView)
+        addSubview(barView)
+
+        let clipView = scrollView.contentView
+        clipView.postsBoundsChangedNotifications = true
+        clipBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshBarMetrics()
+            }
+        }
+    }
+
+    func apply(text: String, textColor: NSColor, isDark: Bool) {
+        let textChanged = (currentText != text)
+        let darkChanged = (lastAppliedIsDark != isDark)
+
+        if darkChanged {
+            lastAppliedIsDark = isDark
+            barView.isDark = isDark
+            barView.needsDisplay = true
+        }
+
+        if textChanged {
+            currentText = text
+            lastMeasuredWidth = -1
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 2.5
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraph,
+            ]
+            textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: attrs))
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            invalidateIntrinsicContentSize()
+            needsLayout = true
+        } else if let storage = textView.textStorage, storage.length > 0 {
+            let existingColor = storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            if existingColor != textColor {
+                storage.addAttribute(.foregroundColor, value: textColor, range: NSRange(location: 0, length: storage.length))
+                textView.needsDisplay = true
+            }
+        }
+    }
+
+    func measuredDocumentHeight(forWidth width: CGFloat) -> CGFloat {
+        let cleanWidth = floor(width)
+        if abs(cleanWidth - lastMeasuredWidth) < 0.5 {
+            return cachedDocHeight
+        }
+        guard let container = textView.textContainer, let layoutManager = textView.layoutManager else {
+            return 24
+        }
+        let insetW = textView.textContainerInset.width * 2
+        let targetContainerW = max(16, cleanWidth - insetW)
+        if abs(container.containerSize.width - targetContainerW) > 0.25 {
+            container.containerSize = NSSize(width: targetContainerW, height: CGFloat.greatestFiniteMagnitude)
+        }
+        layoutManager.ensureLayout(for: container)
+        let used = layoutManager.usedRect(for: container)
+        let totalH = ceil(used.height + textView.textContainerInset.height * 2)
+        lastMeasuredWidth = cleanWidth
+        cachedDocHeight = max(24, totalH)
+        return cachedDocHeight
+    }
+
+    override func layout() {
+        super.layout()
+        scrollView.frame = bounds
+        let barW: CGFloat = 10
+        barView.frame = NSRect(x: max(0, bounds.width - barW), y: 0, width: barW, height: bounds.height)
+
+        let docW = max(16, bounds.width)
+        let docH = max(bounds.height, measuredDocumentHeight(forWidth: docW))
+        if abs(textView.frame.width - docW) > 0.25 || abs(textView.frame.height - docH) > 0.25 {
+            textView.frame = NSRect(x: 0, y: 0, width: docW, height: docH)
+        }
+        if docH <= bounds.height + 0.5, scrollView.contentView.bounds.origin.y != 0 {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        refreshBarMetrics()
+    }
+
+    private func refreshBarMetrics() {
+        if scrollView.hasVerticalScroller {
+            scrollView.hasVerticalScroller = false
+        }
+        let clipBounds = scrollView.contentView.bounds
+        let viewH = clipBounds.height
+        let docH = textView.frame.height
+        let offsetY: CGFloat
+        if scrollView.contentView.isFlipped {
+            offsetY = clipBounds.origin.y
+        } else {
+            offsetY = max(0, docH - viewH - clipBounds.origin.y)
+        }
+        barView.updateMetrics(viewportHeight: viewH, documentHeight: docH, offsetY: offsetY)
+    }
+}
+
+private final class NonFocusableNotesTextView: NSTextView {
+    override var acceptsFirstResponder: Bool { false }
+
+    override func resetCursorRects() {
+        // Keep standard arrow cursor on read-only non-selectable release notes.
+    }
+}
+
+private final class PassThroughNotesScrollView: NSScrollView {
+    private var currentVerticalOffset: CGFloat {
+        let clipBounds = contentView.bounds
+        let docH = documentView?.frame.height ?? 0
+        if contentView.isFlipped {
+            return clipBounds.origin.y
+        }
+        return max(0, docH - clipBounds.height - clipBounds.origin.y)
+    }
+
+    private func forwardToOuterScrollView(_ event: NSEvent) {
+        if let outer = superview?.enclosingScrollView {
+            outer.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let viewH = contentView.bounds.height
+        let docH = documentView?.frame.height ?? 0
+        let maxOffset = docH - viewH
+
+        // When notes fit completely without scrolling, pass 100% of wheel/momentum events to SettingsView.
+        guard maxOffset > 0.5 else {
+            forwardToOuterScrollView(event)
+            return
+        }
+
+        // Pass predominantly horizontal gestures upstream.
+        guard abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) else {
+            forwardToOuterScrollView(event)
+            return
+        }
+
+        let offsetY = currentVerticalOffset
+        let atTop = offsetY <= 0.5
+        let atBottom = offsetY >= maxOffset - 0.5
+
+        // AppKit convention: scrollingDeltaY > 0 scrolls up toward top; scrollingDeltaY < 0 scrolls down toward bottom.
+        if (atTop && event.scrollingDeltaY > 0) || (atBottom && event.scrollingDeltaY < 0) {
+            // Forward active finger / mouse-wheel input to SettingsView; absorb coasting momentum at boundary so card stays steady.
+            if event.momentumPhase.isEmpty {
+                forwardToOuterScrollView(event)
+            }
+            return
+        }
+
+        super.scrollWheel(with: event)
+    }
+}

@@ -385,6 +385,7 @@ fn main() {
             commands::save_local_quota,
             commands::calibrate_local_usage,
             commands::reset_local_usage,
+            commands::dismiss_traffic_gap_warning,
             commands::show_validation_toast,
             commands::check_has_saved_password,
             commands::save_and_test_connection,

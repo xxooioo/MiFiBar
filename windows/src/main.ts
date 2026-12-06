@@ -538,6 +538,47 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     case "open-settings":
       openSettingsWithFreshDrafts();
       break;
+    case "open-settings-calibrate": {
+      const targetCard =
+        (dataset.card as SimCardRaw | undefined) ??
+        currentState?.snapshot?.activeSim ??
+        currentState?.preferredQuotaSim ??
+        "11";
+      openSettingsWithFreshDrafts();
+      settingsUi.selectedQuotaSim = targetCard;
+      settingsUi.isQuotaDraftInitializedForSim = null;
+      settingsUi.isCalibrateOpen = true;
+      settingsUi.isConfirmingZeroReset = false;
+      renderApp();
+      setLiveInputValue("quota-gb-input", settingsUi.quotaGbDraft);
+      setLiveInputValue("reset-day-input", settingsUi.resetDayDraft);
+      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
+      break;
+    }
+    case "dismiss-traffic-gap": {
+      const card =
+        (dataset.card as SimCardRaw | undefined) ??
+        settingsUi.selectedQuotaSim ??
+        currentState?.snapshot?.activeSim ??
+        currentState?.preferredQuotaSim ??
+        "11";
+      if (currentState) {
+        const activeRaw =
+          currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
+        if (activeRaw === card) {
+          currentState.activeTraffic.hasPossibleGap = false;
+          currentState.activeTraffic.gapNoticeText = null;
+        }
+        const slot = currentState.cardDetails.find((c) => c.rawValue === card);
+        if (slot) {
+          slot.traffic.hasPossibleGap = false;
+          slot.traffic.gapNoticeText = null;
+        }
+      }
+      renderApp();
+      void HostIpc.dismissTrafficGapWarning(card);
+      break;
+    }
     case "close-settings":
       deferredQueue.invalidatePendingForOptimisticClick();
       if (currentState) {
@@ -687,6 +728,19 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       }
       settingsUi.isCalibrateOpen = false;
       settingsUi.isConfirmingZeroReset = false;
+      if (currentState) {
+        const activeRaw =
+          currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
+        if (activeRaw === card) {
+          currentState.activeTraffic.hasPossibleGap = false;
+          currentState.activeTraffic.gapNoticeText = null;
+        }
+        const slot = currentState.cardDetails.find((c) => c.rawValue === card);
+        if (slot) {
+          slot.traffic.hasPossibleGap = false;
+          slot.traffic.gapNoticeText = null;
+        }
+      }
       renderApp();
       void HostIpc.calibrateLocalUsage(card, val);
       break;
@@ -701,6 +755,19 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         settingsUi.isConfirmingZeroReset = false;
         settingsUi.isCalibrateOpen = false;
         settingsUi.calibrateGbDraft = "0.00";
+        if (currentState) {
+          const activeRaw =
+            currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
+          if (activeRaw === card) {
+            currentState.activeTraffic.hasPossibleGap = false;
+            currentState.activeTraffic.gapNoticeText = null;
+          }
+          const slot = currentState.cardDetails.find((c) => c.rawValue === card);
+          if (slot) {
+            slot.traffic.hasPossibleGap = false;
+            slot.traffic.gapNoticeText = null;
+          }
+        }
         renderApp();
         void HostIpc.resetLocalUsage(card);
       }

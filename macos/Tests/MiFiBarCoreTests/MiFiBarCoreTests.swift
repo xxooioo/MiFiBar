@@ -5047,4 +5047,194 @@ struct MiFiBarCoreTests {
         #expect(unlockedViaEmpty.snapshot.isLockedAwaitingReadPassword == false)
         #expect(transport.lock.withLock { transport.loginDigests.count } == 2)
     }
+
+    @Test("Traffic ledger possible-gap warning: distinguishes computer vs MiFi reboot, ignores awake quick reboot, flags offline/rollback gaps, and clears on calibrate/dismiss/new cycle")
+    @MainActor
+    func trafficLedgerPossibleGapLifecycleAndLegacyCompat() throws {
+        let suiteName = "com.mifibar.tests.gaplifecycle.\(UUID().uuidString)"
+        let defs = UserDefaults(suiteName: suiteName)!
+        defer { defs.removePersistentDomain(forName: suiteName) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let giB: UInt64 = 1_073_741_824
+        let iccid = "89860300000000008888"
+
+        // 0. Legacy v1.1.2 JSON without `gapCycleKey` / `lastGapAt` decodes cleanly with `hasPossibleGap == false`
+        let legacyJSON = """
+        {
+          "lastObservedCardKey": "iccid:LEGACY",
+          "lastActiveSimRaw": "12",
+          "slotToCardKey": {"12": "iccid:LEGACY"},
+          "records": {
+            "iccid:LEGACY": {
+              "cardKey": "iccid:LEGACY",
+              "simOptionRaw": "12",
+              "usedBytes": 1073741824,
+              "storedCycleKey": 20261201,
+              "monthlyUsedBytes": 1073741824,
+              "storedMonthKey": 202612,
+              "dailyUsedBytes": 0,
+              "storedDayKey": 20261207,
+              "lastRawBytes": 1073741824,
+              "lastRawTime": 3600,
+              "quotaGB": 100,
+              "resetDay": 1,
+              "storedCycleStart": 817747200,
+              "pendingDropCount": 0,
+              "needsReanchor": false
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        defs.set(legacyJSON, forKey: "legacyLedger")
+        let legacyStore = TrafficLedgerStore(defaults: defs, storageKey: "legacyLedger", calendar: cal)
+        let dec7Noon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 0, second: 0))!
+        let legacySum = legacyStore.summary(for: .sim2, now: dec7Noon)
+        #expect(abs(legacySum.usedGB - 1.0) < 0.001)
+        #expect(legacySum.hasPossibleGap == false)
+
+        let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+        let t0 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 9, minute: 0, second: 0))!
+
+        // 1. Seed 10 GiB, then simulate pure computer reboot / 3h sleep while pocket Wi-Fi stays powered on (10 -> 13 GiB)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 5_000, now: t0
+        )
+        let t1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 0, second: 0))!
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 13 * giB, txBytes: 0, monthlyTimeSeconds: 15_800, now: t1
+        )
+        let afterPcReboot = store.summary(for: .sim2, now: t1)
+        #expect(abs(afterPcReboot.usedGB - 13.0) < 0.001)
+        #expect(afterPcReboot.hasPossibleGap == false)
+
+        // 2. Awake desk quick pocket Wi-Fi unplug/reboot (`preRebootBlindSeconds = 300s <= 600s`, `isZeroStart == true`) -> NO false alarm!
+        let tAwakeDrop1 = t1.addingTimeInterval(330) // 12:05:30, router up 30s -> blind window = 300s
+        let tAwakeDrop2 = t1.addingTimeInterval(333)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.2 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 30, now: tAwakeDrop1
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.3 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 33, now: tAwakeDrop2
+        )
+        let afterAwakeReboot = store.summary(for: .sim2, now: tAwakeDrop2)
+        #expect(abs(afterAwakeReboot.usedGB - 13.3) < 0.001)
+        #expect(afterAwakeReboot.hasPossibleGap == false)
+
+        // Normal awake usage before closing lid (`0.3 -> 0.5 GiB`, `monthlyTime = 1500s` -> `13.5 GiB`, no gap)
+        let tBeforeLidClose = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 30, second: 0))!
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 1_500, now: tBeforeLidClose
+        )
+        #expect(abs(store.summary(for: .sim2, now: tBeforeLidClose).usedGB - 13.5) < 0.001)
+        #expect(store.summary(for: .sim2, now: tBeforeLidClose).hasPossibleGap == false)
+
+        // 3. Laptop lid closed for ~1.5 hours, pocket Wi-Fi reboots 3 minutes before wake (`isZeroStart == true`, `preRebootBlindSeconds > 600s`)
+        //    Post-reboot 0.2 GiB is recovered (13.7 GiB), AND `hasPossibleGap` flags pre-reboot blind window!
+        let tLidWake1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 14, minute: 6, second: 0))!
+        let tLidWake2 = tLidWake1.addingTimeInterval(3)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.1 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 180, now: tLidWake1
+        )
+        #expect(store.summary(for: .sim2, now: tLidWake1).hasPossibleGap == false) // pending 2nd confirm
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.2 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 183, now: tLidWake2
+        )
+        let lidGapSum = store.summary(for: .sim2, now: tLidWake2)
+        #expect(abs(lidGapSum.usedGB - 13.7) < 0.001)
+        #expect(lidGapSum.hasPossibleGap == true)
+        #expect(lidGapSum.gapNoticeText(now: tLidWake2, calendar: cal).contains("今日 14:06"))
+        #expect(lidGapSum.gapNoticeText(now: tLidWake2, calendar: cal).contains("随身 Wi-Fi 重启"))
+        #expect(store.summary(for: .sim1, now: tLidWake2).hasPossibleGap == false) // SIM isolation
+
+        // Dismiss clears warning and persists across reload
+        store.dismissGapWarning(for: .sim2, now: tLidWake2)
+        #expect(store.summary(for: .sim2, now: tLidWake2).hasPossibleGap == false)
+        let reloadedAfterDismiss = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
+        #expect(reloadedAfterDismiss.summary(for: .sim2, now: tLidWake2).hasPossibleGap == false)
+
+        // Normal usage reaches 5.0 GiB raw (`monthlyTime = 18_000s` -> `18.5 GiB` cycle total) before overnight/long sleep
+        let tAfternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 15, minute: 0, second: 0))!
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 5 * giB, txBytes: 0, monthlyTimeSeconds: 18_000, now: tAfternoon
+        )
+        #expect(abs(store.summary(for: .sim2, now: tAfternoon).usedGB - 18.5) < 0.001)
+        #expect(store.summary(for: .sim2, now: tAfternoon).hasPossibleGap == false)
+
+        // 4. Long-sleep reboot (`monthlyTime = 7200s > 600s`, `isZeroStart == false`) -> conservative re-anchor (+0.1 GiB -> 18.6 GiB) + `hasPossibleGap == true`
+        let tLong1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 18, minute: 20, second: 0))!
+        let tLong2 = tLong1.addingTimeInterval(3)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 7_200, now: tLong1
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(0.6 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 7_203, now: tLong2
+        )
+        #expect(abs(store.summary(for: .sim2, now: tLong2).usedGB - 18.6) < 0.001)
+        #expect(store.summary(for: .sim2, now: tLong2).hasPossibleGap == true)
+
+        // Mid-cycle `resetDay` edit (1 -> 15 on Dec 20) preserves active gap flag, then `calibrateUsage` clears it
+        let dec20 = cal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 10, minute: 0, second: 0))!
+        #expect(store.summary(for: .sim2, now: dec20).gapNoticeText(now: dec20, calendar: cal).contains("12-07 18:20"))
+        store.saveQuota(for: .sim2, quotaGB: 100, resetDay: 15, now: dec20)
+        #expect(store.summary(for: .sim2, now: dec20).hasPossibleGap == true)
+
+        store.calibrateUsage(for: .sim2, usedGB: 15.0, currentOnlineRawBytes: 2 * giB, isCurrentlyActiveCard: true, now: dec20)
+        #expect(store.summary(for: .sim2, now: dec20).hasPossibleGap == false)
+
+        // 5. Partial NVRAM rollback (`2 GiB -> 1.5 GiB -> 1.6 GiB`) flags gap; crossing `resetDay = 15` into Jan 15 cycle expires it automatically
+        let dec21 = dec20.addingTimeInterval(3600)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(1.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 50_000, now: dec21
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: UInt64(1.6 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 50_003, now: dec21.addingTimeInterval(3)
+        )
+        #expect(store.summary(for: .sim2, now: dec21.addingTimeInterval(3)).hasPossibleGap == true)
+
+        let jan15 = cal.date(from: DateComponents(year: 2027, month: 1, day: 15, hour: 0, minute: 1, second: 0))!
+        #expect(store.summary(for: .sim2, now: jan15).hasPossibleGap == false)
+
+        // 6. ViewModel calibration jump & dismiss orchestration
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 3 * giB, txBytes: 0, monthlyTimeSeconds: 60_000, now: jan15
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 55_000, now: jan15.addingTimeInterval(60)
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 55_003, now: jan15.addingTimeInterval(63)
+        )
+        let vm = MiFiViewModel(
+            defaults: defs,
+            credentials: InMemoryCredentialStore(),
+            routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
+            ledgerStore: store,
+            routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
+            nowProvider: { jan15.addingTimeInterval(65) }
+        )
+        #expect(vm.trafficSummary(for: .sim2).hasPossibleGap == true)
+        vm.openSettingsForCalibration(card: .sim2)
+        #expect(vm.isSettingsOpen == true)
+        #expect(vm.consumePendingCalibrationCard() == .sim2)
+        #expect(vm.consumePendingCalibrationCard() == nil)
+        vm.dismissTrafficGapWarning(for: .sim2)
+        #expect(vm.trafficSummary(for: .sim2).hasPossibleGap == false)
+    }
 }

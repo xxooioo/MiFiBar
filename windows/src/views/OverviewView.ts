@@ -134,6 +134,9 @@ export function renderOverviewView(state: AppViewStateDto): string {
   const tCls = thermalClass(snap?.thermalLevel ?? "unknown");
 
   const traffic = state.activeTraffic;
+  const activeCardRaw = snap?.activeSim ?? state.preferredQuotaSim;
+  const hasGap = Boolean(traffic.hasPossibleGap);
+  const gapTooltip = `${traffic.gapNoticeText || "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记"}，点击前往校准`;
   const hasQuota = traffic.quotaGB > 0;
   const pct = Math.max(0, Math.min(1, traffic.progressFraction));
   const fillStyle =
@@ -237,7 +240,21 @@ export function renderOverviewView(state: AppViewStateDto): string {
       <section class="magpie-card" data-key="ov-traffic">
         <div class="traffic-top">
           <div class="card-header-row">
-            <span class="card-title">本卡流量</span>
+            <div class="traffic-title-group">
+              <span class="card-title">本卡流量</span>
+              ${
+                hasGap
+                  ? `<span class="traffic-gap-pill" data-key="ov-traffic-gap">
+                       <button type="button" class="traffic-gap-open" data-action="open-settings-calibrate" data-card="${escapeHtml(activeCardRaw)}" title="${escapeHtml(gapTooltip)}">
+                         <span class="traffic-gap-dot"></span>
+                         <span>可能漏记 ›</span>
+                       </button>
+                       <span class="traffic-gap-sep"></span>
+                       <button type="button" class="traffic-gap-dismiss" data-action="dismiss-traffic-gap" data-card="${escapeHtml(activeCardRaw)}" title="忽略本次漏记提示">×</button>
+                     </span>`
+                  : ""
+              }
+            </div>
             ${trafficRightHtml}
           </div>
           ${

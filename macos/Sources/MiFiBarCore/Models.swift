@@ -630,6 +630,8 @@ public struct SimTrafficSummary: Equatable, Sendable {
     public var remainingGB: Double
     public var progressFraction: Double
     public var isOverQuota: Bool
+    public var hasPossibleGap: Bool
+    public var lastGapAt: Date?
 
     public static let bytesPerGiB: Double = 1_073_741_824.0 // 1024^3 bytes
 
@@ -639,13 +641,37 @@ public struct SimTrafficSummary: Equatable, Sendable {
         resetDay == 1 ? "本月已用" : "本账期已用"
     }
 
+    public func gapNoticeText(now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
+        guard let gapAt = lastGapAt else {
+            return "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记"
+        }
+        let gapComps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: gapAt)
+        let nowComps = calendar.dateComponents([.year, .month, .day], from: now)
+        let h = gapComps.hour ?? 0
+        let m = gapComps.minute ?? 0
+        if gapComps.year == nowComps.year,
+           gapComps.month == nowComps.month,
+           gapComps.day == nowComps.day {
+            return String(format: "今日 %02d:%02d 检测到随身 Wi-Fi 重启，离线期间流量可能漏记", h, m)
+        }
+        let mon = gapComps.month ?? 1
+        let d = gapComps.day ?? 1
+        return String(format: "%02d-%02d %02d:%02d 检测到随身 Wi-Fi 重启，离线期间流量可能漏记", mon, d, h, m)
+    }
+
+    public func gapTooltipText(now: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
+        "\(gapNoticeText(now: now, calendar: calendar))，点击前往校准"
+    }
+
     public init(
         cardLabel: String,
         usedBytes: UInt64,
         dailyUsedBytes: UInt64 = 0,
         deviceCounterBytes: UInt64,
         quotaGB: Double,
-        resetDay: Int
+        resetDay: Int,
+        hasPossibleGap: Bool = false,
+        lastGapAt: Date? = nil
     ) {
         self.cardLabel = cardLabel
         self.usedBytes = usedBytes
@@ -653,6 +679,8 @@ public struct SimTrafficSummary: Equatable, Sendable {
         self.deviceCounterBytes = deviceCounterBytes
         self.quotaGB = quotaGB.isFinite ? min(1_048_576.0, max(0, quotaGB)) : 0
         self.resetDay = min(28, max(1, resetDay))
+        self.hasPossibleGap = hasPossibleGap
+        self.lastGapAt = hasPossibleGap ? lastGapAt : nil
 
         let used = Double(usedBytes) / Self.bytesPerGiB
         let dailyUsed = Double(dailyUsedBytes) / Self.bytesPerGiB

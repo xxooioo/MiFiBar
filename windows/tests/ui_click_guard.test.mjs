@@ -656,6 +656,7 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
     "apply-custom-hex",
     "confirm-calibrate",
     "zero-reset-step",
+    "dismiss-traffic-gap",
     "confirm-clear-cred",
     "confirm-sim-switch",
     "mark-all-sms-read",
@@ -673,4 +674,53 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.ok(blurBlock, "window blur listener found");
   assert.match(blurBlock[0], /composingElements\.delete\(/);
   assert.match(blurBlock[0], /onCompositionSettled\?\.\(\);/);
+
+  // 5. Scheme B inline traffic-gap pill & Settings jump ordering guard
+  const overviewTs = fs.readFileSync(
+    path.join(rootDir, "src/views/OverviewView.ts"),
+    "utf8",
+  );
+  const settingsTs = fs.readFileSync(
+    path.join(rootDir, "src/views/SettingsView.ts"),
+    "utf8",
+  );
+  assert.match(overviewTs, /class="traffic-gap-pill"/);
+  assert.match(overviewTs, /data-action="open-settings-calibrate"/);
+  assert.match(overviewTs, /随身 Wi-Fi/);
+  assert.match(settingsTs, /class="settings-gap-banner"/);
+  assert.match(settingsTs, /随身 Wi-Fi/);
+  assert.doesNotMatch(settingsTs, /-webkit-line-clamp/);
+
+  // 6. Capped release-notes overlay scroll box invariants:
+  //    - Uses `renderMagpieScroll` with flush `<div class="release-notes-body">${escapeHtml(notesText)}</div>` (no pre-wrap whitespace bloat)
+  //    - Overrides nested `.magpie-scroll` to `max-height: 124px` and `overscroll-behavior: auto` so wheel events chain to SettingsView at boundaries
+  //    - `scrollbar.ts` resolves rail/scroller strictly via `:scope >` so nested `.magpie-scroll-wrap` never collides with outer Settings scroll
+  const themeCss = fs.readFileSync(
+    path.join(rootDir, "src/styles/theme.css"),
+    "utf8",
+  );
+  const scrollbarTs = fs.readFileSync(
+    path.join(rootDir, "src/components/scrollbar.ts"),
+    "utf8",
+  );
+  assert.match(
+    settingsTs,
+    /<div class="release-notes-body">\$\{escapeHtml\(notesText\)\}<\/div>/,
+  );
+  assert.doesNotMatch(settingsTs, /class="release-notes-body">\s+\$\{/);
+  assert.match(
+    themeCss,
+    /\.release-notes-box\s+\.magpie-scroll\s*\{[^}]*max-height:\s*124px;[^}]*overscroll-behavior:\s*auto;/,
+  );
+  assert.match(scrollbarTs, /:scope > \.magpie-scrollbar-rail/);
+  assert.match(scrollbarTs, /:scope > \.magpie-scroll/);
+
+  const openCalibCase = mainTs.match(
+    /case "open-settings-calibrate": \{[\s\S]*?break;\s*\}/,
+  );
+  assert.ok(openCalibCase, "open-settings-calibrate case found");
+  assert.match(
+    openCalibCase[0],
+    /openSettingsWithFreshDrafts\(\);[\s\S]*?settingsUi\.selectedQuotaSim\s*=\s*targetCard;[\s\S]*?settingsUi\.isCalibrateOpen\s*=\s*true;[\s\S]*?renderApp\(\);/,
+  );
 });

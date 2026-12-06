@@ -3852,6 +3852,18 @@ impl MiFiViewModel {
         self.show_toast(format!("已归零 {title} 本地流量统计"), false, None);
     }
 
+    pub fn dismiss_traffic_gap_warning(&self, card: SimCardOption) {
+        let scheme = {
+            let g = self.inner.state.lock().unwrap();
+            self.current_sim_slot_scheme_locked(&g)
+        };
+        let title = card.short_title_for(scheme);
+        self.inner
+            .ledger_store
+            .dismiss_gap_warning(card, scheme, self.now());
+        self.show_toast(format!("已忽略 {title} 本账期漏记提示"), false, None);
+    }
+
     // MARK: - Connection & OTA Guard
 
     pub fn has_saved_password(&self, ip: &str) -> bool {

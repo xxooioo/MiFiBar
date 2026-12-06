@@ -44,8 +44,15 @@ struct OverviewTabView: View {
                     todayTotalGB: todayTotalGB,
                     monthTotalGB: monthTotalGB,
                     supportsSimSwitching: supportsSimSwitching,
+                    referenceNow: viewModel.currentNow,
                     onOpenSettings: {
                         viewModel.isSettingsOpen = true
+                    },
+                    onOpenCalibrate: {
+                        viewModel.openSettingsForCalibration(card: snap?.activeSim)
+                    },
+                    onDismissGap: {
+                        viewModel.dismissTrafficGapWarning(for: snap?.activeSim)
                     }
                 )
                 .equatable()
@@ -380,7 +387,10 @@ private struct TrafficSummaryCardView: View, Equatable {
     let todayTotalGB: Double
     let monthTotalGB: Double
     let supportsSimSwitching: Bool
+    let referenceNow: Date
     let onOpenSettings: () -> Void
+    let onOpenCalibrate: () -> Void
+    let onDismissGap: () -> Void
 
     static func == (lhs: TrafficSummaryCardView, rhs: TrafficSummaryCardView) -> Bool {
         lhs.theme == rhs.theme
@@ -401,10 +411,61 @@ private struct TrafficSummaryCardView: View, Equatable {
 
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Text("本卡流量")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(theme.text)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if traffic.hasPossibleGap {
+                        HStack(spacing: 0) {
+                            Button {
+                                onOpenCalibrate()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(theme.orange)
+                                        .frame(width: 5, height: 5)
+                                    Text("可能漏记 ›")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(theme.orange)
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, 6)
+                                .padding(.trailing, 4)
+                                .padding(.vertical, 0.5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(MagpieButtonStyle(pressScale: 0.97))
+                            .help(traffic.gapTooltipText(now: referenceNow))
+
+                            Rectangle()
+                                .fill(theme.orange.opacity(theme.isDark ? 0.32 : 0.26))
+                                .frame(width: 1, height: 9)
+
+                            Button {
+                                onDismissGap()
+                            } label: {
+                                Text("×")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.orange)
+                                    .frame(width: 15, height: 15)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(MagpieButtonStyle(pressScale: 0.94))
+                            .help("忽略本次漏记提示")
+                        }
+                        .background(
+                            Capsule()
+                                .fill(theme.orange.opacity(theme.isDark ? 0.13 : 0.09))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(theme.orange.opacity(theme.isDark ? 0.32 : 0.26), lineWidth: 1)
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     Spacer(minLength: 4)
                     if hasQuota {
                         HStack(spacing: 2) {
@@ -416,6 +477,8 @@ private struct TrafficSummaryCardView: View, Equatable {
                                 .foregroundColor(theme.muted)
                         }
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
                     } else {
                         HStack(spacing: 6) {
                             HStack(spacing: 3) {
@@ -427,6 +490,8 @@ private struct TrafficSummaryCardView: View, Equatable {
                                     .foregroundColor(theme.text)
                             }
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
 
                             Button {
                                 onOpenSettings()
@@ -435,6 +500,7 @@ private struct TrafficSummaryCardView: View, Equatable {
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(theme.accent)
                                     .padding(.vertical, 1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)

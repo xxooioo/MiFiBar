@@ -161,7 +161,7 @@ function renderUpdateCard(state: AppViewStateDto): string {
         </div>
         ${
           notesText
-            ? `<div class="sub-panel" style="font-size:11px;color:var(--text);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(notesText)}</div>`
+            ? `<div class="release-notes-box" data-key="set-release-notes:${escapeHtml(rel.version)}">${renderMagpieScroll(`release-notes:${rel.version}`, `<div class="release-notes-body">${escapeHtml(notesText)}</div>`)}</div>`
             : ""
         }
         ${
@@ -434,9 +434,19 @@ export function renderSettingsView(
                  ${state.cardDetails
                    .map(
                      (c) =>
-                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" data-key="qsim:${c.rawValue}" style="flex:1;padding:3.5px 4px;font-size:11px" data-action="select-quota-sim" data-card="${c.rawValue}">${escapeHtml(c.shortTitle)}</button>`,
+                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" data-key="qsim:${c.rawValue}" style="flex:1;padding:3.5px 4px;font-size:11px;display:inline-flex;align-items:center;justify-content:center;gap:3px" data-action="select-quota-sim" data-card="${c.rawValue}"><span>${escapeHtml(c.shortTitle)}</span>${c.traffic.hasPossibleGap ? `<span class="traffic-gap-dot"></span>` : ""}</button>`,
                    )
                    .join("")}
+               </div>`
+            : ""
+        }
+
+        ${
+          slotSummary.hasPossibleGap
+            ? `<div class="settings-gap-banner" data-key="set-traffic-gap">
+                 <span class="traffic-gap-dot" style="width:5.5px;height:5.5px"></span>
+                 <span style="flex:1;min-width:0">${escapeHtml(slotSummary.gapNoticeText || "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记")}</span>
+                 <button type="button" class="settings-gap-ignore" data-action="dismiss-traffic-gap" data-card="${escapeHtml(activeSlot?.rawValue || state.preferredQuotaSim)}">忽略</button>
                </div>`
             : ""
         }

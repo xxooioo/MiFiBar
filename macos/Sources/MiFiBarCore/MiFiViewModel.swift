@@ -251,8 +251,12 @@ public final class MiFiViewModel: ObservableObject {
                 toastText = nil
                 toastShowsOpenSettings = false
             }
+            if !isSettingsOpen {
+                pendingCalibrationCard = nil
+            }
         }
     }
+    public private(set) var pendingCalibrationCard: SimCardOption? = nil
     @Published public var isPopoverOpen: Bool = false
     @Published public var isOnline: Bool = false
     @Published public var isConnecting: Bool = false
@@ -2236,6 +2240,31 @@ public final class MiFiViewModel: ObservableObject {
         let updatedSummary = ledgerStore.summary(for: card, scheme: scheme, liveDeviceRawBytes: nil, now: nowProvider())
         objectWillChange.send()
         showToast(String(format: "已将 %@ %@校准为 %.2f GB", title, updatedSummary.cycleUsedLabel, cleanUsed))
+    }
+
+    public var currentNow: Date {
+        nowProvider()
+    }
+
+    public func openSettingsForCalibration(card: SimCardOption? = nil) {
+        let candidate = card ?? snapshot?.activeSim ?? preferredQuotaSim
+        let validCards = supportedCards
+        pendingCalibrationCard = validCards.contains(candidate) ? candidate : preferredQuotaSim
+        isSettingsOpen = true
+    }
+
+    public func consumePendingCalibrationCard() -> SimCardOption? {
+        defer { pendingCalibrationCard = nil }
+        return pendingCalibrationCard
+    }
+
+    public func dismissTrafficGapWarning(for card: SimCardOption? = nil) {
+        let target = card ?? snapshot?.activeSim ?? preferredQuotaSim
+        let scheme = currentSimSlotScheme
+        let title = target.shortTitle(for: scheme)
+        ledgerStore.dismissGapWarning(for: target, scheme: scheme, now: nowProvider())
+        objectWillChange.send()
+        showToast("已忽略 \(title) 本账期漏记提示")
     }
 
     public func resetLocalUsage(for card: SimCardOption) {

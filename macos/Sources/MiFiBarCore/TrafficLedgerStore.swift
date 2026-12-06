@@ -32,6 +32,8 @@ public final class TrafficLedgerStore {
         public var needsReanchor: Bool
         public var hasPendingQuotaEdit: Bool?
         public var hasPendingUsageEdit: Bool?
+        public var gapCycleKey: Int?
+        public var lastGapAt: Date?
 
         public init(
             cardKey: String,
@@ -55,7 +57,9 @@ public final class TrafficLedgerStore {
             pendingDropTime: UInt64? = nil,
             needsReanchor: Bool = false,
             hasPendingQuotaEdit: Bool? = nil,
-            hasPendingUsageEdit: Bool? = nil
+            hasPendingUsageEdit: Bool? = nil,
+            gapCycleKey: Int? = nil,
+            lastGapAt: Date? = nil
         ) {
             self.cardKey = cardKey
             self.simOptionRaw = simOptionRaw
@@ -79,6 +83,8 @@ public final class TrafficLedgerStore {
             self.needsReanchor = needsReanchor
             self.hasPendingQuotaEdit = hasPendingQuotaEdit
             self.hasPendingUsageEdit = hasPendingUsageEdit
+            self.gapCycleKey = gapCycleKey
+            self.lastGapAt = lastGapAt
         }
     }
 
@@ -434,6 +440,8 @@ public final class TrafficLedgerStore {
         var cycleRolledOver: Bool
         var monthRolledOver: Bool
         var dayRolledOver: Bool
+        var hasPossibleGap: Bool
+        var lastGapAt: Date?
     }
 
     /// Evaluates a `CardRecord` at `now` without mutating storage, seamlessly migrating legacy `v1.0.6` records
@@ -443,6 +451,8 @@ public final class TrafficLedgerStore {
         let prevCycleKey = rec.storedCycleKey ?? dayKey(for: rec.storedCycleStart)
         let cycleRolled = curCycleKey > prevCycleKey
         let effectiveCycle: UInt64 = cycleRolled ? 0 : rec.usedBytes
+        let hasPossibleGap = !cycleRolled && (rec.gapCycleKey == curCycleKey)
+        let activeGapAt: Date? = hasPossibleGap ? rec.lastGapAt : nil
 
         let curMonthKey = monthKey(for: now)
         let monthRolled: Bool
@@ -482,7 +492,9 @@ public final class TrafficLedgerStore {
             dayBytes: effectiveDay,
             cycleRolledOver: cycleRolled,
             monthRolledOver: monthRolled,
-            dayRolledOver: dayRolled
+            dayRolledOver: dayRolled,
+            hasPossibleGap: hasPossibleGap,
+            lastGapAt: activeGapAt
         )
     }
 
@@ -493,6 +505,10 @@ public final class TrafficLedgerStore {
         rec.usedBytes = resolved.cycleBytes
         rec.monthlyUsedBytes = resolved.monthBytes
         rec.dailyUsedBytes = resolved.dayBytes
+        if !resolved.hasPossibleGap {
+            rec.gapCycleKey = nil
+            rec.lastGapAt = nil
+        }
 
         rec.storedCycleStart = billingCycleStart(for: now, resetDay: rec.resetDay)
         rec.storedCycleKey = cycleKey(for: now, resetDay: rec.resetDay)
@@ -581,8 +597,12 @@ public final class TrafficLedgerStore {
                 if preconfig.hasPendingQuotaEdit == true {
                     existing.quotaGB = preconfig.quotaGB
                     existing.resetDay = preconfig.resetDay
+                    let updatedCycleKey = cycleKey(for: now, resetDay: existing.resetDay)
+                    if existing.gapCycleKey != nil {
+                        existing.gapCycleKey = updatedCycleKey
+                    }
                     existing.storedCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
-                    existing.storedCycleKey = cycleKey(for: now, resetDay: existing.resetDay)
+                    existing.storedCycleKey = updatedCycleKey
                 }
                 if preconfig.hasPendingUsageEdit == true {
                     let preResolved = resolveCounters(for: preconfig, now: now)
@@ -593,6 +613,8 @@ public final class TrafficLedgerStore {
                     } else {
                         applyCalibratedTargetBytes(preResolved.cycleBytes, to: &existing, now: now)
                     }
+                    existing.gapCycleKey = nil
+                    existing.lastGapAt = nil
                     existing.needsReanchor = true
                 }
                 existing.hasPendingQuotaEdit = nil
@@ -602,6 +624,8 @@ public final class TrafficLedgerStore {
                     // Preserve any confirmed net delta (e.g. reboot or cross-midnight usage) accumulated while ICCID was temporarily absent
                     if let preSampleAt = preconfig.lastSampleAt {
                         let preResolved = resolveCounters(for: preconfig, now: now)
+                        let existingCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
+                        let existingPrevSampleAt = existing.lastSampleAt
                         if preconfig.lastRawBytes < existing.lastRawBytes {
                             existing.usedBytes = Self.saturatingAdd(existing.usedBytes, preResolved.cycleBytes)
                             existing.monthlyUsedBytes = Self.saturatingAdd(existing.monthlyUsedBytes ?? 0, preResolved.monthBytes)
@@ -609,6 +633,10 @@ public final class TrafficLedgerStore {
                                 Self.saturatingAdd(existing.dailyUsedBytes ?? 0, preResolved.dayBytes),
                                 existing.monthlyUsedBytes ?? 0
                             )
+                            if preResolved.hasPossibleGap || (existingPrevSampleAt != nil && existingPrevSampleAt! >= existingCycleStart) {
+                                existing.gapCycleKey = existing.storedCycleKey ?? cycleKey(for: now, resetDay: existing.resetDay)
+                                existing.lastGapAt = preResolved.lastGapAt ?? preconfig.firstDropSampleAt ?? preSampleAt
+                            }
                             existing.lastRawBytes = preconfig.lastRawBytes
                             existing.lastRawTime = preconfig.lastRawTime
                             existing.lastSampleAt = preSampleAt
@@ -616,9 +644,8 @@ public final class TrafficLedgerStore {
                             existing.pendingDropCount = preconfig.pendingDropCount
                             existing.pendingDropBytes = preconfig.pendingDropBytes
                             existing.pendingDropTime = preconfig.pendingDropTime
-                        } else if preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 {
+                        } else if preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 || preResolved.hasPossibleGap {
                             let gap = preconfig.lastRawBytes - existing.lastRawBytes
-                            let existingCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
                             let cycleCredit = max(
                                 Self.periodCreditForMonotonicDelta(delta: gap, periodStart: existingCycleStart, prevSampleAt: existing.lastSampleAt, now: preSampleAt),
                                 preResolved.cycleBytes
@@ -637,6 +664,10 @@ public final class TrafficLedgerStore {
                                 Self.saturatingAdd(existing.dailyUsedBytes ?? 0, dayCredit),
                                 existing.monthlyUsedBytes ?? 0
                             )
+                            if preResolved.hasPossibleGap {
+                                existing.gapCycleKey = existing.storedCycleKey ?? cycleKey(for: now, resetDay: existing.resetDay)
+                                existing.lastGapAt = preResolved.lastGapAt ?? existing.lastGapAt
+                            }
                             existing.lastRawBytes = preconfig.lastRawBytes
                             existing.lastRawTime = preconfig.lastRawTime
                             existing.lastSampleAt = preSampleAt
@@ -661,6 +692,8 @@ public final class TrafficLedgerStore {
                         migrated.monthlyUsedBytes = current
                         migrated.dailyUsedBytes = 0
                     }
+                    migrated.gapCycleKey = nil
+                    migrated.lastGapAt = nil
                     migrated.lastRawBytes = current
                     migrated.lastRawTime = monthlyTimeSeconds
                     migrated.lastSampleAt = now
@@ -861,6 +894,34 @@ public final class TrafficLedgerStore {
                     Self.saturatingAdd(record.dailyUsedBytes ?? 0, dayCredit),
                     record.monthlyUsedBytes ?? 0
                 )
+
+                let anchoredInCycle = (prevSampleAt != nil && prevSampleAt! >= curCycleStart)
+                let preRebootBlindSeconds: TimeInterval = {
+                    guard let prevAt = prevSampleAt else { return 0 }
+                    let refAt = firstDropAt ?? now
+                    let elapsed = max(0, refAt.timeIntervalSince(prevAt))
+                    let upAfterReset = Double(firstDropTime ?? monthlyTimeSeconds ?? 0)
+                    return max(0, elapsed - upAfterReset)
+                }()
+                let missedPostResetInCurCycle = !anchoredInCycle
+                    && (firstDropAt ?? now) >= curCycleStart
+                    && firstDropBytes > 0
+                    && cycleCredit < current
+
+                let shouldMarkCycleGap: Bool = {
+                    if anchoredInCycle {
+                        if !isZeroStart {
+                            return true
+                        }
+                        return preRebootBlindSeconds > Double(Self.maxFreshResetUptimeSeconds)
+                    }
+                    return missedPostResetInCurCycle
+                }()
+                if shouldMarkCycleGap {
+                    record.gapCycleKey = record.storedCycleKey ?? cycleKey(for: now, resetDay: record.resetDay)
+                    record.lastGapAt = firstDropAt ?? now
+                }
+
                 record.lastRawBytes = current
                 record.lastRawTime = monthlyTimeSeconds
                 record.lastSampleAt = now
@@ -920,6 +981,8 @@ public final class TrafficLedgerStore {
             || record.needsReanchor != recordBefore.needsReanchor
             || record.hasPendingQuotaEdit != recordBefore.hasPendingQuotaEdit
             || record.hasPendingUsageEdit != recordBefore.hasPendingUsageEdit
+            || record.gapCycleKey != recordBefore.gapCycleKey
+            || record.lastGapAt != recordBefore.lastGapAt
 
         state.records[cardKey] = record
         state.lastObservedCardKey = cardKey
@@ -980,7 +1043,9 @@ public final class TrafficLedgerStore {
                 dailyUsedBytes: resolved.dayBytes,
                 deviceCounterBytes: devBytes,
                 quotaGB: rec.quotaGB,
-                resetDay: rec.resetDay
+                resetDay: rec.resetDay,
+                hasPossibleGap: resolved.hasPossibleGap,
+                lastGapAt: resolved.lastGapAt
             )
         }
         return SimTrafficSummary(
@@ -1017,7 +1082,11 @@ public final class TrafficLedgerStore {
                 rec.pendingDropCount = 0
                 rec.pendingDropBytes = nil
                 rec.pendingDropTime = nil
+                rec.gapCycleKey = nil
+                rec.lastGapAt = nil
                 rec.needsReanchor = true
+            } else if rec.gapCycleKey != nil {
+                rec.gapCycleKey = newCycleKey
             }
             rec.quotaGB = cleanQuota
             rec.resetDay = clampedDay
@@ -1097,6 +1166,8 @@ public final class TrafficLedgerStore {
         if var rec = state.records[key] {
             settlePeriodRollovers(&rec, now: now)
             applyCalibratedTargetBytes(targetBytes, to: &rec, now: now)
+            rec.gapCycleKey = nil
+            rec.lastGapAt = nil
             rec.lastRawTime = nil
             rec.firstDropSampleAt = nil
             rec.pendingDropCount = 0
@@ -1165,6 +1236,8 @@ public final class TrafficLedgerStore {
             rec.usedBytes = 0
             rec.monthlyUsedBytes = 0
             rec.dailyUsedBytes = 0
+            rec.gapCycleKey = nil
+            rec.lastGapAt = nil
             rec.lastRawTime = nil
             rec.firstDropSampleAt = nil
             rec.pendingDropCount = 0
@@ -1211,6 +1284,22 @@ public final class TrafficLedgerStore {
                 hasPendingUsageEdit: !hasLiveAnchor ? true : nil
             )
         }
+        markStateMutated()
+        persist(now: now)
+    }
+
+    public func dismissGapWarning(
+        for card: SimCardOption,
+        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
+        now: Date = Date()
+    ) {
+        let key = storageKeyForOption(card, scheme: scheme)
+        guard var rec = state.records[key] else { return }
+        settlePeriodRollovers(&rec, now: now)
+        guard rec.gapCycleKey != nil || rec.lastGapAt != nil else { return }
+        rec.gapCycleKey = nil
+        rec.lastGapAt = nil
+        state.records[key] = rec
         markStateMutated()
         persist(now: now)
     }
