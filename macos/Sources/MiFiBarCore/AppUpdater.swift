@@ -473,7 +473,7 @@ public struct StaticManifestUpdateSource: UpdateFeedSource {
 public final class URLSessionUpdaterTransport: UpdaterHTTPTransport {
     private let userAgent: String
 
-    public init(appVersion: String = "1.1.0") {
+    public init(appVersion: String = "1.1.1") {
         self.userAgent = "MiFiBar/\(appVersion)"
     }
 
@@ -731,7 +731,7 @@ public struct SystemUpdateEnvironment: UpdateEnvironmentProviding {
     public static let expectedBundleID = "com.mifibar.app"
     public let fallbackVersion: String
 
-    public init(fallbackVersion: String = "1.1.0") {
+    public init(fallbackVersion: String = "1.1.1") {
         self.fallbackVersion = fallbackVersion
     }
 

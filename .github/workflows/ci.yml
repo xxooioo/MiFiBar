@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "macos/**"
+      - "windows/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
       - "macos/**"
+      - "windows/**"
       - ".github/workflows/ci.yml"
 
 permissions:
@@ -36,3 +38,50 @@ jobs:
           echo "Built architectures: $ARCHS"
           [[ "$ARCHS" == *"arm64"* && "$ARCHS" == *"x86_64"* ]]
           MIFIBAR_SMOKE_EXIT_AFTER=1.5 dist/MiFiBar.app/Contents/MacOS/MiFiBar
+
+  build-and-test-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "windows -> target"
+
+      - name: Install frontend dependencies, test, and build UI
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust clippy and unit tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build NSIS installer and run smoke launch
+        run: |
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+          SETUP_EXE="$(ls target/x86_64-pc-windows-msvc/release/bundle/nsis/*_x64-setup.exe)"
+          echo "Built NSIS installer: $SETUP_EXE"
+          [[ -s "$SETUP_EXE" ]]
+          MIFIBAR_SMOKE_EXIT_AFTER=1.5 ./target/x86_64-pc-windows-msvc/release/MiFiBar.exe

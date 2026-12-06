@@ -4,10 +4,12 @@ on:
   push:
     tags:
       - "v*"
+      - "win-v*"
+      - "mac-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 Git 标签（例如 v1.1.0）"
+        description: "要发布的 Git 标签（例如 v1.1.1 / win-v1.1.2 / mac-v1.1.2）"
         required: true
         type: string
       channel:
@@ -24,16 +26,24 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: macos-15-intel
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      canonical_tag: ${{ steps.meta.outputs.canonical_tag }}
+      clean_version: ${{ steps.meta.outputs.clean_version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      build_macos: ${{ steps.meta.outputs.build_macos }}
+      build_windows: ${{ steps.meta.outputs.build_windows }}
+      single_platform: ${{ steps.meta.outputs.single_platform }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       INPUT_CHANNEL: ${{ inputs.channel || 'auto' }}
     steps:
       - name: Validate release tag
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Error: Invalid release tag '$RELEASE_TAG' (expected vX.Y.Z)." >&2
+          if [[ ! "$RELEASE_TAG" =~ ^(win-|mac-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Invalid release tag '$RELEASE_TAG' (expected vX.Y.Z, win-vX.Y.Z, or mac-vX.Y.Z)." >&2
             exit 1
           fi
 
@@ -43,7 +53,8 @@ jobs:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
 
-      - name: Resolve release channel and release notes
+      - name: Resolve release channel, platform matrix, and release notes
+        id: meta
         run: |
           TAG_CONTENTS="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(contents)')"
           TAG_TYPE="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(objecttype)')"
@@ -62,11 +73,30 @@ jobs:
           import os
           import re
 
+          curr_tag = os.environ["CURR_TAG_ENV"].strip()
           input_channel = os.environ.get("INPUT_CHANNEL_ENV", "auto").strip().lower()
           tag_contents = os.environ.get("TAG_CONTENTS_ENV", "")
           tag_type = os.environ.get("TAG_TYPE_ENV", "").strip()
           commit_full = os.environ.get("COMMIT_FULL_ENV", "")
           commit_body = os.environ.get("COMMIT_BODY_ENV", "")
+
+          if curr_tag.startswith("win-"):
+              canonical_tag = curr_tag[4:]
+              build_macos = "false"
+              build_windows = "true"
+              single_platform = "true"
+          elif curr_tag.startswith("mac-"):
+              canonical_tag = curr_tag[4:]
+              build_macos = "true"
+              build_windows = "false"
+              single_platform = "true"
+          else:
+              canonical_tag = curr_tag
+              build_macos = "true"
+              build_windows = "true"
+              single_platform = "false"
+
+          clean_version = canonical_tag.lstrip("vV")
 
           marker_re = re.compile(r"\[(?:preview|prerelease)\]", re.IGNORECASE)
           strip_marker_re = re.compile(r"\[(?:preview|prerelease)\]\s*", re.IGNORECASE)
@@ -77,11 +107,13 @@ jobs:
               combined_meta = f"{tag_contents}\n{commit_full}"
               channel = "preview" if marker_re.search(combined_meta) else "stable"
 
-          raw_notes = commit_body.strip()
-          if not raw_notes and tag_type == "tag" and tag_contents.strip():
+          raw_notes = ""
+          if tag_type == "tag" and tag_contents.strip():
               tag_lines = tag_contents.strip().splitlines()
               after_subject = "\n".join(tag_lines[1:]).strip()
-              raw_notes = after_subject if after_subject else tag_lines[0]
+              raw_notes = after_subject if after_subject else ""
+          if not raw_notes:
+              raw_notes = commit_body.strip()
 
           clean_lines = []
           for ln in raw_notes.splitlines():
@@ -98,7 +130,6 @@ jobs:
               f.write(notes)
 
           prev_tag = os.environ.get("PREV_TAG_ENV", "").strip()
-          curr_tag = os.environ["CURR_TAG_ENV"].strip()
           changelog_url = (
               f"https://github.com/xxooioo/MiFiBar/compare/{prev_tag}...{curr_tag}"
               if prev_tag else f"https://github.com/xxooioo/MiFiBar/commits/{curr_tag}"
@@ -110,26 +141,49 @@ jobs:
           with open("release_notes.md", "w", encoding="utf-8") as f:
               f.write(gh_notes + "\n")
 
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write(f"RELEASE_CHANNEL={channel}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"release_tag={curr_tag}\n")
+              out.write(f"canonical_tag={canonical_tag}\n")
+              out.write(f"clean_version={clean_version}\n")
+              out.write(f"channel={channel}\n")
+              out.write(f"build_macos={build_macos}\n")
+              out.write(f"build_windows={build_windows}\n")
+              out.write(f"single_platform={single_platform}\n")
 
-          print(f"Resolved RELEASE_CHANNEL={channel} for {curr_tag}")
+          print(
+              f"Resolved tag={curr_tag} canonical={canonical_tag} version={clean_version} "
+              f"channel={channel} macos={build_macos} windows={build_windows}"
+          )
           PY
 
-      - name: Run unit tests
-        run: |
-          MACOS_DIR="."
-          [[ -d macos ]] && MACOS_DIR="macos"
-          (cd "$MACOS_DIR" && swift test)
+      - name: Upload release metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: |
+            clean_notes.txt
+            release_notes.md
+          if-no-files-found: error
 
-      - name: Package universal MiFiBar.app
+  build-macos:
+    needs: prepare
+    if: needs.prepare.outputs.build_macos == 'true'
+    runs-on: macos-15-intel
+    env:
+      CLEAN_VERSION: ${{ needs.prepare.outputs.clean_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.release_tag }}
+
+      - name: Run macOS unit tests
+        run: (cd macos && swift test)
+
+      - name: Package universal MiFiBar.app and smoke test
         run: |
-          MACOS_DIR="."
-          [[ -d macos ]] && MACOS_DIR="macos"
-          RAW_TAG="${RELEASE_TAG}"
-          CLEAN_VERSION="${RAW_TAG#v}"
           (
-            cd "$MACOS_DIR"
+            cd macos
             VERSION="$CLEAN_VERSION" bash scripts/package_app.sh
             ARCHS="$(/usr/bin/lipo -archs dist/MiFiBar.app/Contents/MacOS/MiFiBar)"
             echo "Built architectures: $ARCHS"
@@ -139,44 +193,212 @@ jobs:
 
       - name: Create DMG installer, ZIP archive, and SHA-256 checksum
         run: |
-          # Fixed versionless filenames keep `/releases/latest/download/<file>` permanent across releases
-          MACOS_DIR="."
-          [[ -d macos ]] && MACOS_DIR="macos"
           REPO_ROOT="$(pwd)"
           DMG_FILE="MiFiBar-macOS-universal.dmg"
           ZIP_FILE="MiFiBar-macOS-universal.zip"
-          (cd "$MACOS_DIR" && bash scripts/create_dmg.sh "${REPO_ROOT}/${DMG_FILE}")
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${MACOS_DIR}/dist/MiFiBar.app" "$ZIP_FILE"
+          (cd macos && bash scripts/create_dmg.sh "${REPO_ROOT}/${DMG_FILE}")
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "macos/dist/MiFiBar.app" "$ZIP_FILE"
           /usr/bin/shasum -a 256 "$ZIP_FILE" > "${ZIP_FILE}.sha256"
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: |
+            MiFiBar-macOS-universal.dmg
+            MiFiBar-macOS-universal.zip
+            MiFiBar-macOS-universal.zip.sha256
+          if-no-files-found: error
+
+  build-windows:
+    needs: prepare
+    if: needs.prepare.outputs.build_windows == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CLEAN_VERSION: ${{ needs.prepare.outputs.clean_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.release_tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "windows -> target"
+
+      - name: Verify Windows manifest versions match tag
+        run: |
+          EXPECTED_VER="$CLEAN_VERSION" python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          expected = os.environ["EXPECTED_VER"].strip()
+          for json_path in ("windows/package.json", "windows/src-tauri/tauri.conf.json"):
+              with open(json_path, "r", encoding="utf-8") as fh:
+                  actual = json.load(fh).get("version", "")
+              if actual != expected:
+                  print(f"Error: {json_path} version '{actual}' != tag version '{expected}'", file=sys.stderr)
+                  sys.exit(1)
+
+          for toml_path in ("windows/src-tauri/Cargo.toml", "windows/crates/mifibar-core/Cargo.toml"):
+              with open(toml_path, "r", encoding="utf-8") as fh:
+                  text = fh.read()
+              m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              actual = m.group(1) if m else ""
+              if actual != expected:
+                  print(f"Error: {toml_path} version '{actual}' != tag version '{expected}'", file=sys.stderr)
+                  sys.exit(1)
+
+          print(f"Verified all Windows version manifests == {expected}")
+          PY
+
+      - name: Run Windows tests, build NSIS installer, and smoke test
+        working-directory: windows
+        run: |
+          npm ci
+          npm test
+          npm run build
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+          MIFIBAR_SMOKE_EXIT_AFTER=1.5 ./target/x86_64-pc-windows-msvc/release/MiFiBar.exe
+
+      - name: Stage versionless Windows NSIS installer and SHA-256 checksum
+        run: |
+          RAW_EXE="windows/target/x86_64-pc-windows-msvc/release/bundle/nsis/MiFiBar_${CLEAN_VERSION}_x64-setup.exe"
+          OUT_EXE="MiFiBar-Windows-x64-setup.exe"
+          if [[ ! -s "$RAW_EXE" ]]; then
+            echo "Error: Expected NSIS installer not found at $RAW_EXE" >&2
+            exit 1
+          fi
+          cp "$RAW_EXE" "$OUT_EXE"
+          OUT_EXE_ENV="$OUT_EXE" python - <<'PY'
+          import hashlib
+          import os
+          import sys
+
+          exe_name = os.environ["OUT_EXE_ENV"]
+          with open(exe_name, "rb") as fh:
+              payload = fh.read()
+          if len(payload) < 2 or payload[:2] != b"MZ":
+              print(f"Error: {exe_name} does not start with valid PE MZ header", file=sys.stderr)
+              sys.exit(1)
+          digest = hashlib.sha256(payload).hexdigest()
+          with open(f"{exe_name}.sha256", "w", encoding="utf-8", newline="\n") as out:
+              out.write(f"{digest}  {exe_name}\n")
+          print(f"Staged {exe_name} ({len(payload)} bytes, sha256={digest})")
+          PY
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            MiFiBar-Windows-x64-setup.exe
+            MiFiBar-Windows-x64-setup.exe.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      CANONICAL_TAG: ${{ needs.prepare.outputs.canonical_tag }}
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+      BUILD_MACOS: ${{ needs.prepare.outputs.build_macos }}
+      BUILD_WINDOWS: ${{ needs.prepare.outputs.build_windows }}
+      SINGLE_PLATFORM: ${{ needs.prepare.outputs.single_platform }}
+    steps:
+      - name: Checkout repository for branch & tag mirror
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.release_tag }}
+          fetch-depth: 0
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: .
+
+      - name: Download macOS release assets
+        if: env.BUILD_MACOS == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release-assets
+          path: release-assets
+
+      - name: Download Windows release assets
+        if: env.BUILD_WINDOWS == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Verify release asset invariants (no non-macOS .zip)
+        run: |
+          shopt -s nullglob
+          FILES=(release-assets/*)
+          if [[ "${#FILES[@]}" -eq 0 ]]; then
+            echo "Error: release-assets directory is empty!" >&2
+            exit 1
+          fi
+          for f in "${FILES[@]}"; do
+            base="$(basename "$f")"
+            echo "Verified asset: $base ($(wc -c < "$f" | tr -d ' ') bytes)"
+            if [[ "$base" == *.zip && "$base" != "MiFiBar-macOS-universal.zip" ]]; then
+              echo "Error: Forbidden non-macOS .zip asset '$base' detected!" >&2
+              exit 1
+            fi
+          done
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DMG_FILE="MiFiBar-macOS-universal.dmg"
-          ZIP_FILE="MiFiBar-macOS-universal.zip"
+          shopt -s nullglob
+          GH_ASSETS=(release-assets/*)
 
           if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
             GH_CHANNEL_FLAGS=(--prerelease --latest=false)
+          elif [[ "$SINGLE_PLATFORM" == "true" ]]; then
+            GH_CHANNEL_FLAGS=(--prerelease=false --latest=false)
           else
             GH_CHANNEL_FLAGS=(--prerelease=false --latest=true)
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" \
-              "$DMG_FILE" \
-              "$ZIP_FILE" \
-              "${ZIP_FILE}.sha256" \
-              --clobber
+            gh release upload "${RELEASE_TAG}" "${GH_ASSETS[@]}" --clobber
             gh release edit "${RELEASE_TAG}" \
               --title "MiFiBar ${RELEASE_TAG}" \
               --notes-file release_notes.md \
               "${GH_CHANNEL_FLAGS[@]}"
           else
-            gh release create "${RELEASE_TAG}" \
-              "$DMG_FILE" \
-              "$ZIP_FILE" \
-              "${ZIP_FILE}.sha256" \
+            gh release create "${RELEASE_TAG}" "${GH_ASSETS[@]}" \
               --title "MiFiBar ${RELEASE_TAG}" \
               --notes-file release_notes.md \
               "${GH_CHANNEL_FLAGS[@]}"
@@ -191,10 +413,6 @@ jobs:
             exit 1
           fi
 
-          DMG_FILE="MiFiBar-macOS-universal.dmg"
-          ZIP_FILE="MiFiBar-macOS-universal.zip"
-          SHA256_HEX="$(awk '{print $1}' "${ZIP_FILE}.sha256")"
-          FILE_SIZE="$(wc -c < "$ZIP_FILE" | tr -d ' ')"
           AUTH_HEADER="Authorization: Basic $(printf 'cnb:%s' "$CNB_TOKEN" | base64 | tr -d '\r\n')"
           CNB_REPO_URL="https://cnb.cool/xxooioo/MiFiBar.git"
 
@@ -207,12 +425,7 @@ jobs:
             "${MAIN_SRC}:refs/heads/main" \
             "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
 
-          # 2. Publish web Release card & upload .dmg + .zip attachments via CNB OpenAPI first
-          TAG_ENV="${RELEASE_TAG}" \
-          CHANNEL_ENV="${RELEASE_CHANNEL}" \
-          NOTES_FILE="clean_notes.txt" \
-          DMG_ENV="$DMG_FILE" \
-          ZIP_ENV="$ZIP_FILE" \
+          # 2. Publish web Release card & upload platform installer attachments via CNB OpenAPI
           python3 - <<'PY'
           import json
           import os
@@ -225,14 +438,24 @@ jobs:
           API_BASE = "https://api.cnb.cool"
           REPO_SLUG = "xxooioo/MiFiBar"
           TOKEN = os.environ["CNB_TOKEN"].strip()
-          TAG = os.environ["TAG_ENV"].strip()
-          IS_PREVIEW = (os.environ["CHANNEL_ENV"].strip() == "preview")
-          MAKE_LATEST = "false" if IS_PREVIEW else "true"
-          with open(os.environ["NOTES_FILE"], "r", encoding="utf-8") as nf:
+          TAG = os.environ["RELEASE_TAG"].strip()
+          IS_PREVIEW = (os.environ["RELEASE_CHANNEL"].strip() == "preview")
+          IS_SINGLE = (os.environ["SINGLE_PLATFORM"].strip() == "true")
+          MAKE_LATEST = "false" if (IS_PREVIEW or IS_SINGLE) else "true"
+
+          with open("clean_notes.txt", "r", encoding="utf-8") as nf:
               notes_text = nf.read().strip()
           body_text = notes_text or f"MiFiBar {TAG}"
           release_title = f"MiFiBar {TAG}"
-          ASSETS = [os.environ["DMG_ENV"], os.environ["ZIP_ENV"]]
+
+          ASSETS = []
+          if os.environ["BUILD_MACOS"].strip() == "true":
+              ASSETS.extend([
+                  "release-assets/MiFiBar-macOS-universal.dmg",
+                  "release-assets/MiFiBar-macOS-universal.zip",
+              ])
+          if os.environ["BUILD_WINDOWS"].strip() == "true":
+              ASSETS.append("release-assets/MiFiBar-Windows-x64-setup.exe")
 
           def api_request(method: str, url: str, json_body=None, expected=(200, 201)):
               data = None
@@ -268,7 +491,6 @@ jobs:
               except Exception:
                   return status, {}
 
-          # 2a. Create or update CNB Release for tag
           encoded_tag = urllib.parse.quote(TAG, safe="")
           status, existing = api_request(
               "GET",
@@ -278,7 +500,7 @@ jobs:
 
           if status == 200 and existing.get("id"):
               release_id = str(existing["id"])
-              print(f"Updating existing CNB release {TAG} (id={release_id}, channel={'preview' if IS_PREVIEW else 'stable'})...")
+              print(f"Updating existing CNB release {TAG} (id={release_id}, channel={'preview' if IS_PREVIEW else 'stable'}, make_latest={MAKE_LATEST})...")
               api_request(
                   "PATCH",
                   f"{API_BASE}/{REPO_SLUG}/-/releases/{urllib.parse.quote(release_id, safe='')}",
@@ -292,7 +514,7 @@ jobs:
                   expected=(200,),
               )
           else:
-              print(f"Creating CNB release {TAG} (channel={'preview' if IS_PREVIEW else 'stable'})...")
+              print(f"Creating CNB release {TAG} (channel={'preview' if IS_PREVIEW else 'stable'}, make_latest={MAKE_LATEST})...")
               _, created = api_request(
                   "POST",
                   f"{API_BASE}/{REPO_SLUG}/-/releases",
@@ -311,7 +533,6 @@ jobs:
               if not release_id:
                   raise RuntimeError(f"CNB POST release succeeded without returning id: {created}")
 
-          # 2b. Upload each release asset (pre-signed PUT + confirmation POST, up to 3 attempts)
           def upload_asset(file_path: str) -> None:
               file_name = os.path.basename(file_path)
               file_size = os.path.getsize(file_path)
@@ -367,7 +588,7 @@ jobs:
           print(f"CNB web release published: https://cnb.cool/{REPO_SLUG}/-/releases/tag/{TAG}")
           PY
 
-          # 3. Publish single-commit orphan `releases` branch (anonymous raw feed for in-app AppUpdater)
+          # 3. Publish single-commit orphan `releases` branch (anonymous raw feed for Mac & Windows AppUpdater)
           SYNC_DIR="$(mktemp -d)"
           REMOTE_RELEASES_REF="$(git -c http.extraHeader="$AUTH_HEADER" ls-remote --heads "$CNB_REPO_URL" refs/heads/releases)"
           if [[ -n "$REMOTE_RELEASES_REF" ]]; then
@@ -378,63 +599,123 @@ jobs:
             rm -rf "$EXISTING_DIR"
           fi
 
-          if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
-            if [[ -n "$REMOTE_RELEASES_REF" && ( ! -f "$SYNC_DIR/latest.json" || ! -f "$SYNC_DIR/MiFiBar-macOS-universal.zip" ) ]]; then
+          if [[ "$RELEASE_CHANNEL" == "preview" && -n "$REMOTE_RELEASES_REF" ]]; then
+            if [[ ! -f "$SYNC_DIR/latest.json" || ! -f "$SYNC_DIR/MiFiBar-macOS-universal.zip" ]]; then
               echo "Error: Refusing preview sync because existing stable latest.json or MiFiBar-macOS-universal.zip is missing!" >&2
               rm -rf "$SYNC_DIR"
               exit 1
             fi
-            cp "$ZIP_FILE" "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
-          else
-            rm -f "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
-            cp "$ZIP_FILE" "$SYNC_DIR/MiFiBar-macOS-universal.zip"
           fi
 
-          TAG_ENV="${RELEASE_TAG}" \
-          CHANNEL_ENV="${RELEASE_CHANNEL}" \
-          SHA_ENV="$SHA256_HEX" \
-          SIZE_ENV="$FILE_SIZE" \
-          NOTES_FILE="clean_notes.txt" \
-          SYNC_DIR_ENV="$SYNC_DIR" \
-          python3 - <<'PY'
+          if [[ "$BUILD_MACOS" == "true" ]]; then
+            MAC_ZIP="release-assets/MiFiBar-macOS-universal.zip"
+            if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+              cp "$MAC_ZIP" "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
+            else
+              rm -f "$SYNC_DIR/MiFiBar-macOS-universal-preview.zip"
+              cp "$MAC_ZIP" "$SYNC_DIR/MiFiBar-macOS-universal.zip"
+            fi
+          fi
+
+          if [[ "$BUILD_WINDOWS" == "true" ]]; then
+            WIN_EXE="release-assets/MiFiBar-Windows-x64-setup.exe"
+            if [[ "$RELEASE_CHANNEL" == "preview" ]]; then
+              cp "$WIN_EXE" "$SYNC_DIR/MiFiBar-Windows-x64-setup-preview.exe"
+            else
+              rm -f "$SYNC_DIR/MiFiBar-Windows-x64-setup-preview.exe"
+              cp "$WIN_EXE" "$SYNC_DIR/MiFiBar-Windows-x64-setup.exe"
+            fi
+          fi
+
+          SYNC_DIR_ENV="$SYNC_DIR" python3 - <<'PY'
           import json
           import os
 
-          tag = os.environ["TAG_ENV"].strip()
-          is_preview = (os.environ["CHANNEL_ENV"].strip() == "preview")
+          raw_tag = os.environ["RELEASE_TAG"].strip()
+          canonical_tag = os.environ["CANONICAL_TAG"].strip()
+          is_preview = (os.environ["RELEASE_CHANNEL"].strip() == "preview")
+          is_single = (os.environ["SINGLE_PLATFORM"].strip() == "true")
+          build_macos = (os.environ["BUILD_MACOS"].strip() == "true")
+          build_windows = (os.environ["BUILD_WINDOWS"].strip() == "true")
           sync_dir = os.environ["SYNC_DIR_ENV"]
-          with open(os.environ["NOTES_FILE"], "r", encoding="utf-8") as nf:
+
+          with open("clean_notes.txt", "r", encoding="utf-8") as nf:
               notes = nf.read().strip()
 
-          if is_preview:
-              preview_payload = {
-                  "tag_name": tag,
-                  "prerelease": True,
-                  "release_notes": notes,
-                  "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
-                  "dmg_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/download/{tag}/MiFiBar-macOS-universal.dmg",
-                  "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal-preview.zip",
-                  "sha256": os.environ["SHA_ENV"],
-                  "size": int(os.environ["SIZE_ENV"]),
-              }
-              with open(os.path.join(sync_dir, "latest-preview.json"), "w", encoding="utf-8") as f:
-                  json.dump(preview_payload, f, ensure_ascii=False, indent=2)
-                  f.write("\n")
-          else:
-              stable_payload = {
-                  "tag_name": tag,
-                  "prerelease": False,
-                  "release_notes": notes,
-                  "html_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{tag}",
-                  "dmg_url": "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest/download/MiFiBar-macOS-universal.dmg",
-                  "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
-                  "sha256": os.environ["SHA_ENV"],
-                  "size": int(os.environ["SIZE_ENV"]),
-              }
-              for filename in ("latest.json", "latest-preview.json"):
-                  with open(os.path.join(sync_dir, filename), "w", encoding="utf-8") as f:
-                      json.dump(stable_payload, f, ensure_ascii=False, indent=2)
+          html_url = f"https://cnb.cool/xxooioo/MiFiBar/-/releases/tag/{raw_tag}"
+
+          if build_macos:
+              with open("release-assets/MiFiBar-macOS-universal.zip.sha256", "r", encoding="utf-8") as sf:
+                  mac_sha = sf.read().split()[0]
+              mac_size = os.path.getsize("release-assets/MiFiBar-macOS-universal.zip")
+
+              if is_preview:
+                  mac_preview = {
+                      "tag_name": canonical_tag,
+                      "prerelease": True,
+                      "release_notes": notes,
+                      "html_url": html_url,
+                      "dmg_url": f"https://cnb.cool/xxooioo/MiFiBar/-/releases/download/{raw_tag}/MiFiBar-macOS-universal.dmg",
+                      "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal-preview.zip",
+                      "sha256": mac_sha,
+                      "size": mac_size,
+                  }
+                  with open(os.path.join(sync_dir, "latest-preview.json"), "w", encoding="utf-8") as f:
+                      json.dump(mac_preview, f, ensure_ascii=False, indent=2)
                       f.write("\n")
+              else:
+                  dmg_url = (
+                      f"https://cnb.cool/xxooioo/MiFiBar/-/releases/download/{raw_tag}/MiFiBar-macOS-universal.dmg"
+                      if is_single
+                      else "https://cnb.cool/xxooioo/MiFiBar/-/releases/latest/download/MiFiBar-macOS-universal.dmg"
+                  )
+                  mac_stable = {
+                      "tag_name": canonical_tag,
+                      "prerelease": False,
+                      "release_notes": notes,
+                      "html_url": html_url,
+                      "dmg_url": dmg_url,
+                      "zip_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-macOS-universal.zip",
+                      "sha256": mac_sha,
+                      "size": mac_size,
+                  }
+                  for filename in ("latest.json", "latest-preview.json"):
+                      with open(os.path.join(sync_dir, filename), "w", encoding="utf-8") as f:
+                          json.dump(mac_stable, f, ensure_ascii=False, indent=2)
+                          f.write("\n")
+
+          if build_windows:
+              with open("release-assets/MiFiBar-Windows-x64-setup.exe.sha256", "r", encoding="utf-8") as sf:
+                  win_sha = sf.read().split()[0]
+              win_size = os.path.getsize("release-assets/MiFiBar-Windows-x64-setup.exe")
+
+              if is_preview:
+                  win_preview = {
+                      "tag_name": canonical_tag,
+                      "prerelease": True,
+                      "release_notes": notes,
+                      "html_url": html_url,
+                      "exe_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-Windows-x64-setup-preview.exe",
+                      "sha256": win_sha,
+                      "size": win_size,
+                  }
+                  with open(os.path.join(sync_dir, "latest-windows-preview.json"), "w", encoding="utf-8") as f:
+                      json.dump(win_preview, f, ensure_ascii=False, indent=2)
+                      f.write("\n")
+              else:
+                  win_stable = {
+                      "tag_name": canonical_tag,
+                      "prerelease": False,
+                      "release_notes": notes,
+                      "html_url": html_url,
+                      "exe_url": "https://cnb.cool/xxooioo/MiFiBar/-/git/raw/releases/MiFiBar-Windows-x64-setup.exe",
+                      "sha256": win_sha,
+                      "size": win_size,
+                  }
+                  for filename in ("latest-windows.json", "latest-windows-preview.json"):
+                      with open(os.path.join(sync_dir, filename), "w", encoding="utf-8") as f:
+                          json.dump(win_stable, f, ensure_ascii=False, indent=2)
+                          f.write("\n")
           PY
 
           (
