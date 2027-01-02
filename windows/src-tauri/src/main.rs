@@ -33,6 +33,113 @@ const MENU_SHOW_ID: &str = "show_panel";
 const MENU_REFRESH_ID: &str = "refresh_now";
 const MENU_SETTINGS_ID: &str = "open_settings";
 const MENU_QUIT_ID: &str = "quit_app";
+const POST_UPDATE_ARG: &str = "--post-update";
+const WINDOWS_UPDATER_INSTALLER_ARGS: [&str; 5] =
+    ["/P", "/UPDATE", "/R", "/ARGS", POST_UPDATE_ARG];
+const DETACHED_UPDATER_PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = 0
+[void][int]::TryParse($env:MIFIBAR_OLD_PID, [ref]$oldPid)
+if ($oldPid -gt 0) {
+    try {
+        $proc = [System.Diagnostics.Process]::GetProcessById($oldPid)
+        if ($proc -and -not $proc.HasExited) {
+            if (-not $proc.WaitForExit(5000)) {
+                Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+                [void]$proc.WaitForExit(3000)
+            }
+        }
+    } catch {}
+}
+Start-Sleep -Milliseconds 300
+$installer = $env:MIFIBAR_INSTALLER_PATH
+if ($installer -and (Test-Path -LiteralPath $installer)) {
+    Start-Process -FilePath $installer -ArgumentList '/P', '/UPDATE', '/R', '/ARGS', '--post-update'
+}
+"#;
+
+fn has_post_update_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == POST_UPDATE_ARG)
+}
+
+fn can_update_windows_install_path(exe_path: &Path) -> bool {
+    exe_path
+        .parent()
+        .is_some_and(|dir| dir.join("uninstall.exe").is_file())
+}
+
+fn resolve_powershell_executable() -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_detached_windows_installer(
+    staged_installer_path: &Path,
+    old_pid: u32,
+) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ps_exe = resolve_powershell_executable();
+    let detached_res = Command::new(&ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            DETACHED_UPDATER_PS_SCRIPT,
+        ])
+        .env("MIFIBAR_OLD_PID", old_pid.to_string())
+        .env("MIFIBAR_INSTALLER_PATH", staged_installer_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn();
+
+    match detached_res {
+        Ok(_) => Ok(()),
+        Err(_) => Command::new(staged_installer_path)
+            .args(WINDOWS_UPDATER_INSTALLER_ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map(|_| ()),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_detached_windows_installer(
+    staged_installer_path: &Path,
+    _old_pid: u32,
+) -> std::io::Result<()> {
+    std::process::Command::new(staged_installer_path)
+        .args(WINDOWS_UPDATER_INSTALLER_ARGS)
+        .spawn()
+        .map(|_| ())
+}
 
 struct TauriUpdateEnvironment {
     version: String,
@@ -71,7 +178,7 @@ impl UpdateEnvironmentProviding for TauriUpdateEnvironment {
     }
 
     fn can_update_in_place(&self) -> bool {
-        true
+        can_update_windows_install_path(&self.install_path)
     }
 
     fn launch_detached_installer_and_relaunch(
@@ -84,12 +191,13 @@ impl UpdateEnvironmentProviding for TauriUpdateEnvironment {
             if let Some(state) = app.try_state::<ManagedAppState>() {
                 state.vm.flush_pending_persistence();
             }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.hide();
+            }
             let _ = app.remove_tray_by_id(TRAY_ID);
         }
         self.prefs.flush_sync();
-        std::process::Command::new(staged_installer_path)
-            .args(["/S", "/UPDATE", "/R"])
-            .spawn()
+        spawn_detached_windows_installer(staged_installer_path, std::process::id())
             .map_err(|_| AppUpdateError::InstallerLaunchFailed)?;
         Ok(())
     }
@@ -98,6 +206,12 @@ impl UpdateEnvironmentProviding for TauriUpdateEnvironment {
         self.prefs.flush_sync();
         if let Some(app) = self.app_handle.lock().unwrap().clone() {
             graceful_shutdown(&app, &self.prefs);
+            // Failsafe hard exit if WebView2 teardown stalls, so the detached
+            // installer helper never waits unnecessarily on old process handles.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(1200));
+                std::process::exit(0);
+            });
         } else {
             std::process::exit(0);
         }
@@ -107,6 +221,7 @@ impl UpdateEnvironmentProviding for TauriUpdateEnvironment {
 fn main() {
     // Allow an existing hidden tray instance to claim foreground focus if we are a 2nd launch.
     allow_any_foreground_window();
+    let launched_post_update = has_post_update_flag(std::env::args());
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -314,6 +429,18 @@ fn main() {
             vm.start_monitoring();
             spawn_network_change_watcher(route_monitor.clone(), rt_handle.clone());
 
+            // When relaunched automatically by the NSIS updater (`/ARGS --post-update`),
+            // proactively open the flyout panel and confirm the new version to the user.
+            if launched_post_update {
+                let _g = rt_handle.enter();
+                vm.show_toast(
+                    format!("已更新至 v{}", env!("CARGO_PKG_VERSION")),
+                    false,
+                    Some(4.0),
+                );
+                flyout.open_flyout(&app_handle, &vm, true, false);
+            }
+
             let vm_sleep = vm.clone();
             let prefs_sleep = prefs_for_setup.clone();
             let dispatcher_sleep = dispatcher_for_setup.clone();
@@ -421,4 +548,44 @@ fn main() {
     builder
         .run(tauri::generate_context!())
         .expect("error while running MiFiBar Tauri application");
+}
+
+#[cfg(test)]
+mod updater_launch_tests {
+    use super::*;
+
+    #[test]
+    fn post_update_flag_and_installer_args_contract() {
+        assert!(has_post_update_flag(["MiFiBar.exe", "--post-update"]));
+        assert!(!has_post_update_flag(["MiFiBar.exe", "--autostart"]));
+        assert!(!has_post_update_flag(["MiFiBar.exe"]));
+
+        // `/ARGS` must remain last so NSIS FileFunc `GetOptions` captures `--post-update` verbatim.
+        assert_eq!(
+            WINDOWS_UPDATER_INSTALLER_ARGS,
+            ["/P", "/UPDATE", "/R", "/ARGS", "--post-update"]
+        );
+        assert!(DETACHED_UPDATER_PS_SCRIPT.contains("MIFIBAR_OLD_PID"));
+        assert!(DETACHED_UPDATER_PS_SCRIPT.contains("MIFIBAR_INSTALLER_PATH"));
+        assert!(DETACHED_UPDATER_PS_SCRIPT.contains("WaitForExit"));
+        assert!(DETACHED_UPDATER_PS_SCRIPT.contains("'--post-update'"));
+    }
+
+    #[test]
+    fn can_update_in_place_requires_sibling_uninstaller() {
+        let dir = std::env::temp_dir().join(format!(
+            "mifibar-install-check-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("MiFiBar.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        assert!(!can_update_windows_install_path(&exe));
+
+        std::fs::write(dir.join("uninstall.exe"), b"uninst").unwrap();
+        assert!(can_update_windows_install_path(&exe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

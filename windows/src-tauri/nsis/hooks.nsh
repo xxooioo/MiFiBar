@@ -6,6 +6,15 @@
     Pop $R0
     Sleep 400
   ${EndIf}
+  ; Fallback guard against nsis_tauri_utils#59 & slow WebView2 teardown:
+  ; silently stop any lingering MiFiBar.exe owned by the current user and wait
+  ; briefly so Windows releases executable image locks before File overwrite.
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM "${MAINBINARYNAME}.exe"'
+  Pop $R0
+  Pop $R1
+  ${If} $R0 = 0
+    Sleep 600
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL

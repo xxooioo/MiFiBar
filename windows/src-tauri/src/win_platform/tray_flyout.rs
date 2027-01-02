@@ -115,6 +115,12 @@ impl FlyoutController {
             g.is_frontend_ready = true;
             let pending = g.pending_show_when_ready;
             g.pending_show_when_ready = false;
+            if pending && g.focus_immunity_until.is_some() {
+                // Re-arm immunity from the moment the window actually becomes visible so
+                // cold-start WebView2 boot time doesn't consume focus-loss protection.
+                g.focus_immunity_until =
+                    Some(Instant::now() + Duration::from_millis(1000));
+            }
             pending
         };
         if should_show {
@@ -205,6 +211,10 @@ impl FlyoutController {
                     if p {
                         g.pending_show_when_ready = false;
                         g.is_frontend_ready = true;
+                        if g.focus_immunity_until.is_some() {
+                            g.focus_immunity_until =
+                                Some(Instant::now() + Duration::from_millis(1000));
+                        }
                     }
                     p
                 };
