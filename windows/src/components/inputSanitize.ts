@@ -3,11 +3,13 @@
  *
  * - `"password"` mode (`data-field="router-cred"`): strictly strips only `\r` and `\n`,
  *   preserving leading/trailing spaces AND any non-ASCII password characters (AGENTS.md redline #3).
- * - `"ascii"` mode (IP, quota, reset day, hex color, phone): retains printable ASCII `0x20..0x7E`
- *   and computes exact caret restoration offset by counting kept chars strictly before `selectionStart`.
+ * - `"integer"` mode (`data-field="reset-day"`): retains ASCII digits `0-9` only.
+ * - `"decimal"` mode (`data-field="quota-gb" | "calibrate-gb"`): retains ASCII digits `0-9` and at most one `.`.
+ * - `"ascii"` mode (IP, hex color, phone): retains printable ASCII `0x20..0x7E`.
+ * All modes compute the exact caret restoration offset by counting kept chars strictly before `selectionStart`.
  */
 
-export type InputSanitizeMode = "ascii" | "password";
+export type InputSanitizeMode = "ascii" | "password" | "integer" | "decimal";
 
 export interface SanitizeResult {
   value: string;
@@ -33,6 +35,26 @@ export function sanitizeInputValue(
       const ch = raw[i];
       if (ch !== "\r" && ch !== "\n") {
         cleaned += ch;
+        if (i < pos) keptBeforeCaret += 1;
+      }
+    }
+  } else if (mode === "integer") {
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      if (code >= 0x30 && code <= 0x39) {
+        cleaned += raw[i];
+        if (i < pos) keptBeforeCaret += 1;
+      }
+    }
+  } else if (mode === "decimal") {
+    let seenDot = false;
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      const isDigit = code >= 0x30 && code <= 0x39;
+      const isFirstDot = code === 0x2e && !seenDot;
+      if (isDigit || isFirstDot) {
+        if (isFirstDot) seenDot = true;
+        cleaned += raw[i];
         if (i < pos) keptBeforeCaret += 1;
       }
     }

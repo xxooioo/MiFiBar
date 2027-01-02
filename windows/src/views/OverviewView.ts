@@ -18,6 +18,10 @@ function formatSummaryGb(gb: number): string {
   return gb >= 1000 ? `${gb.toFixed(1)} GB` : `${gb.toFixed(2)} GB`;
 }
 
+function renderChevronRightSvg(cls: string): string {
+  return `<svg class="${cls}" width="6" height="10" viewBox="0 0 6 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.25 1.5L4.75 5L1.25 8.5"/></svg>`;
+}
+
 function gradeClass(grade: SignalGrade | null): string {
   switch (grade) {
     case "优秀":
@@ -135,8 +139,6 @@ export function renderOverviewView(state: AppViewStateDto): string {
 
   const traffic = state.activeTraffic;
   const activeCardRaw = snap?.activeSim ?? state.preferredQuotaSim;
-  const hasGap = Boolean(traffic.hasPossibleGap);
-  const gapTooltip = `${traffic.gapNoticeText || "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记"}，点击前往校准`;
   const hasQuota = traffic.quotaGB > 0;
   const pct = Math.max(0, Math.min(1, traffic.progressFraction));
   const fillStyle =
@@ -157,7 +159,7 @@ export function renderOverviewView(state: AppViewStateDto): string {
            <span class="traffic-quota">已用</span>
            <span class="traffic-used">${traffic.usedGB.toFixed(2)} GB</span>
          </span>
-         <button type="button" class="link-btn" data-action="open-settings">设置套餐 ›</button>
+         <button type="button" class="link-btn" data-action="open-settings-calibrate" data-card="${escapeHtml(activeCardRaw)}"><span>设置套餐</span>${renderChevronRightSvg("link-chevron")}</button>
        </div>`;
 
   const todayLabel = state.supportsSimSwitching ? "今日合计" : "今日已用";
@@ -240,21 +242,10 @@ export function renderOverviewView(state: AppViewStateDto): string {
       <section class="magpie-card" data-key="ov-traffic">
         <div class="traffic-top">
           <div class="card-header-row">
-            <div class="traffic-title-group">
-              <span class="card-title">本卡流量</span>
-              ${
-                hasGap
-                  ? `<span class="traffic-gap-pill" data-key="ov-traffic-gap">
-                       <button type="button" class="traffic-gap-open" data-action="open-settings-calibrate" data-card="${escapeHtml(activeCardRaw)}" title="${escapeHtml(gapTooltip)}">
-                         <span class="traffic-gap-dot"></span>
-                         <span>可能漏记 ›</span>
-                       </button>
-                       <span class="traffic-gap-sep"></span>
-                       <button type="button" class="traffic-gap-dismiss" data-action="dismiss-traffic-gap" data-card="${escapeHtml(activeCardRaw)}" title="忽略本次漏记提示">×</button>
-                     </span>`
-                  : ""
-              }
-            </div>
+            <button type="button" class="traffic-title-btn" data-action="open-settings-calibrate" data-card="${escapeHtml(activeCardRaw)}" title="查看和设置本卡流量">
+              <span class="traffic-title-text">本卡流量</span>
+              ${renderChevronRightSvg("traffic-title-chevron")}
+            </button>
             ${trafficRightHtml}
           </div>
           ${

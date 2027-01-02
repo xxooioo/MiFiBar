@@ -505,7 +505,7 @@ struct MiFiBarCoreTests {
         #expect(abs(store.totalCurrentCycleUsedGB(supportedCards: [.sim1, .sim2, .esimCM, .esimCU], now: day1) - 16.75) < 0.001)
     }
 
-    @Test("Traffic ledger extreme/NaN/Infinity bounds, JSON persistence & online resetUsage clearing lastRawTime")
+    @Test("Traffic ledger extreme/NaN/Infinity bounds, JSON persistence & online resetUsage re-anchoring")
     func trafficLedgerExtremeBoundsAndOnlineReset() {
         let suiteName = "com.mifibar.tests.ledgerBounds.\(UUID().uuidString)"
         let defs = UserDefaults(suiteName: suiteName)!
@@ -527,7 +527,7 @@ struct MiFiBarCoreTests {
         #expect(abs(store.summary(for: .sim2, now: day1).usedGB - 2.0) < 0.001)
         #expect(store.summary(for: .sim2, now: day1).quotaGB == 80)
 
-        // 2. Online `resetUsage` after router reboot clears `lastRawTime` so subsequent polls don't trigger false `timeDropped`
+        // 2. Online `resetUsage` after router reboot re-anchors cleanly without false doubling on subsequent polls
         store.ingestReading(
             sim: .sim2, iccid: "89860300000000000001", modemMainState: "modem_init_complete",
             isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 40, now: day1
@@ -2588,26 +2588,26 @@ struct MiFiBarCoreTests {
         #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec6MorningPoll2) - 2.00) < 0.001)
         #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6MorningPoll2) - 0.00) < 0.001)
 
-        // Same-day zero-start reboot on Dec 6 (`prevSampleAt == dec6MorningPoll2 >= Dec 6 00:00`, `+0.50 GiB` in `60s`) -> credited to Dec 6!
+        // Same-day zero-start reboot on Dec 6 (`prevSampleAt == dec6MorningPoll2 >= Dec 6 00:00`, `0.50 GiB -> 0.20 GiB -> 0.25 GiB` in `60s`) -> credited to Dec 6!
         store.ingestReading(
             sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 60, now: dec6NoonPoll1
+            isSwitchingSim: false, rxBytes: giB / 5, txBytes: 0, monthlyTimeSeconds: 60, now: dec6NoonPoll1
         )
         store.ingestReading(
             sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: giB / 2, txBytes: 0, monthlyTimeSeconds: 63, now: dec6NoonPoll2
+            isSwitchingSim: false, rxBytes: giB / 4, txBytes: 0, monthlyTimeSeconds: 63, now: dec6NoonPoll2
         )
-        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
-        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 2.50) < 0.001)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.25) < 0.001)
+        #expect(abs(store.totalCurrentMonthUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 2.25) < 0.001)
 
-        // 5. Calibration vs Reset: calibrating monthly usage (`1.00 -> 5.20` AND `5.20 -> 4.80`) keeps today's `0.50 GiB` untouched!
-        store.calibrateUsage(for: .esimCT, usedGB: 5.20, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
-        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
-        store.calibrateUsage(for: .esimCT, usedGB: 4.80, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
-        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.50) < 0.001)
-        store.calibrateUsage(for: .esimCT, usedGB: 0.20, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        // 5. Calibration vs Reset: calibrating monthly usage (`0.75 -> 5.20` AND `5.20 -> 4.80`) keeps today's `0.25 GiB` untouched!
+        store.calibrateUsage(for: .esimCT, usedGB: 5.20, currentOnlineRawBytes: giB / 4, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.25) < 0.001)
+        store.calibrateUsage(for: .esimCT, usedGB: 4.80, currentOnlineRawBytes: giB / 4, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.25) < 0.001)
+        store.calibrateUsage(for: .esimCT, usedGB: 0.20, currentOnlineRawBytes: giB / 4, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
         #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.20) < 0.001)
-        store.resetUsage(for: .esimCT, currentOnlineRawBytes: giB / 2, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
+        store.resetUsage(for: .esimCT, currentOnlineRawBytes: giB / 4, isCurrentlyActiveCard: true, now: dec6NoonPoll2)
         #expect(store.summary(for: .esimCT, now: dec6NoonPoll2).usedBytes == 0)
         #expect(abs(store.totalTodayUsedGB(supportedCards: cards, now: dec6NoonPoll2) - 0.00) < 0.001)
 
@@ -5105,23 +5105,24 @@ struct MiFiBarCoreTests {
         #expect(transport.lock.withLock { transport.loginDigests.count } == 2)
     }
 
-    @Test("Traffic ledger possible-gap warning: distinguishes computer vs MiFi reboot, ignores awake quick reboot, flags offline/rollback gaps, and clears on calibrate/dismiss/new cycle")
+    @Test("Traffic ledger legacy gap-field decode compat, anti-doubling guards (time-only drop, sub-GiB rollback, transient 0/0, implausible confirm jump, glitch calibration) and background reboot recovery")
     @MainActor
-    func trafficLedgerPossibleGapLifecycleAndLegacyCompat() throws {
-        let suiteName = "com.mifibar.tests.gaplifecycle.\(UUID().uuidString)"
+    func trafficLedgerAntiDoublingAndLegacyGapCompat() throws {
+        let suiteName = "com.mifibar.tests.ledgerhardening.\(UUID().uuidString)"
         let defs = UserDefaults(suiteName: suiteName)!
         defer { defs.removePersistentDomain(forName: suiteName) }
 
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let miB: UInt64 = 1_048_576
         let giB: UInt64 = 1_073_741_824
         let iccid = "89860300000000008888"
 
-        // 0. Legacy v1.1.2 JSON without `gapCycleKey` / `lastGapAt` decodes cleanly with `hasPossibleGap == false`
+        // 0. Legacy v1.1.3-v1.1.11 JSON containing obsolete `gapCycleKey` / `lastGapAt` decodes cleanly without losing usage or quota
         let legacyJSON = """
         {
-          "lastObservedCardKey": "iccid:LEGACY",
-          "lastActiveSimRaw": "12",
+          "lastObservedCardKey": "slot:0",
+          "lastActiveSimRaw": "0",
           "slotToCardKey": {"12": "iccid:LEGACY"},
           "records": {
             "iccid:LEGACY": {
@@ -5139,6 +5140,27 @@ struct MiFiBarCoreTests {
               "resetDay": 1,
               "storedCycleStart": 817747200,
               "pendingDropCount": 0,
+              "needsReanchor": false,
+              "gapCycleKey": 20261201,
+              "lastGapAt": 818316360
+            },
+            "slot:0": {
+              "cardKey": "slot:0",
+              "simOptionRaw": "0",
+              "usedBytes": 10737418240,
+              "storedCycleKey": 20261201,
+              "monthlyUsedBytes": 10737418240,
+              "storedMonthKey": 202612,
+              "dailyUsedBytes": 0,
+              "storedDayKey": 20261207,
+              "lastRawBytes": 10737418240,
+              "lastRawTime": 20000,
+              "quotaGB": 50,
+              "resetDay": 1,
+              "storedCycleStart": 817747200,
+              "pendingDropCount": 1,
+              "pendingDropBytes": 0,
+              "pendingDropTime": 0,
               "needsReanchor": false
             }
           }
@@ -5149,150 +5171,217 @@ struct MiFiBarCoreTests {
         let dec7Noon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 0, second: 0))!
         let legacySum = legacyStore.summary(for: .sim2, now: dec7Noon)
         #expect(abs(legacySum.usedGB - 1.0) < 0.001)
-        #expect(legacySum.hasPossibleGap == false)
+        #expect(legacySum.quotaGB == 100)
+        // Legacy persisted `pendingDropBytes == 0` must be cleared on load so recovery to `9.5 GiB` never doubles to `19.5 GiB`
+        legacyStore.ingestReading(
+            sim: .esimCM, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 9 * giB + 512 * miB, txBytes: 0, monthlyTimeSeconds: 19_700, now: dec7Noon.addingTimeInterval(120)
+        )
+        #expect(legacyStore.summary(for: .esimCM, now: dec7Noon.addingTimeInterval(120)).usedBytes == 10 * giB)
 
         let store = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
         let t0 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 9, minute: 0, second: 0))!
 
-        // 1. Seed 10 GiB, then simulate pure computer reboot / 3h sleep while pocket Wi-Fi stays powered on (10 -> 13 GiB)
+        // 1. Time-only counter drop with monotonic bytes (`100 -> 101 -> 102 MiB`, `time: 3600 -> 30 -> 33`) MUST NOT double-count!
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 5_000, now: t0
+            isSwitchingSim: false, rxBytes: 100 * miB, txBytes: 0, monthlyTimeSeconds: 3_600, now: t0
         )
-        let t1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 0, second: 0))!
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 13 * giB, txBytes: 0, monthlyTimeSeconds: 15_800, now: t1
+            isSwitchingSim: false, rxBytes: 101 * miB, txBytes: 0, monthlyTimeSeconds: 30, now: t0.addingTimeInterval(60)
         )
-        let afterPcReboot = store.summary(for: .sim2, now: t1)
-        #expect(abs(afterPcReboot.usedGB - 13.0) < 0.001)
-        #expect(afterPcReboot.hasPossibleGap == false)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 102 * miB, txBytes: 0, monthlyTimeSeconds: 33, now: t0.addingTimeInterval(63)
+        )
+        #expect(store.summary(for: .sim2, now: t0.addingTimeInterval(63)).usedBytes == 102 * miB)
 
-        // 2. Awake desk quick pocket Wi-Fi unplug/reboot (`preRebootBlindSeconds = 300s <= 600s`, `isZeroStart == true`) -> NO false alarm!
-        let tAwakeDrop1 = t1.addingTimeInterval(330) // 12:05:30, router up 30s -> blind window = 300s
-        let tAwakeDrop2 = t1.addingTimeInterval(333)
+        // 2. Sub-GiB NVRAM checkpoint rollback (`800 -> 790 -> 791 MiB`) MUST credit only +1 MiB (never double to 1591 MiB)
+        let tSub0 = t0.addingTimeInterval(3600)
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.2 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 30, now: tAwakeDrop1
+            isSwitchingSim: false, rxBytes: 800 * miB, txBytes: 0, monthlyTimeSeconds: 3_600, now: tSub0
+        )
+        #expect(store.summary(for: .sim2, now: tSub0).usedBytes == 800 * miB)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 790 * miB, txBytes: 0, monthlyTimeSeconds: 30, now: tSub0.addingTimeInterval(60)
         )
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.3 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 33, now: tAwakeDrop2
+            isSwitchingSim: false, rxBytes: 791 * miB, txBytes: 0, monthlyTimeSeconds: 33, now: tSub0.addingTimeInterval(63)
         )
-        let afterAwakeReboot = store.summary(for: .sim2, now: tAwakeDrop2)
-        #expect(abs(afterAwakeReboot.usedGB - 13.3) < 0.001)
-        #expect(afterAwakeReboot.hasPossibleGap == false)
+        #expect(store.summary(for: .sim2, now: tSub0.addingTimeInterval(63)).usedBytes == 801 * miB)
 
-        // Normal awake usage before closing lid (`0.3 -> 0.5 GiB`, `monthlyTime = 1500s` -> `13.5 GiB`, no gap)
-        let tBeforeLidClose = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 12, minute: 30, second: 0))!
+        // 3. Transient `0 / 0` glitch before checkpoint recovery (`10 GiB -> 0/0 -> 9.5 GiB -> 9.6 GiB`) and repeated `0/0 -> 0/0 -> 10 GiB`
+        let tGlitch = tSub0.addingTimeInterval(7200)
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 1_500, now: tBeforeLidClose
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_000, now: tGlitch
         )
-        #expect(abs(store.summary(for: .sim2, now: tBeforeLidClose).usedGB - 13.5) < 0.001)
-        #expect(store.summary(for: .sim2, now: tBeforeLidClose).hasPossibleGap == false)
+        let beforeGlitchBytes = store.summary(for: .sim2, now: tGlitch).usedBytes
+        // Repeated `0 / 0` glitches must leave baseline untouched
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tGlitch.addingTimeInterval(3)
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tGlitch.addingTimeInterval(6)
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_009, now: tGlitch.addingTimeInterval(9)
+        )
+        #expect(store.summary(for: .sim2, now: tGlitch.addingTimeInterval(9)).usedBytes == beforeGlitchBytes)
 
-        // 3. Laptop lid closed for ~1.5 hours, pocket Wi-Fi reboots 3 minutes before wake (`isZeroStart == true`, `preRebootBlindSeconds > 600s`)
-        //    Post-reboot 0.2 GiB is recovered (13.7 GiB), AND `hasPossibleGap` flags pre-reboot blind window!
-        let tLidWake1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 14, minute: 6, second: 0))!
-        let tLidWake2 = tLidWake1.addingTimeInterval(3)
+        // `10 GiB -> 0/0 -> 9.5 GiB -> 9.6 GiB` must add only `+0.1 GiB` (NOT `+9.5 GiB`)
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.1 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 180, now: tLidWake1
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tGlitch.addingTimeInterval(12)
         )
-        #expect(store.summary(for: .sim2, now: tLidWake1).hasPossibleGap == false) // pending 2nd confirm
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.2 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 183, now: tLidWake2
+            isSwitchingSim: false, rxBytes: 9 * giB + 512 * miB, txBytes: 0, monthlyTimeSeconds: 19_700, now: tGlitch.addingTimeInterval(15)
         )
-        let lidGapSum = store.summary(for: .sim2, now: tLidWake2)
-        #expect(abs(lidGapSum.usedGB - 13.7) < 0.001)
-        #expect(lidGapSum.hasPossibleGap == true)
-        #expect(lidGapSum.gapNoticeText(now: tLidWake2, calendar: cal).contains("今日 14:06"))
-        #expect(lidGapSum.gapNoticeText(now: tLidWake2, calendar: cal).contains("随身 Wi-Fi 重启"))
-        #expect(store.summary(for: .sim1, now: tLidWake2).hasPossibleGap == false) // SIM isolation
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 9 * giB + 614 * miB, txBytes: 0, monthlyTimeSeconds: 19_703, now: tGlitch.addingTimeInterval(18)
+        )
+        #expect(store.summary(for: .sim2, now: tGlitch.addingTimeInterval(18)).usedBytes == beforeGlitchBytes + 102 * miB)
 
-        // Dismiss clears warning and persists across reload
-        store.dismissGapWarning(for: .sim2, now: tLidWake2)
-        #expect(store.summary(for: .sim2, now: tLidWake2).hasPossibleGap == false)
-        let reloadedAfterDismiss = TrafficLedgerStore(defaults: defs, storageKey: "ledger", calendar: cal)
-        #expect(reloadedAfterDismiss.summary(for: .sim2, now: tLidWake2).hasPossibleGap == false)
+        // 4. Implausible single-step confirm spike (`9.6 GiB -> 10 MiB -> 2 GiB -> 9.6 GiB` in 3s steps)
+        // keeps the trusted `9.6 GiB` baseline so neither poll 3 nor poll 4 doubles usage
+        let beforeSpikeBytes = store.summary(for: .sim2, now: tGlitch.addingTimeInterval(18)).usedBytes
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * miB, txBytes: 0, monthlyTimeSeconds: 10, now: tGlitch.addingTimeInterval(21)
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 19_706, now: tGlitch.addingTimeInterval(24)
+        )
+        #expect(store.summary(for: .sim2, now: tGlitch.addingTimeInterval(24)).usedBytes == beforeSpikeBytes)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 9 * giB + 614 * miB, txBytes: 0, monthlyTimeSeconds: 19_709, now: tGlitch.addingTimeInterval(27)
+        )
+        #expect(store.summary(for: .sim2, now: tGlitch.addingTimeInterval(27)).usedBytes == beforeSpikeBytes)
 
-        // Normal usage reaches 5.0 GiB raw (`monthlyTime = 18_000s` -> `18.5 GiB` cycle total) before overnight/long sleep
-        let tAfternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 15, minute: 0, second: 0))!
+        // 5. Genuine background reboot within 10 min (`9 GiB -> 800 MiB -> 820 MiB`, `time: 19706 -> 120 -> 123`) recovers full `820 MiB`
+        let tReboot1 = tGlitch.addingTimeInterval(300)
+        let tReboot2 = tReboot1.addingTimeInterval(3)
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 5 * giB, txBytes: 0, monthlyTimeSeconds: 18_000, now: tAfternoon
+            isSwitchingSim: false, rxBytes: 800 * miB, txBytes: 0, monthlyTimeSeconds: 120, now: tReboot1
         )
-        #expect(abs(store.summary(for: .sim2, now: tAfternoon).usedGB - 18.5) < 0.001)
-        #expect(store.summary(for: .sim2, now: tAfternoon).hasPossibleGap == false)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 820 * miB, txBytes: 0, monthlyTimeSeconds: 123, now: tReboot2
+        )
+        #expect(store.summary(for: .sim2, now: tReboot2).usedBytes == beforeSpikeBytes + 820 * miB)
 
-        // 4. Long-sleep reboot (`monthlyTime = 7200s > 600s`, `isZeroStart == false`) -> conservative re-anchor (+0.1 GiB -> 18.6 GiB) + `hasPossibleGap == true`
-        let tLong1 = cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 18, minute: 20, second: 0))!
-        let tLong2 = tLong1.addingTimeInterval(3)
+        // 6. Online `resetUsage` / `calibrateUsage` during transient `0` glitch must NOT anchor to `0` and jump back on next valid poll
+        let tCal = tReboot2.addingTimeInterval(600)
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 7_200, now: tLong1
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 723, now: tCal
         )
+        store.resetUsage(for: .sim2, currentOnlineRawBytes: 0, isCurrentlyActiveCard: true, now: tCal.addingTimeInterval(3))
+        #expect(store.summary(for: .sim2, now: tCal.addingTimeInterval(3)).usedBytes == 0)
+        // Another transient `0` must not consume `needsReanchor`
         store.ingestReading(
             sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(0.6 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 7_203, now: tLong2
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tCal.addingTimeInterval(6)
         )
-        #expect(abs(store.summary(for: .sim2, now: tLong2).usedGB - 18.6) < 0.001)
-        #expect(store.summary(for: .sim2, now: tLong2).hasPossibleGap == true)
+        // Recovering to `10 GiB` re-anchors cleanly with `delta = 0` (does NOT jump back to 10 GiB!)
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 732, now: tCal.addingTimeInterval(9)
+        )
+        #expect(store.summary(for: .sim2, now: tCal.addingTimeInterval(9)).usedBytes == 0)
+        // Subsequent `+256 MiB` counts cleanly
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB + 256 * miB, txBytes: 0, monthlyTimeSeconds: 735, now: tCal.addingTimeInterval(12)
+        )
+        #expect(store.summary(for: .sim2, now: tCal.addingTimeInterval(12)).usedBytes == 256 * miB)
 
-        // Mid-cycle `resetDay` edit (1 -> 15 on Dec 20) preserves active gap flag, then `calibrateUsage` clears it
-        let dec20 = cal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 10, minute: 0, second: 0))!
-        #expect(store.summary(for: .sim2, now: dec20).gapNoticeText(now: dec20, calendar: cal).contains("12-07 18:20"))
-        store.saveQuota(for: .sim2, quotaGB: 100, resetDay: 15, now: dec20)
-        #expect(store.summary(for: .sim2, now: dec20).hasPossibleGap == true)
+        // 7. Online `calibrateUsage` preserves `lastRawTime` so an immediate subsequent zero-start reboot still recovers post-reboot bytes
+        store.calibrateUsage(for: .sim2, usedGB: 15.0, currentOnlineRawBytes: 10 * giB + 256 * miB, isCurrentlyActiveCard: true, now: tCal.addingTimeInterval(15))
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 128 * miB, txBytes: 0, monthlyTimeSeconds: 60, now: tCal.addingTimeInterval(120)
+        )
+        store.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 256 * miB, txBytes: 0, monthlyTimeSeconds: 63, now: tCal.addingTimeInterval(123)
+        )
+        #expect(abs(store.summary(for: .sim2, now: tCal.addingTimeInterval(123)).usedGB - 15.25) < 0.001)
 
-        store.calibrateUsage(for: .sim2, usedGB: 15.0, currentOnlineRawBytes: 2 * giB, isCurrentlyActiveCard: true, now: dec20)
-        #expect(store.summary(for: .sim2, now: dec20).hasPossibleGap == false)
+        // 8. Card switch back with transient `0`, temporary ICCID loss with `0`, and cross-month `0` glitch + quota save
+        let tEdge = cal.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 23, minute: 50, second: 0))!
+        let edgeStore = TrafficLedgerStore(defaults: defs, storageKey: "edgeLedger", calendar: cal)
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_000, now: tEdge
+        )
+        // Switch away to eSIM, then switch back to SIM2 with a transient `0/0` first poll -> recovery to `10 GiB` must stay `10 GiB`
+        edgeStore.ingestReading(
+            sim: .esimCT, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 1 * giB, txBytes: 0, monthlyTimeSeconds: 1_000, now: tEdge.addingTimeInterval(10)
+        )
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tEdge.addingTimeInterval(20)
+        )
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_020, now: tEdge.addingTimeInterval(23)
+        )
+        #expect(edgeStore.summary(for: .sim2, now: tEdge.addingTimeInterval(23)).usedBytes == 10 * giB)
+        // Temporary ICCID absence with `0/0` must NOT overwrite the physical SIM's `10 GiB` anchor when ICCID returns
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: "", modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: tEdge.addingTimeInterval(30)
+        )
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_033, now: tEdge.addingTimeInterval(33)
+        )
+        #expect(edgeStore.summary(for: .sim2, now: tEdge.addingTimeInterval(33)).usedBytes == 10 * giB)
+        // Cross-month `0/0` glitch at `00:00:02` commits rollover so saving quota at `00:00:03` keeps anchor and counts `+50 MiB` at `00:00:05`
+        let dec31Late = cal.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 55))!
+        let jan1Glitch = cal.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 2))!
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB, txBytes: 0, monthlyTimeSeconds: 20_595, now: dec31Late
+        )
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 0, txBytes: 0, monthlyTimeSeconds: 0, now: jan1Glitch
+        )
+        edgeStore.saveQuota(for: .sim2, quotaGB: 120, resetDay: 1, now: jan1Glitch.addingTimeInterval(1))
+        edgeStore.ingestReading(
+            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
+            isSwitchingSim: false, rxBytes: 10 * giB + 50 * miB, txBytes: 0, monthlyTimeSeconds: 20_605, now: jan1Glitch.addingTimeInterval(3)
+        )
+        #expect(edgeStore.summary(for: .sim2, now: jan1Glitch.addingTimeInterval(3)).usedBytes == 50 * miB)
 
-        // 5. Partial NVRAM rollback (`2 GiB -> 1.5 GiB -> 1.6 GiB`) flags gap; crossing `resetDay = 15` into Jan 15 cycle expires it automatically
-        let dec21 = dec20.addingTimeInterval(3600)
-        store.ingestReading(
-            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(1.5 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 50_000, now: dec21
-        )
-        store.ingestReading(
-            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: UInt64(1.6 * Double(giB)), txBytes: 0, monthlyTimeSeconds: 50_003, now: dec21.addingTimeInterval(3)
-        )
-        #expect(store.summary(for: .sim2, now: dec21.addingTimeInterval(3)).hasPossibleGap == true)
-
-        let jan15 = cal.date(from: DateComponents(year: 2027, month: 1, day: 15, hour: 0, minute: 1, second: 0))!
-        #expect(store.summary(for: .sim2, now: jan15).hasPossibleGap == false)
-
-        // 6. ViewModel calibration jump & dismiss orchestration
-        store.ingestReading(
-            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 3 * giB, txBytes: 0, monthlyTimeSeconds: 60_000, now: jan15
-        )
-        store.ingestReading(
-            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 55_000, now: jan15.addingTimeInterval(60)
-        )
-        store.ingestReading(
-            sim: .sim2, iccid: iccid, modemMainState: "modem_init_complete",
-            isSwitchingSim: false, rxBytes: 2 * giB, txBytes: 0, monthlyTimeSeconds: 55_003, now: jan15.addingTimeInterval(63)
-        )
+        // 9. ViewModel quick calibration jump from Overview title works smoothly
         let vm = MiFiViewModel(
             defaults: defs,
             credentials: InMemoryCredentialStore(),
             routerClient: RouterClient(transport: MockTransport(), credentials: InMemoryCredentialStore()),
             ledgerStore: store,
             routeMonitor: GatewayRouteMonitor(routerIPsOverride: { [] }, reachableOverride: { _ in false }),
-            nowProvider: { jan15.addingTimeInterval(65) }
+            nowProvider: { tCal.addingTimeInterval(125) }
         )
-        #expect(vm.trafficSummary(for: .sim2).hasPossibleGap == true)
         vm.openSettingsForCalibration(card: .sim2)
         #expect(vm.isSettingsOpen == true)
         #expect(vm.consumePendingCalibrationCard() == .sim2)
         #expect(vm.consumePendingCalibrationCard() == nil)
-        vm.dismissTrafficGapWarning(for: .sim2)
-        #expect(vm.trafficSummary(for: .sim2).hasPossibleGap == false)
     }
 
     @Test("ReleaseNotesTextLayout measures multi-line notes accurately before layout() without zero-frame TextKit collapse")
@@ -6945,7 +7034,6 @@ struct MiFiBarCoreTests {
         let inheritedSim1 = vm.trafficSummary(for: .sim1)
         #expect(abs(inheritedSim1.usedGB - 21.48) < 0.01)
         #expect(inheritedSim1.quotaGB == 130)
-        #expect(inheritedSim1.hasPossibleGap == false)
         // Empty SIM2 and built-in eSIM on MU3353 remain completely isolated (`0.00 GB`)!
         #expect(vm.trafficSummary(for: .sim2).usedBytes == 0)
         #expect(vm.trafficSummary(for: .sim2).quotaGB == 0)
@@ -8213,7 +8301,7 @@ struct MiFiBarCoreTests {
             #expect(abs(vm.trafficSummary(for: .esimCT).usedGB - 5.75) < 0.01)
         }
 
-        // S5-C: Cross-device SIM move into `.dualSlot01` with delayed ICCID MUST NOT pollute counters or flag `hasPossibleGap`!
+        // S5-C: Cross-device SIM move into `.dualSlot01` with delayed ICCID MUST NOT pollute counters!
         do {
             let suite = "com.mifibar.tests.s5c.\(UUID().uuidString)"
             let defs = UserDefaults(suiteName: suite)!
@@ -8245,7 +8333,6 @@ struct MiFiBarCoreTests {
             let afterMove = ledger.summary(for: .sim1, scheme: .dualSlot01, now: t0.addingTimeInterval(120))
             #expect(abs(afterMove.usedGB - 20.0) < 0.01)
             #expect(afterMove.quotaGB == 100)
-            #expect(afterMove.hasPossibleGap == false)
 
             // Tick 3: +0.5 GiB on Device 2 accumulates cleanly -> 20.5 GiB
             ledger.ingestReading(
@@ -8255,7 +8342,6 @@ struct MiFiBarCoreTests {
             )
             let afterDelta = ledger.summary(for: .sim1, scheme: .dualSlot01, now: t0.addingTimeInterval(180))
             #expect(abs(afterDelta.usedGB - 20.5) < 0.01)
-            #expect(afterDelta.hasPossibleGap == false)
         }
 
         // M6: Fresh install with pure offline preconfig preserves quota & calibration when first connected device is MU3353!

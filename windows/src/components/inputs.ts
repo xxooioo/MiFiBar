@@ -1,5 +1,5 @@
 import { HostIpc } from "../ipc";
-import { sanitizeInputValue } from "./inputSanitize";
+import { sanitizeInputValue, type InputSanitizeMode } from "./inputSanitize";
 
 let isImeCurrentlySuspended = false;
 const composingElements = new WeakSet<HTMLElement>();
@@ -109,7 +109,15 @@ function sanitizeAsciiIfNeeded(
   if (el.dataset.ascii !== "true") {
     return;
   }
-  const mode = el.dataset.field === "router-cred" ? "password" : "ascii";
+  const field = el.dataset.field;
+  const mode: InputSanitizeMode =
+    field === "router-cred"
+      ? "password"
+      : field === "reset-day"
+        ? "integer"
+        : field === "quota-gb" || field === "calibrate-gb"
+          ? "decimal"
+          : "ascii";
   const res = sanitizeInputValue(el.value, el.selectionStart, mode);
   if (res.changed) {
     el.value = res.value;

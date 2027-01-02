@@ -2,6 +2,7 @@ import { escapeHtml, renderBottomStatusBar, renderToastOverlay } from "../compon
 import { renderMagpieScroll } from "../components/scrollbar";
 import {
   formatModelFirmwareText,
+  parseValidCalibrationGb,
   sanitizeStrictHex,
 } from "../components/settingsFormat";
 import type {
@@ -24,6 +25,7 @@ export interface SettingsUiState {
   isQuotaDraftInitializedForSim: SimCardRaw | null;
   isCalibrateOpen: boolean;
   calibrateGbDraft: string;
+  pendingCalibrateGb: number | null;
   isConfirmingZeroReset: boolean;
 
   gatewayIpDraft: string;
@@ -100,7 +102,9 @@ export function syncSettingsUiDefaults(
   if (activeSlot && ui.isQuotaDraftInitializedForSim !== activeSlot.rawValue) {
     ui.quotaGbDraft = formatDraftQuota(activeSlot.traffic.quotaGB);
     ui.resetDayDraft = String(activeSlot.traffic.resetDay);
-    ui.calibrateGbDraft = activeSlot.traffic.usedGB.toFixed(2);
+    ui.isCalibrateOpen = false;
+    ui.calibrateGbDraft = "";
+    ui.pendingCalibrateGb = null;
     ui.isQuotaDraftInitializedForSim = activeSlot.rawValue;
     ui.isConfirmingZeroReset = false;
   }
@@ -294,10 +298,15 @@ export function renderSettingsView(
   const parsedQuota = trimmedQuota === "" ? 0 : Number(trimmedQuota);
   const trimmedDay = ui.resetDayDraft.trim();
   const parsedDay = trimmedDay === "" ? 1 : Number(trimmedDay);
+  const validQuota =
+    Number.isFinite(parsedQuota) && parsedQuota >= 0 && parsedQuota <= 999_999;
+  const validDay =
+    Number.isInteger(parsedDay) && parsedDay >= 1 && parsedDay <= 28;
+  const roundedQuota = validQuota ? Math.round(parsedQuota * 10) / 10 : NaN;
   const isQuotaDirty =
-    !Number.isFinite(parsedQuota) ||
-    !Number.isInteger(parsedDay) ||
-    Math.abs(parsedQuota - slotSummary.quotaGB) >= 0.005 ||
+    !validQuota ||
+    !validDay ||
+    Math.abs(roundedQuota - slotSummary.quotaGB) >= 0.005 ||
     parsedDay !== slotSummary.resetDay;
 
   const snap = state.snapshot;
@@ -438,19 +447,9 @@ export function renderSettingsView(
                  ${state.cardDetails
                    .map(
                      (c) =>
-                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" data-key="qsim:${c.rawValue}" style="flex:1;padding:3.5px 4px;font-size:11px;display:inline-flex;align-items:center;justify-content:center;gap:3px" data-action="select-quota-sim" data-card="${c.rawValue}"><span>${escapeHtml(c.shortTitle)}</span>${c.traffic.hasPossibleGap ? `<span class="traffic-gap-dot"></span>` : ""}</button>`,
+                       `<button type="button" class="mini-seg-btn ${c.rawValue === activeSlot?.rawValue ? "active" : ""}" data-key="qsim:${c.rawValue}" style="flex:1;padding:3.5px 4px;font-size:11px" data-action="select-quota-sim" data-card="${c.rawValue}">${escapeHtml(c.shortTitle)}</button>`,
                    )
                    .join("")}
-               </div>`
-            : ""
-        }
-
-        ${
-          slotSummary.hasPossibleGap
-            ? `<div class="settings-gap-banner" data-key="set-traffic-gap">
-                 <span class="traffic-gap-dot" style="width:5.5px;height:5.5px"></span>
-                 <span style="flex:1;min-width:0">${escapeHtml(slotSummary.gapNoticeText || "检测到随身 Wi-Fi 曾重启，离线期间流量可能漏记")}</span>
-                 <button type="button" class="settings-gap-ignore" data-action="dismiss-traffic-gap" data-card="${escapeHtml(activeSlot?.rawValue || state.preferredQuotaSim)}">忽略</button>
                </div>`
             : ""
         }
@@ -495,16 +494,52 @@ export function renderSettingsView(
         <div style="display:flex;gap:8px">
           <button
             type="button"
-            class="btn ${isQuotaDirty ? "btn-primary" : "btn-canvas"}"
+            class="btn ${isQuotaDirty ? "btn-primary" : "btn-disabled-soft"}"
             data-action="save-quota"
-            style="flex:1;${isQuotaDirty ? "" : "color:var(--muted)"}"
-          >${isQuotaDirty ? "保存套餐更改" : "已同步本地套餐"}</button>
+            ${isQuotaDirty ? "" : "disabled"}
+            style="flex:1"
+          >${isQuotaDirty ? "保存套餐更改" : "已保存本地套餐"}</button>
           <button type="button" class="btn btn-card" data-action="toggle-calibrate" style="font-weight:400">${ui.isCalibrateOpen ? "收起校准" : "校准/归零"}</button>
         </div>
 
-        ${
-          ui.isCalibrateOpen
-            ? `<div class="sub-panel" data-key="set-calibrate">
+        ${(() => {
+          if (!ui.isCalibrateOpen) return "";
+          const canApplyCalibration =
+            parseValidCalibrationGb(ui.calibrateGbDraft, slotSummary.usedGB) !== null;
+          const canResetZero =
+            slotSummary.usedBytes > 0 || slotSummary.dailyUsedBytes > 0;
+          const slotTitle = activeSlot?.shortTitle || "当前卡";
+          const cycleLabel = activeSlot?.cycleUsedLabel || "本月已用";
+          if (ui.pendingCalibrateGb !== null) {
+            const targetGb = ui.pendingCalibrateGb;
+            const targetText =
+              Math.abs(targetGb * 100 - Math.round(targetGb * 100)) < 0.001
+                ? targetGb.toFixed(2)
+                : targetGb.toFixed(3);
+            return `<div class="sub-panel" data-key="set-calibrate">
+                 <div class="calibrate-confirm-col">
+                   <div class="calibrate-confirm-title">确定将「${escapeHtml(slotTitle)}」的${escapeHtml(cycleLabel)}校准为 ${targetText} GB？</div>
+                   <div class="calibrate-confirm-desc">仅修改本机统计记录，不影响路由器或运营商用量。</div>
+                 </div>
+                 <div style="display:flex;justify-content:flex-end;gap:6px">
+                   <button type="button" class="btn btn-primary" data-action="confirm-calibrate" style="padding:5px 9px;border-radius:6px;font-size:11.5px">确认校准</button>
+                   <button type="button" class="btn btn-card" data-action="cancel-calibrate" style="padding:5px 9px;border-radius:6px;font-size:11.5px;font-weight:400">取消</button>
+                 </div>
+               </div>`;
+          }
+          if (ui.isConfirmingZeroReset) {
+            return `<div class="sub-panel" data-key="set-calibrate">
+                 <div class="calibrate-confirm-col">
+                   <div class="calibrate-confirm-title">确定将「${escapeHtml(slotTitle)}」的流量统计归零？</div>
+                   <div class="calibrate-confirm-desc">将清空本卡今日、本月和本账期的本地用量。</div>
+                 </div>
+                 <div style="display:flex;justify-content:flex-end;gap:6px">
+                   <button type="button" class="btn btn-danger-solid" data-action="zero-reset-step" style="padding:5px 9px;border-radius:6px;font-size:11.5px">确认归零</button>
+                   <button type="button" class="btn btn-card" data-action="cancel-zero-reset" style="padding:5px 9px;border-radius:6px;font-size:11.5px;font-weight:400">取消</button>
+                 </div>
+               </div>`;
+          }
+          return `<div class="sub-panel" data-key="set-calibrate">
                  <div style="display:flex;gap:6px;align-items:center">
                    <div class="input-box compact" style="flex:1">
                      <input
@@ -513,25 +548,32 @@ export function renderSettingsView(
                        class="magpie-input mono"
                        data-ascii="true"
                        data-field="calibrate-gb"
-                       data-submit-action="confirm-calibrate"
+                       data-submit-action="request-calibrate"
                        autocomplete="off"
                        spellcheck="false"
-                       placeholder="校准${activeSlot?.cycleUsedLabel || "本月已用"} (GB)"
+                       placeholder="输入${escapeHtml(cycleLabel)}"
                        value="${escapeHtml(ui.calibrateGbDraft)}"
                      />
+                     <span class="input-unit-suffix" aria-hidden="true">GB</span>
                    </div>
-                   <button type="button" class="btn btn-primary" data-action="confirm-calibrate" style="padding:5px 9px;border-radius:6px;font-size:11.5px">确认校准</button>
                    <button
                      type="button"
-                     class="btn ${ui.isConfirmingZeroReset ? "btn-danger-solid" : "btn-danger-soft"}"
+                     class="btn ${canApplyCalibration ? "btn-primary" : "btn-disabled-soft"}"
+                     data-action="request-calibrate"
+                     ${canApplyCalibration ? "" : "disabled"}
+                     style="padding:5px 10px;border-radius:6px;font-size:11.5px"
+                   >校准</button>
+                   <button
+                     type="button"
+                     class="btn ${canResetZero ? "btn-danger-soft" : "btn-disabled-soft"}"
                      data-action="zero-reset-step"
+                     ${canResetZero ? "" : "disabled"}
                      style="padding:5px 9px;border-radius:6px;font-size:11.5px"
-                   >${ui.isConfirmingZeroReset ? "确认归零" : "归零"}</button>
+                   >归零</button>
                  </div>
-                 <div class="settings-sub-hint">按运营商 1 GB = 1024 MB 换算，仅修改本地统计，不影响网页后台。</div>
-               </div>`
-            : ""
-        }
+                 <div class="settings-sub-hint">电脑离线时若随身 Wi-Fi 重启可能产生偏差，可按运营商数据校准。仅改本机记录，1 GB = 1024 MB。</div>
+               </div>`;
+        })()}
       </section>
 
       <!-- Card 3: Router Connection & Credentials -->

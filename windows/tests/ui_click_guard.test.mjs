@@ -8,6 +8,7 @@ import { morphElement } from "../src/components/domMorph.ts";
 import { sanitizeInputValue } from "../src/components/inputSanitize.ts";
 import {
   formatModelFirmwareText,
+  parseValidCalibrationGb,
   sanitizeStrictHex,
 } from "../src/components/settingsFormat.ts";
 import { computeSmsCounterLocal } from "../src/components/smsCounter.ts";
@@ -665,14 +666,13 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.ok(confirmSendCase, "confirm-send-sms case found");
   assert.match(confirmSendCase[0], /await flushSmsDraftSyncNow\(\);[\s\S]*?await HostIpc\.sendSms\(/);
 
-  // 3. All 8 local-UI actions re-render even when backend DTO deduplicates identical state.
+  // 3. All local-UI actions re-render even when backend DTO deduplicates identical state.
   for (const action of [
     "select-preset-accent",
     "pick-inline-hex",
     "apply-custom-hex",
     "confirm-calibrate",
     "zero-reset-step",
-    "dismiss-traffic-gap",
     "confirm-clear-cred",
     "confirm-sim-switch",
     "mark-all-sms-read",
@@ -691,7 +691,7 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.match(blurBlock[0], /composingElements\.delete\(/);
   assert.match(blurBlock[0], /onCompositionSettled\?\.\(\);/);
 
-  // 5. Scheme B inline traffic-gap pill & Settings jump ordering guard
+  // 5. Calm always-available Overview entry (centered SVG chevron, collapsed calibration by default, exclusive zero-reset confirm)
   const overviewTs = fs.readFileSync(
     path.join(rootDir, "src/views/OverviewView.ts"),
     "utf8",
@@ -700,12 +700,39 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
     path.join(rootDir, "src/views/SettingsView.ts"),
     "utf8",
   );
-  assert.match(overviewTs, /class="traffic-gap-pill"/);
+  assert.match(overviewTs, /class="traffic-title-btn"/);
+  assert.match(overviewTs, /renderChevronRightSvg\("traffic-title-chevron"\)/);
+  assert.match(overviewTs, /renderChevronRightSvg\("link-chevron"\)/);
+  assert.match(overviewTs, /title="查看和设置本卡流量"/);
   assert.match(overviewTs, /data-action="open-settings-calibrate"/);
-  assert.match(overviewTs, /随身 Wi-Fi/);
-  assert.match(settingsTs, /class="settings-gap-banner"/);
-  assert.match(settingsTs, /随身 Wi-Fi/);
+  assert.doesNotMatch(overviewTs, /traffic-gap-pill|可能漏记/);
+  assert.doesNotMatch(settingsTs, /settings-gap-banner|可能漏记/);
+  assert.match(settingsTs, /电脑离线时若随身 Wi-Fi 重启可能产生偏差/);
+  assert.match(settingsTs, /已保存本地套餐/);
+  assert.doesNotMatch(settingsTs, /已同步本地套餐/);
+  assert.match(settingsTs, /data-action="request-calibrate"/);
+  assert.match(settingsTs, /data-action="cancel-calibrate"/);
+  assert.match(settingsTs, /data-action="cancel-zero-reset"/);
   assert.doesNotMatch(settingsTs, /-webkit-line-clamp/);
+
+  // Verify numeric-only sanitization for reset-day (`integer`) and quota/calibrate (`decimal`)
+  assert.deepEqual(sanitizeInputValue("1a2b3", 3, "integer"), {
+    value: "123",
+    changed: true,
+    caret: 2,
+  });
+  assert.deepEqual(sanitizeInputValue("1\uFE0F\u20E32", 4, "integer"), {
+    value: "12",
+    changed: true,
+    caret: 2,
+  });
+  assert.deepEqual(sanitizeInputValue("12a.5.6b", 6, "decimal"), {
+    value: "12.56",
+    changed: true,
+    caret: 4,
+  });
+  assert.match(settingsTs, /const roundedQuota =/);
+  assert.match(settingsTs, /ui\.isCalibrateOpen = false;/);
 
   // 6. Capped release-notes overlay scroll box invariants:
   //    - Uses `renderMagpieScroll` with flush `<div class="release-notes-body">${escapeHtml(notesText)}</div>` (no pre-wrap whitespace bloat)
@@ -715,6 +742,7 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
     path.join(rootDir, "src/styles/theme.css"),
     "utf8",
   );
+  assert.match(themeCss, /\.btn-disabled-soft:disabled\s*\{[\s\S]*?opacity:\s*1;/);
   const scrollbarTs = fs.readFileSync(
     path.join(rootDir, "src/components/scrollbar.ts"),
     "utf8",
@@ -737,8 +765,18 @@ test("IPC ordering, DTO-dedup local renderApp(), and window.blur composing clean
   assert.ok(openCalibCase, "open-settings-calibrate case found");
   assert.match(
     openCalibCase[0],
-    /openSettingsWithFreshDrafts\(\);[\s\S]*?settingsUi\.selectedQuotaSim\s*=\s*targetCard;[\s\S]*?settingsUi\.isCalibrateOpen\s*=\s*true;[\s\S]*?renderApp\(\);/,
+    /openSettingsWithFreshDrafts\(\);[\s\S]*?settingsUi\.selectedQuotaSim\s*=\s*targetCard;[\s\S]*?settingsUi\.isCalibrateOpen\s*=\s*false;[\s\S]*?renderApp\(\);/,
   );
+
+  // Verify empty/unchanged calibration input is strictly rejected (prevents `Number("") === 0` accidental zeroing)
+  assert.equal(parseValidCalibrationGb("", 0.58), null);
+  assert.equal(parseValidCalibrationGb("   ", 0.58), null);
+  assert.equal(parseValidCalibrationGb("-1", 0.58), null);
+  assert.equal(parseValidCalibrationGb("0.58", 0.584), null);
+  assert.equal(parseValidCalibrationGb("0.581", 0.584), 0.581);
+  assert.equal(parseValidCalibrationGb("0", 0), null);
+  assert.equal(parseValidCalibrationGb("0", 0.58), 0);
+  assert.equal(parseValidCalibrationGb("1.25", 0.58), 1.25);
 
   // 7. Software update card exposes `重新检查` (`data-action="check-updates"`) in BOTH `available` and `failed` states
   //    so users are never trapped on a stale discovered release when a newer version is published.

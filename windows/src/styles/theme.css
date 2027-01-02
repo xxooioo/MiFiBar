@@ -653,108 +653,43 @@ button[data-action] * {
   gap: 8px;
 }
 
-.traffic-title-group {
+.traffic-title-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.traffic-gap-pill {
-  display: inline-flex;
-  align-items: center;
-  border-radius: 999px;
-  background: var(--orange-soft);
-  border: 1px solid var(--orange-border);
-  flex-shrink: 0;
-}
-
-.traffic-gap-open {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0.5px 4px 0.5px 6px;
+  gap: 3.5px;
+  padding: 1px 2px 1px 0;
   border: 0;
   background: transparent;
-  color: var(--orange);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 15px;
   cursor: pointer;
   white-space: nowrap;
-}
-
-.traffic-gap-open:hover,
-.traffic-gap-dismiss:hover {
-  background: color-mix(in srgb, var(--orange) 10%, transparent);
-}
-
-.settings-gap-ignore:hover {
-  opacity: 0.82;
-}
-
-.traffic-gap-open:active,
-.traffic-gap-dismiss:active,
-.settings-gap-ignore:active {
-  transform: scale(0.96);
-  opacity: 0.88;
-}
-
-.traffic-gap-sep {
-  width: 1px;
-  height: 9px;
-  background: var(--orange-border);
   flex-shrink: 0;
+  transition: transform 0.12s ease;
 }
 
-.traffic-gap-dismiss {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 15px;
-  height: 15px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--orange);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
+.traffic-title-text {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  transition: color 0.12s ease;
 }
 
-.traffic-gap-dot {
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--orange);
+.traffic-title-chevron {
+  display: block;
+  width: 6px;
+  height: 10px;
   flex-shrink: 0;
+  color: var(--subtle);
+  transition: color 0.12s ease;
 }
 
-.settings-gap-banner {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 9px;
-  border-radius: 7px;
-  background: var(--orange-soft);
-  border: 1px solid var(--orange-border);
-  color: var(--orange);
-  font-size: 11px;
-  line-height: 1.35;
+.traffic-title-btn:hover .traffic-title-text,
+.traffic-title-btn:hover .traffic-title-chevron {
+  color: var(--accent);
 }
 
-.settings-gap-ignore {
-  border: 0;
-  background: transparent;
-  padding: 1px 2px;
-  color: var(--orange);
-  font-size: 11px;
-  font-weight: 500;
-  text-decoration: underline;
-  cursor: pointer;
-  flex-shrink: 0;
+.traffic-title-btn:active {
+  transform: scale(0.97);
 }
 
 .traffic-right {
@@ -966,12 +901,16 @@ button[data-action] * {
 }
 
 .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
   border: none;
   background: transparent;
   color: var(--accent);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.25;
   cursor: pointer;
   padding: 1px 2px;
   border-radius: 4px;
@@ -981,6 +920,49 @@ button[data-action] * {
 }
 .link-btn:hover {
   opacity: 0.8;
+}
+.link-chevron {
+  display: block;
+  width: 5.5px;
+  height: 9px;
+  flex-shrink: 0;
+}
+
+.btn-disabled-soft {
+  background: var(--track);
+  color: var(--muted);
+}
+.btn-disabled-soft:disabled {
+  opacity: 1;
+  color: color-mix(in srgb, var(--muted) 65%, transparent);
+}
+
+.input-unit-suffix {
+  padding-right: 7px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.calibrate-confirm-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.calibrate-confirm-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.calibrate-confirm-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
 }
 
 /* Inputs & MagpieInputBox Focus Ring */

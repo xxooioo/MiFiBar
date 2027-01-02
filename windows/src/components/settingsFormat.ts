@@ -25,3 +25,27 @@ export function formatModelFirmwareText(
   if (!model) return fw;
   return `${model} · ${fw}`;
 }
+
+/**
+ * Validates a manual traffic calibration input (GB) against the card's current displayed usage.
+ * Returns `null` when empty, out-of-range, unchanged, or matching the 2-decimal rounded display
+ * (preventing `Number("") === 0` accidental zeroing and sub-0.01 GB precision loss).
+ */
+export function parseValidCalibrationGb(
+  draft: string,
+  currentUsedGb: number,
+): number | null {
+  const trimmed = draft.trim();
+  if (trimmed === "") return null;
+  const gb = Number(trimmed);
+  if (!Number.isFinite(gb) || gb < 0 || gb > 999999) return null;
+  if (Math.abs(gb - currentUsedGb) < 0.0001) return null;
+  const displayed = currentUsedGb.toFixed(2);
+  if (gb.toFixed(2) === displayed && Math.abs(gb - currentUsedGb) < 0.005) {
+    const dotIdx = trimmed.indexOf(".");
+    if (dotIdx === -1 || trimmed.length - dotIdx - 1 <= 2) {
+      return null;
+    }
+  }
+  return gb;
+}

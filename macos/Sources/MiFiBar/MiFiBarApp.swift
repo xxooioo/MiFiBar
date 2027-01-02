@@ -6,6 +6,9 @@ import SwiftUI
 @main
 struct MiFiBarMain {
     static func main() {
+        // Keep native AppKit tooltips responsive (~0.8s) strictly within this process (in-memory default only).
+        UserDefaults.standard.register(defaults: ["NSInitialToolTipDelay": 800])
+
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         MainMenuBuilder.install()

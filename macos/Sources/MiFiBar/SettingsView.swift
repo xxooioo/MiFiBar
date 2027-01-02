@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var resetDayDraft: String = "1"
     @State private var isCalibrateOpen: Bool = false
     @State private var calibrateGBDraft: String = ""
+    @State private var pendingCalibrateGB: Double? = nil
     @State private var isConfirmingResetZero: Bool = false
 
     // Connection & Keychain
@@ -376,7 +377,8 @@ struct SettingsView: View {
               let d = draftDay, (1...28).contains(d) else {
             return true
         }
-        return abs(q - summary.quotaGB) >= 0.005 || d != summary.resetDay
+        let roundedQ = (q * 10).rounded() / 10
+        return abs(roundedQ - summary.quotaGB) >= 0.005 || d != summary.resetDay
     }
 
     private var localQuotaCard: some View {
@@ -402,32 +404,24 @@ struct SettingsView: View {
                 HStack(spacing: 2) {
                     ForEach(cards) { card in
                         let isSelected = (selectedQuotaCard == card)
-                        let cardHasGap = viewModel.trafficSummary(for: card).hasPossibleGap
                         Button {
                             selectedQuotaCard = card
                             loadQuotaFields(for: card)
                         } label: {
-                            HStack(spacing: 3) {
-                                Text(card.shortTitle(for: scheme))
-                                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                                    .foregroundColor(isSelected ? theme.text : theme.muted)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                if cardHasGap {
-                                    Circle()
-                                        .fill(theme.orange)
-                                        .frame(width: 5, height: 5)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 2)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? theme.card : Color.clear)
-                                    .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
-                            )
-                            .contentShape(Rectangle())
+                            Text(card.shortTitle(for: scheme))
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                .foregroundColor(isSelected ? theme.text : theme.muted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 2)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isSelected ? theme.card : Color.clear)
+                                        .shadow(color: isSelected ? theme.pillShadow : .clear, radius: 1, x: 0, y: 1)
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(MagpieButtonStyle(pressScale: 0.98))
                     }
@@ -436,41 +430,6 @@ struct SettingsView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(theme.track)
-                )
-            }
-
-            if summary.hasPossibleGap {
-                HStack(alignment: .center, spacing: 6) {
-                    Circle()
-                        .fill(theme.orange)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(summary.gapNoticeText(now: viewModel.currentNow))
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button {
-                        viewModel.dismissTrafficGapWarning(for: selectedQuotaCard)
-                    } label: {
-                        Text("忽略")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(theme.orange)
-                            .underline()
-                            .padding(.horizontal, 2)
-                            .padding(.vertical, 1)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(MagpieButtonStyle(pressScale: 0.96))
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(theme.orange.opacity(theme.isDark ? 0.13 : 0.09))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(theme.orange.opacity(theme.isDark ? 0.32 : 0.26), lineWidth: 1)
                 )
             }
 
@@ -485,6 +444,7 @@ struct SettingsView: View {
                             placeholder: "0 为不限",
                             isSecure: false,
                             isMonospaced: true,
+                            filter: .decimal,
                             horizontalInset: 9,
                             verticalInset: 6,
                             onSubmit: submitSaveLocalQuota
@@ -502,6 +462,7 @@ struct SettingsView: View {
                             placeholder: "默认 1 (1~28)",
                             isSecure: false,
                             isMonospaced: true,
+                            filter: .integer,
                             horizontalInset: 9,
                             verticalInset: 6,
                             onSubmit: submitSaveLocalQuota
@@ -522,20 +483,21 @@ struct SettingsView: View {
                             .padding(.vertical, 6)
                     }
                 } else {
-                    MagpieHoverFillButton(kind: .canvas(cornerRadius: 8)) {
-                        submitSaveLocalQuota()
-                    } label: { isHovered in
-                        Text("已同步本地套餐")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(isHovered ? theme.text : theme.muted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
+                    Text("已保存本地套餐")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.muted.opacity(0.65))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.track)
+                        )
                 }
 
                 MagpieHoverFillButton(kind: .card(cornerRadius: 8)) {
                     isConfirmingResetZero = false
-                    calibrateGBDraft = String(format: "%.2f", summary.usedGB)
+                    pendingCalibrateGB = nil
+                    calibrateGBDraft = ""
                     isCalibrateOpen.toggle()
                 } label: { _ in
                     Text(isCalibrateOpen ? "收起校准" : "校准/归零")
@@ -547,59 +509,155 @@ struct SettingsView: View {
             }
 
             if isCalibrateOpen {
+                let parsedCalibrateGB = validatedCalibrationValue(for: summary)
+                let canApplyCalibration = (parsedCalibrateGB != nil)
+                let canResetZero = (summary.usedBytes > 0 || summary.dailyUsedBytes > 0)
+
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 6) {
-                        MagpieInputBox(cornerRadius: 6) {
-                            AsciiInputField(
-                                text: $calibrateGBDraft,
-                                placeholder: "校准\(summary.cycleUsedLabel) (GB)",
-                                isSecure: false,
-                                isMonospaced: true,
-                                horizontalInset: 8,
-                                verticalInset: 5,
-                                onSubmit: submitCalibrateUsage
-                            )
+                    if let targetGB = pendingCalibrateGB {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("确定将「\(selectedQuotaCard.shortTitle(for: scheme))」的\(summary.cycleUsedLabel)校准为 \(formatCalibrateConfirmGB(targetGB)) GB？")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("仅修改本机统计记录，不影响路由器或运营商用量。")
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.muted)
                         }
 
-                        MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
-                            submitCalibrateUsage()
-                        } label: { _ in
-                            Text("确认校准")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(theme.onAccent)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
+                        HStack(spacing: 6) {
+                            Spacer(minLength: 0)
+                            MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
+                                commitCalibrateUsage(targetGB)
+                            } label: { _ in
+                                Text("确认校准")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.onAccent)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                            }
+
+                            MagpieHoverFillButton(kind: .card(cornerRadius: 6)) {
+                                pendingCalibrateGB = nil
+                            } label: { _ in
+                                Text("取消")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.text)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                            }
+                        }
+                    } else if isConfirmingResetZero {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("确定将「\(selectedQuotaCard.shortTitle(for: scheme))」的流量统计归零？")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.text)
+                            Text("将清空本卡今日、本月和本账期的本地用量。")
+                                .font(.system(size: 11))
+                                .foregroundColor(theme.muted)
                         }
 
-                        if isConfirmingResetZero {
+                        HStack(spacing: 6) {
+                            Spacer(minLength: 0)
                             MagpieHoverFillButton(kind: .dangerSolid(cornerRadius: 6)) {
                                 viewModel.resetLocalUsage(for: selectedQuotaCard)
-                                calibrateGBDraft = "0.00"
+                                calibrateGBDraft = ""
+                                pendingCalibrateGB = nil
                                 isConfirmingResetZero = false
                                 isCalibrateOpen = false
                             } label: { _ in
                                 Text("确认归零")
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 5)
                             }
-                        } else {
-                            MagpieHoverFillButton(kind: .dangerSoft(cornerRadius: 6)) {
-                                isConfirmingResetZero = true
+
+                            MagpieHoverFillButton(kind: .card(cornerRadius: 6)) {
+                                isConfirmingResetZero = false
                             } label: { _ in
-                                Text("归零")
+                                Text("取消")
                                     .font(.system(size: 11.5))
-                                    .foregroundColor(theme.red)
-                                    .padding(.horizontal, 8)
+                                    .foregroundColor(theme.text)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 5)
                             }
                         }
-                    }
+                    } else {
+                        HStack(spacing: 6) {
+                            MagpieInputBox(cornerRadius: 6) {
+                                HStack(spacing: 4) {
+                                    AsciiInputField(
+                                        text: $calibrateGBDraft,
+                                        placeholder: "输入\(summary.cycleUsedLabel)",
+                                        isSecure: false,
+                                        isMonospaced: true,
+                                        filter: .decimal,
+                                        leadingInset: 8,
+                                        trailingInset: 0,
+                                        verticalInset: 5,
+                                        onSubmit: {
+                                            requestCalibrateConfirmation()
+                                        }
+                                    )
+                                    Text("GB")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(theme.muted)
+                                        .padding(.trailing, 7)
+                                }
+                            }
 
-                    Text("按运营商 1 GB = 1024 MB 换算，仅修改本地统计，不影响网页后台。")
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.muted)
+                            if canApplyCalibration {
+                                MagpieHoverFillButton(kind: .primary(cornerRadius: 6)) {
+                                    requestCalibrateConfirmation()
+                                } label: { _ in
+                                    Text("校准")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(theme.onAccent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                }
+                            } else {
+                                Text("校准")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.muted.opacity(0.65))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(theme.track)
+                                    )
+                            }
+
+                            if canResetZero {
+                                MagpieHoverFillButton(kind: .dangerSoft(cornerRadius: 6)) {
+                                    pendingCalibrateGB = nil
+                                    isConfirmingResetZero = true
+                                } label: { _ in
+                                    Text("归零")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(theme.red)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                }
+                            } else {
+                                Text("归零")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.muted.opacity(0.55))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(theme.track)
+                                    )
+                            }
+                        }
+
+                        Text("电脑离线时若随身 Wi-Fi 重启可能产生偏差，可按运营商数据校准。仅改本机记录，1 GB = 1024 MB。")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(9)
                 .background(
@@ -1479,9 +1537,6 @@ struct SettingsView: View {
         if let pendingCard = viewModel.consumePendingCalibrationCard() {
             selectedQuotaCard = pendingCard
             loadQuotaFields(for: pendingCard)
-            let summary = viewModel.trafficSummary(for: pendingCard)
-            calibrateGBDraft = String(format: "%.2f", summary.usedGB)
-            isCalibrateOpen = true
         } else {
             selectedQuotaCard = viewModel.preferredQuotaSim
             loadQuotaFields(for: selectedQuotaCard)
@@ -1497,6 +1552,8 @@ struct SettingsView: View {
             quotaGBDraft = String(format: "%.1f", summary.quotaGB)
         }
         resetDayDraft = "\(summary.resetDay)"
+        calibrateGBDraft = ""
+        pendingCalibrateGB = nil
         isCalibrateOpen = false
         isConfirmingResetZero = false
     }
@@ -1513,6 +1570,10 @@ struct SettingsView: View {
     }
 
     private func submitSaveLocalQuota() {
+        let currentSummary = viewModel.trafficSummary(for: selectedQuotaCard)
+        guard isLocalQuotaDirty(against: currentSummary) else {
+            return
+        }
         let trimmedQuota = quotaGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedQuota: Double
         if trimmedQuota.isEmpty {
@@ -1545,13 +1606,51 @@ struct SettingsView: View {
         viewModel.saveLocalQuota(for: selectedQuotaCard, quotaGB: roundedQuota, resetDay: parsedDay)
     }
 
-    private func submitCalibrateUsage() {
+    private func validatedCalibrationValue(for summary: SimTrafficSummary) -> Double? {
         let trimmed = calibrateGBDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let gb = Double(trimmed), gb.isFinite, gb >= 0, gb <= 999_999 else {
-            viewModel.showToast("请输入有效的已用流量数值 (GB)")
+        guard !trimmed.isEmpty,
+              let gb = Double(trimmed),
+              gb.isFinite,
+              gb >= 0,
+              gb <= 999_999 else {
+            return nil
+        }
+        if abs(gb - summary.usedGB) < 0.0001 {
+            return nil
+        }
+        let displayed = String(format: "%.2f", summary.usedGB)
+        if String(format: "%.2f", gb) == displayed && abs(gb - summary.usedGB) < 0.005 {
+            // Avoid overwriting sub-0.01 GB precision when the typed value matches the 2-decimal display
+            if let dotIdx = trimmed.firstIndex(of: ".") {
+                let fracCount = trimmed.distance(from: trimmed.index(after: dotIdx), to: trimmed.endIndex)
+                if fracCount <= 2 { return nil }
+            } else {
+                return nil
+            }
+        }
+        return gb
+    }
+
+    private func formatCalibrateConfirmGB(_ gb: Double) -> String {
+        if abs(gb * 100 - (gb * 100).rounded()) < 0.001 {
+            return String(format: "%.2f", gb)
+        }
+        return String(format: "%.3f", gb)
+    }
+
+    private func requestCalibrateConfirmation() {
+        let summary = viewModel.trafficSummary(for: selectedQuotaCard)
+        guard let gb = validatedCalibrationValue(for: summary) else {
             return
         }
+        isConfirmingResetZero = false
+        pendingCalibrateGB = gb
+    }
+
+    private func commitCalibrateUsage(_ gb: Double) {
         viewModel.calibrateLocalUsage(for: selectedQuotaCard, usedGB: gb)
+        calibrateGBDraft = ""
+        pendingCalibrateGB = nil
         isCalibrateOpen = false
         isConfirmingResetZero = false
     }

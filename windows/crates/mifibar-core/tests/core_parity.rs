@@ -876,7 +876,7 @@ fn traffic_ledger_extreme_bounds_and_online_reset() {
     assert!((s0.used_gb - 2.0).abs() < 0.001);
     assert_eq!(s0.quota_gb, 80.0);
 
-    // Reboot drop + online resetUsage clears lastRawTime so subsequent polls don't false-trigger timeDropped
+    // Reboot drop + online reset_usage re-anchors cleanly without false doubling on subsequent polls
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         "89860300000000000001",
@@ -3891,7 +3891,7 @@ fn orthogonal_cycle_month_day_ledger_and_red_team_boundaries() {
         "",
         "modem_init_complete",
         false,
-        Some(GIB / 2),
+        Some(GIB / 5),
         Some(0),
         Some(60),
         scheme,
@@ -3902,44 +3902,44 @@ fn orthogonal_cycle_month_day_ledger_and_red_team_boundaries() {
         "",
         "modem_init_complete",
         false,
-        Some(GIB / 2),
+        Some(GIB / 4),
         Some(0),
         Some(63),
         scheme,
         dec6_noon2,
     );
-    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.50).abs() < 0.001);
-    assert!((store.total_current_month_used_gb(&cards, scheme, dec6_noon2) - 2.50).abs() < 0.001);
+    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.25).abs() < 0.001);
+    assert!((store.total_current_month_used_gb(&cards, scheme, dec6_noon2) - 2.25).abs() < 0.001);
 
     // 5. Calibration vs Reset
     store.calibrate_usage(
         SimCardOption::EsimCT,
         scheme,
         5.20,
-        Some(GIB / 2),
+        Some(GIB / 4),
         true,
         dec6_noon2,
     );
-    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.50).abs() < 0.001);
+    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.25).abs() < 0.001);
     store.calibrate_usage(
         SimCardOption::EsimCT,
         scheme,
         4.80,
-        Some(GIB / 2),
+        Some(GIB / 4),
         true,
         dec6_noon2,
     );
-    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.50).abs() < 0.001);
+    assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.25).abs() < 0.001);
     store.calibrate_usage(
         SimCardOption::EsimCT,
         scheme,
         0.20,
-        Some(GIB / 2),
+        Some(GIB / 4),
         true,
         dec6_noon2,
     );
     assert!((store.total_today_used_gb(&cards, scheme, dec6_noon2) - 0.20).abs() < 0.001);
-    store.reset_usage(SimCardOption::EsimCT, scheme, Some(GIB / 2), true, dec6_noon2);
+    store.reset_usage(SimCardOption::EsimCT, scheme, Some(GIB / 4), true, dec6_noon2);
     assert_eq!(
         store
             .summary(Some(SimCardOption::EsimCT), scheme, None, dec6_noon2)
@@ -8377,16 +8377,17 @@ async fn f40_verify_gateway_explicit_password_skips_stale_saved_password_probe()
 }
 
 #[test]
-fn traffic_ledger_possible_gap_lifecycle_and_legacy_compat() {
+fn traffic_ledger_anti_doubling_and_legacy_gap_compat() {
     let prefs = Arc::new(InMemoryPreferencesStore::new());
     let tz = CivilTimeZone::utc_plus_hours(8);
     let scheme = SimSlotScheme::F50ProDualPhysicalAndEsim;
     let iccid = "89860300000000008888";
+    let mib: u64 = 1_048_576;
 
-    // 0. Legacy v1.1.2 JSON without `gapCycleKey` / `lastGapAt` decodes cleanly with `has_possible_gap == false`
+    // 0. Legacy v1.1.3-v1.1.11 JSON containing obsolete `gapCycleKey` / `lastGapAt` decodes cleanly
     let legacy_json = br#"{
-      "lastObservedCardKey": "iccid:LEGACY",
-      "lastActiveSimRaw": "12",
+      "lastObservedCardKey": "slot:0",
+      "lastActiveSimRaw": "0",
       "slotToCardKey": {"12": "iccid:LEGACY"},
       "records": {
         "iccid:LEGACY": {
@@ -8404,6 +8405,27 @@ fn traffic_ledger_possible_gap_lifecycle_and_legacy_compat() {
           "resetDay": 1,
           "storedCycleStart": 817747200,
           "pendingDropCount": 0,
+          "needsReanchor": false,
+          "gapCycleKey": 20261201,
+          "lastGapAt": 818316360
+        },
+        "slot:0": {
+          "cardKey": "slot:0",
+          "simOptionRaw": "0",
+          "usedBytes": 10737418240,
+          "storedCycleKey": 20261201,
+          "monthlyUsedBytes": 10737418240,
+          "storedMonthKey": 202612,
+          "dailyUsedBytes": 0,
+          "storedDayKey": 20261207,
+          "lastRawBytes": 10737418240,
+          "lastRawTime": 20000,
+          "quotaGB": 50,
+          "resetDay": 1,
+          "storedCycleStart": 817747200,
+          "pendingDropCount": 1,
+          "pendingDropBytes": 0,
+          "pendingDropTime": 0,
           "needsReanchor": false
         }
       }
@@ -8413,13 +8435,135 @@ fn traffic_ledger_possible_gap_lifecycle_and_legacy_compat() {
     let dec7_noon = tz.make_time(2026, 12, 7, 12, 0, 0).unwrap();
     let legacy_sum = legacy_store.summary(Some(SimCardOption::Sim2), scheme, None, dec7_noon);
     assert!((legacy_sum.used_gb - 1.0).abs() < 0.001);
-    assert!(!legacy_sum.has_possible_gap);
-    assert!(legacy_sum.gap_notice_text.is_none());
+    assert_eq!(legacy_sum.quota_gb, 100.0);
+    // Legacy persisted `pendingDropBytes == 0` must be cleared on load so recovery to `9.5 GiB` never doubles to `19.5 GiB`
+    legacy_store.ingest_reading(
+        Some(SimCardOption::EsimCM),
+        "",
+        "modem_init_complete",
+        false,
+        Some(9 * GIB + 512 * mib),
+        Some(0),
+        Some(19_700),
+        scheme,
+        dec7_noon + Duration::from_secs(120),
+    );
+    assert_eq!(
+        legacy_store
+            .summary(
+                Some(SimCardOption::EsimCM),
+                scheme,
+                None,
+                dec7_noon + Duration::from_secs(120)
+            )
+            .used_bytes,
+        10 * GIB
+    );
 
     let store = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
     let t0 = tz.make_time(2026, 12, 7, 9, 0, 0).unwrap();
 
-    // 1. Seed 10 GiB, then simulate pure computer reboot / 3h sleep while pocket Wi-Fi stays on (10 -> 13 GiB)
+    // 1. Time-only counter drop with monotonic bytes (`100 -> 101 -> 102 MiB`, `time: 3600 -> 30 -> 33`) MUST NOT double-count!
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(100 * mib),
+        Some(0),
+        Some(3_600),
+        scheme,
+        t0,
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(101 * mib),
+        Some(0),
+        Some(30),
+        scheme,
+        t0 + Duration::from_secs(60),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(102 * mib),
+        Some(0),
+        Some(33),
+        scheme,
+        t0 + Duration::from_secs(63),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t0 + Duration::from_secs(63)
+            )
+            .used_bytes,
+        102 * mib
+    );
+
+    // 2. Sub-GiB NVRAM checkpoint rollback (`800 -> 790 -> 791 MiB`) MUST credit only +1 MiB
+    let t_sub0 = t0 + Duration::from_secs(3600);
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(800 * mib),
+        Some(0),
+        Some(3_600),
+        scheme,
+        t_sub0,
+    );
+    assert_eq!(
+        store
+            .summary(Some(SimCardOption::Sim2), scheme, None, t_sub0)
+            .used_bytes,
+        800 * mib
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(790 * mib),
+        Some(0),
+        Some(30),
+        scheme,
+        t_sub0 + Duration::from_secs(60),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(791 * mib),
+        Some(0),
+        Some(33),
+        scheme,
+        t_sub0 + Duration::from_secs(63),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_sub0 + Duration::from_secs(63)
+            )
+            .used_bytes,
+        801 * mib
+    );
+
+    // 3. Transient `0 / 0` glitches before recovery (`10 GiB -> 0/0 -> 0/0 -> 10 GiB`, `10 GiB -> 0/0 -> 9.5 GiB -> 9.6 GiB`)
+    let t_glitch = t_sub0 + Duration::from_secs(7200);
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
@@ -8427,199 +8571,477 @@ fn traffic_ledger_possible_gap_lifecycle_and_legacy_compat() {
         false,
         Some(10 * GIB),
         Some(0),
-        Some(5_000),
+        Some(20_000),
         scheme,
-        t0,
+        t_glitch,
     );
-    let t1 = tz.make_time(2026, 12, 7, 12, 0, 0).unwrap();
+    let before_glitch_bytes = store
+        .summary(Some(SimCardOption::Sim2), scheme, None, t_glitch)
+        .used_bytes;
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some(13 * GIB),
         Some(0),
-        Some(15_800),
+        Some(0),
+        Some(0),
         scheme,
-        t1,
+        t_glitch + Duration::from_secs(3),
     );
-    let after_pc_reboot = store.summary(Some(SimCardOption::Sim2), scheme, None, t1);
-    assert!((after_pc_reboot.used_gb - 13.0).abs() < 0.001);
-    assert!(!after_pc_reboot.has_possible_gap);
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(0),
+        Some(0),
+        Some(0),
+        scheme,
+        t_glitch + Duration::from_secs(6),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(20_009),
+        scheme,
+        t_glitch + Duration::from_secs(9),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_glitch + Duration::from_secs(9)
+            )
+            .used_bytes,
+        before_glitch_bytes
+    );
 
-    // 2. Awake desk quick pocket Wi-Fi unplug/reboot (`pre_reboot_blind_seconds = 300s <= 600s`, `is_zero_start == true`) -> NO false alarm!
-    let t_awake1 = t1 + Duration::from_secs(330);
-    let t_awake2 = t1 + Duration::from_secs(333);
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some((0.2 * (GIB as f64)) as u64),
         Some(0),
-        Some(30),
+        Some(0),
+        Some(0),
         scheme,
-        t_awake1,
+        t_glitch + Duration::from_secs(12),
     );
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some((0.3 * (GIB as f64)) as u64),
+        Some(9 * GIB + 512 * mib),
         Some(0),
-        Some(33),
+        Some(19_700),
         scheme,
-        t_awake2,
+        t_glitch + Duration::from_secs(15),
     );
-    let after_awake_reboot = store.summary(Some(SimCardOption::Sim2), scheme, None, t_awake2);
-    assert!((after_awake_reboot.used_gb - 13.3).abs() < 0.001);
-    assert!(!after_awake_reboot.has_possible_gap);
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(9 * GIB + 614 * mib),
+        Some(0),
+        Some(19_703),
+        scheme,
+        t_glitch + Duration::from_secs(18),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_glitch + Duration::from_secs(18)
+            )
+            .used_bytes,
+        before_glitch_bytes + 102 * mib
+    );
 
-    // Normal awake usage before closing lid (`0.3 -> 0.5 GiB`, `monthly_time = 1500s` -> `13.5 GiB`, no gap)
-    let t_before_lid = tz.make_time(2026, 12, 7, 12, 30, 0).unwrap();
+    // 4. Implausible single-step confirm spike (`9.6 GiB -> 10 MiB -> 2 GiB -> 9.6 GiB` in 3s steps)
+    // keeps the trusted `9.6 GiB` baseline so neither poll 3 nor poll 4 doubles usage
+    let before_spike_bytes = store
+        .summary(
+            Some(SimCardOption::Sim2),
+            scheme,
+            None,
+            t_glitch + Duration::from_secs(18),
+        )
+        .used_bytes;
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some((0.5 * (GIB as f64)) as u64),
+        Some(10 * mib),
         Some(0),
-        Some(1_500),
+        Some(10),
         scheme,
-        t_before_lid,
-    );
-    assert!((store.summary(Some(SimCardOption::Sim2), scheme, None, t_before_lid).used_gb - 13.5).abs() < 0.001);
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, t_before_lid).has_possible_gap);
-
-    // 3. Laptop lid closed for ~1.5 hours, pocket Wi-Fi reboots 3 min before wake (`is_zero_start == true`, `pre_reboot_blind_seconds > 600s`)
-    let t_lid1 = tz.make_time(2026, 12, 7, 14, 6, 0).unwrap();
-    let t_lid2 = t_lid1 + Duration::from_secs(3);
-    store.ingest_reading(
-        Some(SimCardOption::Sim2),
-        iccid,
-        "modem_init_complete",
-        false,
-        Some((0.1 * (GIB as f64)) as u64),
-        Some(0),
-        Some(180),
-        scheme,
-        t_lid1,
-    );
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, t_lid1).has_possible_gap);
-    store.ingest_reading(
-        Some(SimCardOption::Sim2),
-        iccid,
-        "modem_init_complete",
-        false,
-        Some((0.2 * (GIB as f64)) as u64),
-        Some(0),
-        Some(183),
-        scheme,
-        t_lid2,
-    );
-    let lid_sum = store.summary(Some(SimCardOption::Sim2), scheme, None, t_lid2);
-    assert!((lid_sum.used_gb - 13.7).abs() < 0.001);
-    assert!(lid_sum.has_possible_gap);
-    let notice = lid_sum.gap_notice_text.as_deref().unwrap_or("");
-    assert!(notice.contains("今日 14:06"));
-    assert!(notice.contains("随身 Wi-Fi 重启"));
-    assert!(!store.summary(Some(SimCardOption::Sim1), scheme, None, t_lid2).has_possible_gap);
-
-    // Dismiss clears warning and persists across reload
-    store.dismiss_gap_warning(SimCardOption::Sim2, scheme, t_lid2);
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, t_lid2).has_possible_gap);
-    let reloaded = TrafficLedgerStore::new(prefs.clone(), "ledger", tz);
-    assert!(!reloaded.summary(Some(SimCardOption::Sim2), scheme, None, t_lid2).has_possible_gap);
-
-    // Normal usage reaches 5.0 GiB raw (`monthly_time = 18_000s` -> `18.5 GiB` cycle total) before long sleep
-    let t_afternoon = tz.make_time(2026, 12, 7, 15, 0, 0).unwrap();
-    store.ingest_reading(
-        Some(SimCardOption::Sim2),
-        iccid,
-        "modem_init_complete",
-        false,
-        Some(5 * GIB),
-        Some(0),
-        Some(18_000),
-        scheme,
-        t_afternoon,
-    );
-    assert!((store.summary(Some(SimCardOption::Sim2), scheme, None, t_afternoon).used_gb - 18.5).abs() < 0.001);
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, t_afternoon).has_possible_gap);
-
-    // 4. Long-sleep reboot (`monthly_time = 7200s > 600s`, `is_zero_start == false`) + mid-cycle `reset_day` edit + `calibrate_usage` clear
-    let t_long1 = tz.make_time(2026, 12, 7, 18, 20, 0).unwrap();
-    let t_long2 = t_long1 + Duration::from_secs(3);
-    store.ingest_reading(
-        Some(SimCardOption::Sim2),
-        iccid,
-        "modem_init_complete",
-        false,
-        Some((0.5 * (GIB as f64)) as u64),
-        Some(0),
-        Some(7_200),
-        scheme,
-        t_long1,
+        t_glitch + Duration::from_secs(21),
     );
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some((0.6 * (GIB as f64)) as u64),
+        Some(2 * GIB),
         Some(0),
-        Some(7_203),
+        Some(19_706),
         scheme,
-        t_long2,
+        t_glitch + Duration::from_secs(24),
     );
-    assert!((store.summary(Some(SimCardOption::Sim2), scheme, None, t_long2).used_gb - 18.6).abs() < 0.001);
-    assert!(store.summary(Some(SimCardOption::Sim2), scheme, None, t_long2).has_possible_gap);
-
-    let dec20 = tz.make_time(2026, 12, 20, 10, 0, 0).unwrap();
-    let dec20_notice = store
-        .summary(Some(SimCardOption::Sim2), scheme, None, dec20)
-        .gap_notice_text
-        .unwrap_or_default();
-    assert!(dec20_notice.contains("12-07 18:20"));
-    store.save_quota(SimCardOption::Sim2, scheme, 100.0, 15, dec20);
-    assert!(store.summary(Some(SimCardOption::Sim2), scheme, None, dec20).has_possible_gap);
-
-    store.calibrate_usage(SimCardOption::Sim2, scheme, 15.0, Some(2 * GIB), true, dec20);
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, dec20).has_possible_gap);
-
-    // 5. Partial NVRAM rollback flags gap; crossing `reset_day = 15` into Jan 15 cycle expires it automatically
-    let dec21 = dec20 + Duration::from_secs(3600);
-    store.ingest_reading(
-        Some(SimCardOption::Sim2),
-        iccid,
-        "modem_init_complete",
-        false,
-        Some((1.5 * (GIB as f64)) as u64),
-        Some(0),
-        Some(50_000),
-        scheme,
-        dec21,
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_glitch + Duration::from_secs(24)
+            )
+            .used_bytes,
+        before_spike_bytes
     );
     store.ingest_reading(
         Some(SimCardOption::Sim2),
         iccid,
         "modem_init_complete",
         false,
-        Some((1.6 * (GIB as f64)) as u64),
+        Some(9 * GIB + 614 * mib),
         Some(0),
-        Some(50_003),
+        Some(19_709),
         scheme,
-        dec21 + Duration::from_secs(3),
+        t_glitch + Duration::from_secs(27),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_glitch + Duration::from_secs(27)
+            )
+            .used_bytes,
+        before_spike_bytes
+    );
+
+    // 5. Genuine background reboot within 10 min (`9 GiB -> 800 MiB -> 820 MiB`, `time: 19706 -> 120 -> 123`) recovers full `820 MiB`
+    let t_reboot1 = t_glitch + Duration::from_secs(300);
+    let t_reboot2 = t_reboot1 + Duration::from_secs(3);
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(800 * mib),
+        Some(0),
+        Some(120),
+        scheme,
+        t_reboot1,
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(820 * mib),
+        Some(0),
+        Some(123),
+        scheme,
+        t_reboot2,
+    );
+    assert_eq!(
+        store
+            .summary(Some(SimCardOption::Sim2), scheme, None, t_reboot2)
+            .used_bytes,
+        before_spike_bytes + 820 * mib
+    );
+
+    // 6. Online `reset_usage` during transient `0` glitch must NOT anchor to `0` and jump back on next valid poll
+    let t_cal = t_reboot2 + Duration::from_secs(600);
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(723),
+        scheme,
+        t_cal,
+    );
+    store.reset_usage(
+        SimCardOption::Sim2,
+        scheme,
+        Some(0),
+        true,
+        t_cal + Duration::from_secs(3),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_cal + Duration::from_secs(3)
+            )
+            .used_bytes,
+        0
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(0),
+        Some(0),
+        Some(0),
+        scheme,
+        t_cal + Duration::from_secs(6),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(732),
+        scheme,
+        t_cal + Duration::from_secs(9),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_cal + Duration::from_secs(9)
+            )
+            .used_bytes,
+        0
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB + 256 * mib),
+        Some(0),
+        Some(735),
+        scheme,
+        t_cal + Duration::from_secs(12),
+    );
+    assert_eq!(
+        store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_cal + Duration::from_secs(12)
+            )
+            .used_bytes,
+        256 * mib
+    );
+
+    // 7. Online `calibrate_usage` preserves `last_raw_time` so an immediate subsequent zero-start reboot still recovers post-reboot bytes
+    store.calibrate_usage(
+        SimCardOption::Sim2,
+        scheme,
+        15.0,
+        Some(10 * GIB + 256 * mib),
+        true,
+        t_cal + Duration::from_secs(15),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(128 * mib),
+        Some(0),
+        Some(60),
+        scheme,
+        t_cal + Duration::from_secs(120),
+    );
+    store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(256 * mib),
+        Some(0),
+        Some(63),
+        scheme,
+        t_cal + Duration::from_secs(123),
     );
     assert!(
-        store
-            .summary(Some(SimCardOption::Sim2), scheme, None, dec21 + Duration::from_secs(3))
-            .has_possible_gap
+        (store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_cal + Duration::from_secs(123)
+            )
+            .used_gb
+            - 15.25)
+            .abs()
+            < 0.001
     );
 
-    let jan15 = tz.make_time(2027, 1, 15, 0, 1, 0).unwrap();
-    assert!(!store.summary(Some(SimCardOption::Sim2), scheme, None, jan15).has_possible_gap);
+    // 8. Card switch back with transient `0`, temporary ICCID loss with `0`, and cross-month `0` glitch + quota save
+    let t_edge = tz.make_time(2026, 12, 31, 23, 50, 0).unwrap();
+    let edge_store = TrafficLedgerStore::new(prefs, "edgeLedger", tz);
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(20_000),
+        scheme,
+        t_edge,
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::EsimCT),
+        "",
+        "modem_init_complete",
+        false,
+        Some(GIB),
+        Some(0),
+        Some(1_000),
+        scheme,
+        t_edge + Duration::from_secs(10),
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(0),
+        Some(0),
+        Some(0),
+        scheme,
+        t_edge + Duration::from_secs(20),
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(20_020),
+        scheme,
+        t_edge + Duration::from_secs(23),
+    );
+    assert_eq!(
+        edge_store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_edge + Duration::from_secs(23)
+            )
+            .used_bytes,
+        10 * GIB
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        "",
+        "modem_init_complete",
+        false,
+        Some(0),
+        Some(0),
+        Some(0),
+        scheme,
+        t_edge + Duration::from_secs(30),
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(20_033),
+        scheme,
+        t_edge + Duration::from_secs(33),
+    );
+    assert_eq!(
+        edge_store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                t_edge + Duration::from_secs(33)
+            )
+            .used_bytes,
+        10 * GIB
+    );
+    let dec31_late = tz.make_time(2026, 12, 31, 23, 59, 55).unwrap();
+    let jan1_glitch = tz.make_time(2027, 1, 1, 0, 0, 2).unwrap();
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB),
+        Some(0),
+        Some(20_595),
+        scheme,
+        dec31_late,
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(0),
+        Some(0),
+        Some(0),
+        scheme,
+        jan1_glitch,
+    );
+    edge_store.save_quota(
+        SimCardOption::Sim2,
+        scheme,
+        120.0,
+        1,
+        jan1_glitch + Duration::from_secs(1),
+    );
+    edge_store.ingest_reading(
+        Some(SimCardOption::Sim2),
+        iccid,
+        "modem_init_complete",
+        false,
+        Some(10 * GIB + 50 * mib),
+        Some(0),
+        Some(20_605),
+        scheme,
+        jan1_glitch + Duration::from_secs(3),
+    );
+    assert_eq!(
+        edge_store
+            .summary(
+                Some(SimCardOption::Sim2),
+                scheme,
+                None,
+                jan1_glitch + Duration::from_secs(3)
+            )
+            .used_bytes,
+        50 * mib
+    );
 }
 
 #[tokio::test]
@@ -10965,7 +11387,6 @@ async fn t57_multi_device_traffic_ledger_isolation_and_cross_device_same_sim_inh
     let inherited_sim1 = vm.traffic_summary(Some(SimCardOption::Sim1));
     assert!((inherited_sim1.used_gb - 21.48).abs() < 0.01);
     assert_eq!(inherited_sim1.quota_gb, 130.0);
-    assert!(!inherited_sim1.has_possible_gap);
     assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).used_bytes, 0);
     assert_eq!(vm.traffic_summary(Some(SimCardOption::Sim2)).quota_gb, 0.0);
     assert_eq!(vm.traffic_summary(Some(SimCardOption::EsimCT)).used_bytes, 0);
@@ -12441,7 +12862,7 @@ async fn t61_ledger_upgrade_init_safe_scope_retention_model_to_mac_cross_device_
         assert!((vm.traffic_summary(Some(SimCardOption::EsimCT)).used_gb - 5.75).abs() < 0.01);
     }
 
-    // S5-C: Cross-device SIM move into DualSlot01 with delayed ICCID MUST NOT pollute counters or flag `has_possible_gap`
+    // S5-C: Cross-device SIM move into DualSlot01 with delayed ICCID MUST NOT pollute counters
     {
         let prefs = Arc::new(InMemoryPreferencesStore::new());
         let ledger = TrafficLedgerStore::new(prefs, "ledger", tz);
@@ -12496,7 +12917,6 @@ async fn t61_ledger_upgrade_init_safe_scope_retention_model_to_mac_cross_device_
         );
         assert!((after_move.used_gb - 20.0).abs() < 0.01);
         assert_eq!(after_move.quota_gb, 100.0);
-        assert!(!after_move.has_possible_gap);
 
         ledger.ingest_reading(
             Some(SimCardOption::Sim1),
@@ -12516,7 +12936,6 @@ async fn t61_ledger_upgrade_init_safe_scope_retention_model_to_mac_cross_device_
             t0 + Duration::from_secs(180),
         );
         assert!((after_delta.used_gb - 20.5).abs() < 0.01);
-        assert!(!after_delta.has_possible_gap);
     }
 
     // M6: Fresh install with pure offline preconfig preserves quota & calibration on first MU3353 connect!

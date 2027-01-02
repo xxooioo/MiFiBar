@@ -580,14 +580,59 @@ final class AsciiFieldContainerView: NSView {
     }
 }
 
+enum AsciiInputFilter: Equatable {
+    case none
+    case integer
+    case decimal
+
+    func sanitize(_ raw: String, caretUTF16: Int) -> (value: String, caretUTF16: Int, changed: Bool) {
+        guard self != .none else { return (raw, caretUTF16, false) }
+        var cleanedUnits: [UInt16] = []
+        cleanedUnits.reserveCapacity(raw.utf16.count)
+        var seenDot = false
+        var utf16Offset = 0
+        var keptBeforeCaret = 0
+        let clampedCaret = max(0, caretUTF16)
+
+        for unit in raw.utf16 {
+            let keep: Bool
+            switch self {
+            case .none:
+                keep = true
+            case .integer:
+                keep = (unit >= 0x30 && unit <= 0x39)
+            case .decimal:
+                if unit >= 0x30 && unit <= 0x39 {
+                    keep = true
+                } else if unit == 0x2E && !seenDot {
+                    seenDot = true
+                    keep = true
+                } else {
+                    keep = false
+                }
+            }
+            if keep {
+                cleanedUnits.append(unit)
+                if utf16Offset < clampedCaret {
+                    keptBeforeCaret += 1
+                }
+            }
+            utf16Offset += 1
+        }
+        let cleaned = String(utf16CodeUnits: cleanedUnits, count: cleanedUnits.count)
+        return (cleaned, keptBeforeCaret, cleaned != raw)
+    }
+}
+
 /// Single-line ASCII/Roman-only input field backed by `RomanTextField` / `RomanSecureTextField`.
 /// Enforces ASCII input source on focus-in (preventing Chinese Pinyin `。` / `，` punctuation in
-/// passwords, gateway IP, hex color, quota, and phone number fields) without mutating characters.
+/// passwords, gateway IP, hex color, quota, and phone number fields), with optional numeric filtering.
 struct AsciiInputField: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var isSecure: Bool = false
     var isMonospaced: Bool = false
+    var filter: AsciiInputFilter = .none
     var horizontalInset: CGFloat = 0
     var leadingInset: CGFloat? = nil
     var trailingInset: CGFloat? = nil
@@ -752,8 +797,24 @@ struct AsciiInputField: NSViewRepresentable {
                   let field = obj.object as? NSTextField else {
                 return
             }
-            if parent.text != field.stringValue {
-                parent.text = field.stringValue
+            let editor = field.currentEditor()
+            if (editor as? NSTextView)?.hasMarkedText() == true {
+                return
+            }
+            let raw = field.stringValue
+            let caretLoc = editor?.selectedRange.location ?? raw.utf16.count
+            let filtered = parent.filter.sanitize(raw, caretUTF16: caretLoc)
+            if filtered.changed {
+                isUpdatingFromSwiftUI = true
+                field.stringValue = filtered.value
+                if let activeEditor = field.currentEditor(), activeEditor.string != filtered.value {
+                    activeEditor.string = filtered.value
+                }
+                field.currentEditor()?.selectedRange = NSRange(location: filtered.caretUTF16, length: 0)
+                isUpdatingFromSwiftUI = false
+            }
+            if parent.text != filtered.value {
+                parent.text = filtered.value
             }
         }
 
@@ -764,11 +825,26 @@ struct AsciiInputField: NSViewRepresentable {
         ) -> Bool {
             if commandSelector == #selector(NSResponder.insertNewline(_:))
                 || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+                if textView.hasMarkedText() {
+                    return false
+                }
                 // Single-line ASCII inputs never insert literal newline characters.
                 if !isUpdatingFromSwiftUI,
-                   let field = control as? NSTextField,
-                   parent.text != field.stringValue {
-                    parent.text = field.stringValue
+                   let field = control as? NSTextField {
+                    let raw = field.stringValue
+                    let filtered = parent.filter.sanitize(raw, caretUTF16: textView.selectedRange.location)
+                    if filtered.changed {
+                        isUpdatingFromSwiftUI = true
+                        field.stringValue = filtered.value
+                        if textView.string != filtered.value {
+                            textView.string = filtered.value
+                        }
+                        textView.selectedRange = NSRange(location: filtered.caretUTF16, length: 0)
+                        isUpdatingFromSwiftUI = false
+                    }
+                    if parent.text != filtered.value {
+                        parent.text = filtered.value
+                    }
                 }
                 if commandSelector == #selector(NSResponder.insertNewline(_:)) {
                     parent.onSubmit?()

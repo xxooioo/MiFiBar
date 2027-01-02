@@ -20,6 +20,7 @@ import {
   isWheelScrolling,
   syncOverlayScrollbars,
 } from "./components/scrollbar";
+import { parseValidCalibrationGb } from "./components/settingsFormat";
 import { SmsDraftSyncController } from "./components/smsDraftSync";
 import { DeferredStateQueue } from "./components/stateQueue";
 import { HostIpc } from "./ipc";
@@ -104,7 +105,8 @@ const settingsUi: SettingsUiState = {
   resetDayDraft: "1",
   isQuotaDraftInitializedForSim: null,
   isCalibrateOpen: false,
-  calibrateGbDraft: "0.00",
+  calibrateGbDraft: "",
+  pendingCalibrateGb: null,
   isConfirmingZeroReset: false,
   gatewayIpDraft: "192.168.0.1",
   isGatewayDraftInitialized: false,
@@ -135,6 +137,8 @@ function resetSettingsDraftsForOpen(state: AppViewStateDto): void {
   settingsUi.isCustomColorOpen = false;
   settingsUi.customHexInvalid = false;
   settingsUi.isCalibrateOpen = false;
+  settingsUi.calibrateGbDraft = "";
+  settingsUi.pendingCalibrateGb = null;
   settingsUi.isConfirmingZeroReset = false;
   gatewayIpCheckSeq += 1;
   setLiveInputValue("router-cred-input", "");
@@ -148,6 +152,9 @@ function clearSensitiveSettingsDraftsOnClose(): void {
   settingsUi.credDraft = "";
   settingsUi.isCredVisible = false;
   settingsUi.isConfirmingClearCred = false;
+  settingsUi.isCalibrateOpen = false;
+  settingsUi.calibrateGbDraft = "";
+  settingsUi.pendingCalibrateGb = null;
   settingsUi.isConfirmingZeroReset = false;
   setLiveInputValue("router-cred-input", "");
 }
@@ -428,6 +435,7 @@ function handleCommittedInput(
       break;
     case "calibrate-gb":
       settingsUi.calibrateGbDraft = el.value;
+      renderApp();
       break;
     case "gateway-ip": {
       const typed = el.value;
@@ -550,36 +558,13 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
       openSettingsWithFreshDrafts();
       settingsUi.selectedQuotaSim = targetCard;
       settingsUi.isQuotaDraftInitializedForSim = null;
-      settingsUi.isCalibrateOpen = true;
+      settingsUi.isCalibrateOpen = false;
+      settingsUi.calibrateGbDraft = "";
+      settingsUi.pendingCalibrateGb = null;
       settingsUi.isConfirmingZeroReset = false;
       renderApp();
       setLiveInputValue("quota-gb-input", settingsUi.quotaGbDraft);
       setLiveInputValue("reset-day-input", settingsUi.resetDayDraft);
-      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
-      break;
-    }
-    case "dismiss-traffic-gap": {
-      const card =
-        (dataset.card as SimCardRaw | undefined) ??
-        settingsUi.selectedQuotaSim ??
-        currentState?.snapshot?.activeSim ??
-        currentState?.preferredQuotaSim ??
-        "11";
-      if (currentState) {
-        const activeRaw =
-          currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
-        if (activeRaw === card) {
-          currentState.activeTraffic.hasPossibleGap = false;
-          currentState.activeTraffic.gapNoticeText = null;
-        }
-        const slot = currentState.cardDetails.find((c) => c.rawValue === card);
-        if (slot) {
-          slot.traffic.hasPossibleGap = false;
-          slot.traffic.gapNoticeText = null;
-        }
-      }
-      renderApp();
-      void HostIpc.dismissTrafficGapWarning(card);
       break;
     }
     case "close-settings":
@@ -668,6 +653,9 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         settingsUi.selectedQuotaSim = card;
         settingsUi.isQuotaDraftInitializedForSim = null;
         settingsUi.isCalibrateOpen = false;
+        settingsUi.calibrateGbDraft = "";
+        settingsUi.pendingCalibrateGb = null;
+        settingsUi.isConfirmingZeroReset = false;
         renderApp();
         setLiveInputValue("quota-gb-input", settingsUi.quotaGbDraft);
         setLiveInputValue("reset-day-input", settingsUi.resetDayDraft);
@@ -692,6 +680,16 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
         return;
       }
       const roundedQ = Math.round(q * 10) / 10;
+      const existingSlot = currentState?.cardDetails.find(
+        (c) => c.rawValue === card,
+      );
+      if (
+        existingSlot &&
+        Math.abs(roundedQ - existingSlot.traffic.quotaGB) < 0.005 &&
+        d === existingSlot.traffic.resetDay
+      ) {
+        return;
+      }
       const formattedQ =
         roundedQ <= 0
           ? "0"
@@ -710,67 +708,75 @@ function dispatchAction(action: string, dataset: DOMStringMap): void {
     case "toggle-calibrate": {
       settingsUi.isCalibrateOpen = !settingsUi.isCalibrateOpen;
       settingsUi.isConfirmingZeroReset = false;
-      if (settingsUi.isCalibrateOpen && currentState) {
-        const slot = currentState.cardDetails.find(
-          (c) => c.rawValue === settingsUi.selectedQuotaSim,
-        );
-        if (slot) {
-          settingsUi.calibrateGbDraft = slot.traffic.usedGB.toFixed(2);
-        }
-      }
+      settingsUi.pendingCalibrateGb = null;
+      settingsUi.calibrateGbDraft = "";
       renderApp();
+      break;
+    }
+    case "request-calibrate": {
+      const card =
+        settingsUi.selectedQuotaSim ?? currentState?.preferredQuotaSim ?? "11";
+      const slot = currentState?.cardDetails.find((c) => c.rawValue === card);
+      const currentUsedGb = slot?.traffic.usedGB ?? 0;
+      const val = parseValidCalibrationGb(
+        settingsUi.calibrateGbDraft,
+        currentUsedGb,
+      );
+      if (val === null) {
+        return;
+      }
+      settingsUi.isConfirmingZeroReset = false;
+      settingsUi.pendingCalibrateGb = val;
+      renderApp();
+      break;
+    }
+    case "cancel-calibrate": {
+      settingsUi.pendingCalibrateGb = null;
+      renderApp();
+      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
       break;
     }
     case "confirm-calibrate": {
       const card =
         settingsUi.selectedQuotaSim ?? currentState?.preferredQuotaSim ?? "11";
-      const val = Number(settingsUi.calibrateGbDraft.trim());
-      if (!Number.isFinite(val) || val < 0 || val > 999999) {
-        void HostIpc.showValidationToast("请输入有效的已用流量数值 (GB)");
+      const val = settingsUi.pendingCalibrateGb;
+      if (val === null) {
         return;
       }
+      settingsUi.calibrateGbDraft = "";
+      settingsUi.pendingCalibrateGb = null;
       settingsUi.isCalibrateOpen = false;
       settingsUi.isConfirmingZeroReset = false;
-      if (currentState) {
-        const activeRaw =
-          currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
-        if (activeRaw === card) {
-          currentState.activeTraffic.hasPossibleGap = false;
-          currentState.activeTraffic.gapNoticeText = null;
-        }
-        const slot = currentState.cardDetails.find((c) => c.rawValue === card);
-        if (slot) {
-          slot.traffic.hasPossibleGap = false;
-          slot.traffic.gapNoticeText = null;
-        }
-      }
       renderApp();
       void HostIpc.calibrateLocalUsage(card, val);
       break;
     }
+    case "cancel-zero-reset": {
+      settingsUi.isConfirmingZeroReset = false;
+      renderApp();
+      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
+      break;
+    }
     case "zero-reset-step": {
+      const card =
+        settingsUi.selectedQuotaSim ?? currentState?.preferredQuotaSim ?? "11";
+      const slot = currentState?.cardDetails.find((c) => c.rawValue === card);
       if (!settingsUi.isConfirmingZeroReset) {
+        if (
+          slot &&
+          slot.traffic.usedBytes === 0 &&
+          slot.traffic.dailyUsedBytes === 0
+        ) {
+          return;
+        }
+        settingsUi.pendingCalibrateGb = null;
         settingsUi.isConfirmingZeroReset = true;
         renderApp();
       } else {
-        const card =
-          settingsUi.selectedQuotaSim ?? currentState?.preferredQuotaSim ?? "11";
         settingsUi.isConfirmingZeroReset = false;
+        settingsUi.pendingCalibrateGb = null;
         settingsUi.isCalibrateOpen = false;
-        settingsUi.calibrateGbDraft = "0.00";
-        if (currentState) {
-          const activeRaw =
-            currentState.snapshot?.activeSim ?? currentState.preferredQuotaSim;
-          if (activeRaw === card) {
-            currentState.activeTraffic.hasPossibleGap = false;
-            currentState.activeTraffic.gapNoticeText = null;
-          }
-          const slot = currentState.cardDetails.find((c) => c.rawValue === card);
-          if (slot) {
-            slot.traffic.hasPossibleGap = false;
-            slot.traffic.gapNoticeText = null;
-          }
-        }
+        settingsUi.calibrateGbDraft = "";
         renderApp();
         void HostIpc.resetLocalUsage(card);
       }
@@ -1235,9 +1241,16 @@ function handleEscapeKey(): boolean {
       renderApp();
       return true;
     }
+    if (settingsUi.pendingCalibrateGb !== null) {
+      settingsUi.pendingCalibrateGb = null;
+      renderApp();
+      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
+      return true;
+    }
     if (settingsUi.isConfirmingZeroReset) {
       settingsUi.isConfirmingZeroReset = false;
       renderApp();
+      setLiveInputValue("calibrate-gb-input", settingsUi.calibrateGbDraft);
       return true;
     }
     if (settingsUi.isCustomColorOpen) {
@@ -1248,6 +1261,8 @@ function handleEscapeKey(): boolean {
     }
     if (settingsUi.isCalibrateOpen) {
       settingsUi.isCalibrateOpen = false;
+      settingsUi.pendingCalibrateGb = null;
+      settingsUi.calibrateGbDraft = "";
       renderApp();
       return true;
     }
@@ -1407,7 +1422,7 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
-    if (ev.key !== "Enter") return;
+    if (ev.key !== "Enter" || ev.repeat) return;
     if (!(t instanceof HTMLInputElement)) return;
     const submitAction = t.dataset.submitAction;
     if (!submitAction) return;

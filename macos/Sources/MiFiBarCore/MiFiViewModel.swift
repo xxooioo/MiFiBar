@@ -2339,15 +2339,6 @@ public final class MiFiViewModel: ObservableObject {
         return pendingCalibrationCard
     }
 
-    public func dismissTrafficGapWarning(for card: SimCardOption? = nil) {
-        let target = card ?? snapshot?.activeSim ?? preferredQuotaSim
-        let scheme = currentSimSlotScheme
-        let title = target.shortTitle(for: scheme)
-        ledgerStore.dismissGapWarning(for: target, scheme: scheme, now: nowProvider())
-        objectWillChange.send()
-        showToast("已忽略 \(title) 本账期漏记提示")
-    }
-
     public func resetLocalUsage(for card: SimCardOption) {
         let isActive = isOnline && (snapshot?.activeSim == card)
         let scheme = currentSimSlotScheme

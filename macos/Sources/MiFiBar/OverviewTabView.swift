@@ -44,15 +44,8 @@ struct OverviewTabView: View {
                     todayTotalGB: todayTotalGB,
                     monthTotalGB: monthTotalGB,
                     supportsSimSwitching: supportsSimSwitching,
-                    referenceNow: viewModel.currentNow,
-                    onOpenSettings: {
-                        viewModel.isSettingsOpen = true
-                    },
                     onOpenCalibrate: {
                         viewModel.openSettingsForCalibration(card: snap?.activeSim)
-                    },
-                    onDismissGap: {
-                        viewModel.dismissTrafficGapWarning(for: snap?.activeSim)
                     }
                 )
                 .equatable()
@@ -381,16 +374,39 @@ private struct CellularSignalCardView: View, Equatable {
     }
 }
 
+private struct TrafficTitleCalibrateButton: View {
+    let theme: MagpieTheme
+    let action: () -> Void
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 3.5) {
+                Text("本卡流量")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(isHovered ? theme.accent : theme.text)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(isHovered ? theme.accent : theme.subtle)
+            }
+            .padding(.vertical, 1)
+            .padding(.trailing, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MagpieButtonStyle(pressScale: 0.97))
+        .onHover { isHovered = $0 }
+        .help("查看和设置本卡流量")
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 private struct TrafficSummaryCardView: View, Equatable {
     let theme: MagpieTheme
     let traffic: SimTrafficSummary
     let todayTotalGB: Double
     let monthTotalGB: Double
     let supportsSimSwitching: Bool
-    let referenceNow: Date
-    let onOpenSettings: () -> Void
     let onOpenCalibrate: () -> Void
-    let onDismissGap: () -> Void
 
     static func == (lhs: TrafficSummaryCardView, rhs: TrafficSummaryCardView) -> Bool {
         lhs.theme == rhs.theme
@@ -412,59 +428,7 @@ private struct TrafficSummaryCardView: View, Equatable {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .center, spacing: 6) {
-                    Text("本卡流量")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(theme.text)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    if traffic.hasPossibleGap {
-                        HStack(spacing: 0) {
-                            Button {
-                                onOpenCalibrate()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(theme.orange)
-                                        .frame(width: 5, height: 5)
-                                    Text("可能漏记 ›")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundColor(theme.orange)
-                                        .lineLimit(1)
-                                }
-                                .padding(.leading, 6)
-                                .padding(.trailing, 4)
-                                .padding(.vertical, 0.5)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(MagpieButtonStyle(pressScale: 0.97))
-                            .help(traffic.gapTooltipText(now: referenceNow))
-
-                            Rectangle()
-                                .fill(theme.orange.opacity(theme.isDark ? 0.32 : 0.26))
-                                .frame(width: 1, height: 9)
-
-                            Button {
-                                onDismissGap()
-                            } label: {
-                                Text("×")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(theme.orange)
-                                    .frame(width: 15, height: 15)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(MagpieButtonStyle(pressScale: 0.94))
-                            .help("忽略本次漏记提示")
-                        }
-                        .background(
-                            Capsule()
-                                .fill(theme.orange.opacity(theme.isDark ? 0.13 : 0.09))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(theme.orange.opacity(theme.isDark ? 0.32 : 0.26), lineWidth: 1)
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
+                    TrafficTitleCalibrateButton(theme: theme, action: onOpenCalibrate)
 
                     Spacer(minLength: 4)
                     if hasQuota {
@@ -494,14 +458,18 @@ private struct TrafficSummaryCardView: View, Equatable {
                             .minimumScaleFactor(0.9)
 
                             Button {
-                                onOpenSettings()
+                                onOpenCalibrate()
                             } label: {
-                                Text("设置套餐 ›")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(theme.accent)
-                                    .padding(.vertical, 1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .contentShape(Rectangle())
+                                HStack(alignment: .center, spacing: 2.5) {
+                                    Text("设置套餐")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .foregroundColor(theme.accent)
+                                .padding(.vertical, 1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }

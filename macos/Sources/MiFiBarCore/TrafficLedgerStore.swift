@@ -32,8 +32,6 @@ public final class TrafficLedgerStore {
         public var needsReanchor: Bool
         public var hasPendingQuotaEdit: Bool?
         public var hasPendingUsageEdit: Bool?
-        public var gapCycleKey: Int?
-        public var lastGapAt: Date?
         public var lastDeviceScope: String?
 
         public init(
@@ -59,8 +57,6 @@ public final class TrafficLedgerStore {
             needsReanchor: Bool = false,
             hasPendingQuotaEdit: Bool? = nil,
             hasPendingUsageEdit: Bool? = nil,
-            gapCycleKey: Int? = nil,
-            lastGapAt: Date? = nil,
             lastDeviceScope: String? = nil
         ) {
             self.cardKey = cardKey
@@ -85,8 +81,6 @@ public final class TrafficLedgerStore {
             self.needsReanchor = needsReanchor
             self.hasPendingQuotaEdit = hasPendingQuotaEdit
             self.hasPendingUsageEdit = hasPendingUsageEdit
-            self.gapCycleKey = gapCycleKey
-            self.lastGapAt = lastGapAt
             self.lastDeviceScope = lastDeviceScope
         }
     }
@@ -95,6 +89,9 @@ public final class TrafficLedgerStore {
     private static let maxFreshResetUptimeSeconds: UInt64 = 600 // 10 minutes
     private static let maxZeroStartBytesPerSecond: UInt64 = 134_217_728 // 128 MiB/s (~1.07 Gbps)
     private static let zeroStartBurstAllowanceBytes: UInt64 = 67_108_864 // 64 MiB
+    private static let maxConfirmSpikeBytesPerSecond: UInt64 = 536_870_912 // 512 MiB/s (~4.29 Gbps)
+    private static let confirmSpikeBurstAllowanceBytes: UInt64 = 268_435_456 // 256 MiB
+    private static let minRollbackRatioGuardBytes: UInt64 = 67_108_864 // 64 MiB
     /// Maximum gap before a `00:00` boundary (`23:59:55 -> 00:00:02` or active 2.5s polling) treated as continuous live rollover.
     private static let liveBoundaryToleranceSeconds: TimeInterval = 30.0
 
@@ -108,8 +105,22 @@ public final class TrafficLedgerStore {
         return overflow ? UInt64.max : prod
     }
 
-    /// Returns `true` only when a confirmed counter drop provably restarted from `0` in a fresh boot/reset window,
-    /// preventing partial NVRAM checkpoint rollbacks (e.g. `100 GiB -> 95 GiB -> 96 GiB`) from doubling `usedBytes`.
+    private static func maxPlausibleThroughputBytes(forSeconds seconds: UInt64) -> UInt64 {
+        saturatingAdd(
+            saturatingMultiply(seconds, maxZeroStartBytesPerSecond),
+            zeroStartBurstAllowanceBytes
+        )
+    }
+
+    private static func maxPlausibleConfirmDeltaBytes(forSeconds seconds: UInt64) -> UInt64 {
+        saturatingAdd(
+            saturatingMultiply(seconds, maxConfirmSpikeBytesPerSecond),
+            confirmSpikeBurstAllowanceBytes
+        )
+    }
+
+    /// Returns `true` only when a confirmed byte-counter drop reflects a fresh zero-start reboot/reset window,
+    /// preventing partial NVRAM checkpoint rollbacks (both large and sub-GiB) from doubling `usedBytes`.
     private static func isConfirmedZeroStartReset(
         previousRawBytes: UInt64,
         previousRawTime: UInt64?,
@@ -120,9 +131,11 @@ public final class TrafficLedgerStore {
         confirmedTime: UInt64?,
         now: Date
     ) -> Bool {
-        guard let prevTime = previousRawTime,
+        guard firstDropBytes < previousRawBytes,
+              let prevTime = previousRawTime,
               let dropTime = firstDropTime,
               let curTime = confirmedTime,
+              dropTime < prevTime,
               curTime >= dropTime,
               confirmedBytes >= firstDropBytes else {
             return false
@@ -146,14 +159,11 @@ public final class TrafficLedgerStore {
             return false
         }
 
-        let maxPlausibleFromZero = saturatingAdd(
-            saturatingMultiply(dropTime, maxZeroStartBytesPerSecond),
-            zeroStartBurstAllowanceBytes
-        )
-        guard firstDropBytes <= maxPlausibleFromZero else {
+        guard firstDropBytes <= maxPlausibleThroughputBytes(forSeconds: dropTime),
+              confirmedBytes <= maxPlausibleThroughputBytes(forSeconds: curTime) else {
             return false
         }
-        if firstDropBytes >= 1_073_741_824 && saturatingMultiply(firstDropBytes, 2) > previousRawBytes {
+        if firstDropBytes >= minRollbackRatioGuardBytes && saturatingMultiply(firstDropBytes, 2) > previousRawBytes {
             return false
         }
 
@@ -225,7 +235,23 @@ public final class TrafficLedgerStore {
         if let data = defaults.data(forKey: storageKey),
            let loaded = try? self.jsonDecoder.decode(PersistedState.self, from: data) {
             self.state = loaded
-            if self.reconcileCrossDevicePhysicalSlotBindings() {
+            var didHeal = self.reconcileCrossDevicePhysicalSlotBindings()
+            // Clean up legacy persisted `pendingDropBytes == 0` candidates from pre-hardening versions
+            // so upgrading mid-glitch can never confirm `current - 0` as a fresh jump.
+            for key in self.state.records.keys {
+                if var rec = self.state.records[key],
+                   rec.lastRawBytes > 0,
+                   rec.pendingDropCount > 0,
+                   rec.pendingDropBytes == 0 {
+                    rec.firstDropSampleAt = nil
+                    rec.pendingDropCount = 0
+                    rec.pendingDropBytes = nil
+                    rec.pendingDropTime = nil
+                    self.state.records[key] = rec
+                    didHeal = true
+                }
+            }
+            if didHeal {
                 self.markStateMutated()
                 self.persist()
             }
@@ -832,8 +858,6 @@ public final class TrafficLedgerStore {
         var cycleRolledOver: Bool
         var monthRolledOver: Bool
         var dayRolledOver: Bool
-        var hasPossibleGap: Bool
-        var lastGapAt: Date?
     }
 
     /// Evaluates a `CardRecord` at `now` without mutating storage, seamlessly migrating legacy `v1.0.6` records
@@ -843,8 +867,6 @@ public final class TrafficLedgerStore {
         let prevCycleKey = rec.storedCycleKey ?? dayKey(for: rec.storedCycleStart)
         let cycleRolled = curCycleKey > prevCycleKey
         let effectiveCycle: UInt64 = cycleRolled ? 0 : rec.usedBytes
-        let hasPossibleGap = !cycleRolled && (rec.gapCycleKey == curCycleKey)
-        let activeGapAt: Date? = hasPossibleGap ? rec.lastGapAt : nil
 
         let curMonthKey = monthKey(for: now)
         let monthRolled: Bool
@@ -884,9 +906,7 @@ public final class TrafficLedgerStore {
             dayBytes: effectiveDay,
             cycleRolledOver: cycleRolled,
             monthRolledOver: monthRolled,
-            dayRolledOver: dayRolled,
-            hasPossibleGap: hasPossibleGap,
-            lastGapAt: activeGapAt
+            dayRolledOver: dayRolled
         )
     }
 
@@ -897,10 +917,6 @@ public final class TrafficLedgerStore {
         rec.usedBytes = resolved.cycleBytes
         rec.monthlyUsedBytes = resolved.monthBytes
         rec.dailyUsedBytes = resolved.dayBytes
-        if !resolved.hasPossibleGap {
-            rec.gapCycleKey = nil
-            rec.lastGapAt = nil
-        }
 
         rec.storedCycleStart = billingCycleStart(for: now, resetDay: rec.resetDay)
         rec.storedCycleKey = cycleKey(for: now, resetDay: rec.resetDay)
@@ -972,7 +988,8 @@ public final class TrafficLedgerStore {
             return
         }
 
-        let current = rx &+ tx
+        let (current, rxTxOverflow) = rx.addingReportingOverflow(tx)
+        guard !rxTxOverflow else { return }
         let todayStart = dayStart(for: now)
         let curMonthStart = monthStart(for: now)
         let isFirstEverCard = (currentLastObservedCardKey == nil)
@@ -990,9 +1007,6 @@ public final class TrafficLedgerStore {
                     existing.quotaGB = preconfig.quotaGB
                     existing.resetDay = preconfig.resetDay
                     let updatedCycleKey = cycleKey(for: now, resetDay: existing.resetDay)
-                    if existing.gapCycleKey != nil {
-                        existing.gapCycleKey = updatedCycleKey
-                    }
                     existing.storedCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
                     existing.storedCycleKey = updatedCycleKey
                 }
@@ -1005,8 +1019,6 @@ public final class TrafficLedgerStore {
                     } else {
                         applyCalibratedTargetBytes(preResolved.cycleBytes, to: &existing, now: now)
                     }
-                    existing.gapCycleKey = nil
-                    existing.lastGapAt = nil
                     existing.needsReanchor = true
                 }
                 existing.hasPendingQuotaEdit = nil
@@ -1024,26 +1036,23 @@ public final class TrafficLedgerStore {
                     if let preSampleAt = preconfig.lastSampleAt {
                         let preResolved = resolveCounters(for: preconfig, now: now)
                         let existingCycleStart = billingCycleStart(for: now, resetDay: existing.resetDay)
-                        let existingPrevSampleAt = existing.lastSampleAt
                         if preconfig.lastRawBytes < existing.lastRawBytes {
-                            existing.usedBytes = Self.saturatingAdd(existing.usedBytes, preResolved.cycleBytes)
-                            existing.monthlyUsedBytes = Self.saturatingAdd(existing.monthlyUsedBytes ?? 0, preResolved.monthBytes)
-                            existing.dailyUsedBytes = min(
-                                Self.saturatingAdd(existing.dailyUsedBytes ?? 0, preResolved.dayBytes),
-                                existing.monthlyUsedBytes ?? 0
-                            )
-                            if preResolved.hasPossibleGap || (existingPrevSampleAt != nil && existingPrevSampleAt! >= existingCycleStart) {
-                                existing.gapCycleKey = existing.storedCycleKey ?? cycleKey(for: now, resetDay: existing.resetDay)
-                                existing.lastGapAt = preResolved.lastGapAt ?? preconfig.firstDropSampleAt ?? preSampleAt
+                            if preconfig.lastRawBytes > 0 || preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 {
+                                existing.usedBytes = Self.saturatingAdd(existing.usedBytes, preResolved.cycleBytes)
+                                existing.monthlyUsedBytes = Self.saturatingAdd(existing.monthlyUsedBytes ?? 0, preResolved.monthBytes)
+                                existing.dailyUsedBytes = min(
+                                    Self.saturatingAdd(existing.dailyUsedBytes ?? 0, preResolved.dayBytes),
+                                    existing.monthlyUsedBytes ?? 0
+                                )
+                                existing.lastRawBytes = preconfig.lastRawBytes
+                                existing.lastRawTime = preconfig.lastRawTime
+                                existing.lastSampleAt = preSampleAt
+                                existing.firstDropSampleAt = preconfig.firstDropSampleAt
+                                existing.pendingDropCount = preconfig.pendingDropCount
+                                existing.pendingDropBytes = preconfig.pendingDropBytes
+                                existing.pendingDropTime = preconfig.pendingDropTime
                             }
-                            existing.lastRawBytes = preconfig.lastRawBytes
-                            existing.lastRawTime = preconfig.lastRawTime
-                            existing.lastSampleAt = preSampleAt
-                            existing.firstDropSampleAt = preconfig.firstDropSampleAt
-                            existing.pendingDropCount = preconfig.pendingDropCount
-                            existing.pendingDropBytes = preconfig.pendingDropBytes
-                            existing.pendingDropTime = preconfig.pendingDropTime
-                        } else if preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 || preResolved.hasPossibleGap {
+                        } else if preResolved.cycleBytes > 0 || preResolved.monthBytes > 0 || preResolved.dayBytes > 0 {
                             let gap = preconfig.lastRawBytes - existing.lastRawBytes
                             let cycleCredit = max(
                                 Self.periodCreditForMonotonicDelta(delta: gap, periodStart: existingCycleStart, prevSampleAt: existing.lastSampleAt, now: preSampleAt),
@@ -1063,10 +1072,6 @@ public final class TrafficLedgerStore {
                                 Self.saturatingAdd(existing.dailyUsedBytes ?? 0, dayCredit),
                                 existing.monthlyUsedBytes ?? 0
                             )
-                            if preResolved.hasPossibleGap {
-                                existing.gapCycleKey = existing.storedCycleKey ?? cycleKey(for: now, resetDay: existing.resetDay)
-                                existing.lastGapAt = preResolved.lastGapAt ?? existing.lastGapAt
-                            }
                             existing.lastRawBytes = preconfig.lastRawBytes
                             existing.lastRawTime = preconfig.lastRawTime
                             existing.lastSampleAt = preSampleAt
@@ -1091,8 +1096,6 @@ public final class TrafficLedgerStore {
                         migrated.monthlyUsedBytes = current
                         migrated.dailyUsedBytes = 0
                     }
-                    migrated.gapCycleKey = nil
-                    migrated.lastGapAt = nil
                     migrated.lastRawBytes = current
                     migrated.lastRawTime = monthlyTimeSeconds
                     migrated.lastSampleAt = now
@@ -1205,8 +1208,66 @@ public final class TrafficLedgerStore {
         record.hasPendingQuotaEdit = nil
         record.hasPendingUsageEdit = nil
 
-        // Card switch (manual or `dual_sim_smart_switch`), cross-router SIM move, or offline calibration re-anchor: anchor only (`delta = 0`)
-        if movedAcrossDevices || (previousCardKey != cardKey && !migratedFromLiveFallbackSlot) || record.needsReanchor {
+        // Card switch (manual or `dual_sim_smart_switch`) or cross-router SIM move: anchor only (`delta = 0`)
+        let switchedCardOrDevice = movedAcrossDevices || (previousCardKey != cardKey && !migratedFromLiveFallbackSlot)
+        if switchedCardOrDevice {
+            if current == 0 && record.lastRawBytes > 0 {
+                // Transient `0` right after switching back to a known card: keep positive baseline and re-anchor on first trusted non-zero poll.
+                record.firstDropSampleAt = nil
+                record.pendingDropCount = 0
+                record.pendingDropBytes = nil
+                record.pendingDropTime = nil
+                record.needsReanchor = true
+            } else {
+                record.lastRawBytes = current
+                record.lastRawTime = monthlyTimeSeconds
+                record.lastSampleAt = now
+                record.firstDropSampleAt = nil
+                record.pendingDropCount = 0
+                record.pendingDropBytes = nil
+                record.pendingDropTime = nil
+                record.needsReanchor = false
+            }
+            state.records[cardKey] = record
+            currentLastObservedCardKey = cardKey
+            markStateMutated()
+            persist(now: now)
+            return
+        }
+
+        // Ignore transient `0` modem glitches whenever a positive baseline already exists (including during re-anchor)
+        // so `100 GiB -> 0 -> 95 GiB` or `100 GiB -> 0 -> 0 -> 100 GiB` can never overwrite the baseline or double-count.
+        if current == 0 && record.lastRawBytes > 0 {
+            let hadPending = record.pendingDropCount > 0
+                || record.pendingDropBytes != nil
+                || record.pendingDropTime != nil
+                || record.firstDropSampleAt != nil
+            if hadPending {
+                record.firstDropSampleAt = nil
+                record.pendingDropCount = 0
+                record.pendingDropBytes = nil
+                record.pendingDropTime = nil
+            }
+            let rolledOverOrChanged = structuralChange
+                || hadPending
+                || record.storedCycleKey != recordBefore.storedCycleKey
+                || record.storedMonthKey != recordBefore.storedMonthKey
+                || record.storedDayKey != recordBefore.storedDayKey
+                || record.usedBytes != recordBefore.usedBytes
+                || record.monthlyUsedBytes != recordBefore.monthlyUsedBytes
+                || record.dailyUsedBytes != recordBefore.dailyUsedBytes
+                || record.simOptionRaw != recordBefore.simOptionRaw
+                || record.lastDeviceScope != recordBefore.lastDeviceScope
+            if rolledOverOrChanged {
+                state.records[cardKey] = record
+                markStateMutated()
+                persist(now: now)
+            }
+            return
+        }
+
+        // Deferred re-anchor (offline calibration / reset / post-glitch anchor): anchor on first trusted reading (`delta = 0`)
+        if record.needsReanchor {
             record.lastRawBytes = current
             record.lastRawTime = monthlyTimeSeconds
             record.lastSampleAt = now
@@ -1222,24 +1283,7 @@ public final class TrafficLedgerStore {
             return
         }
 
-        // Reject transient `0` modem glitch when `flux_monthly_time` did NOT drop
-        if current == 0,
-           record.lastRawBytes > 0,
-           let curTime = monthlyTimeSeconds,
-           let prevTime = record.lastRawTime,
-           prevTime > 0,
-           curTime >= prevTime {
-            return
-        }
-
-        let timeDropped: Bool = {
-            if let curT = monthlyTimeSeconds, let prevT = record.lastRawTime {
-                return curT < prevT
-            }
-            return false
-        }()
-
-        if current < record.lastRawBytes || timeDropped {
+        if current < record.lastRawBytes {
             let droppedFurther: Bool = {
                 guard record.pendingDropCount >= 1 else { return false }
                 if let prevDropBytes = record.pendingDropBytes, current < prevDropBytes {
@@ -1257,90 +1301,72 @@ public final class TrafficLedgerStore {
                 record.pendingDropTime = monthlyTimeSeconds
                 record.firstDropSampleAt = now
             } else {
-                // Confirmed discontinuity across 2 consecutive non-decreasing polls on the new segment:
-                // Only accumulate full `current` when provably a fresh zero-start counter reset inside the period;
-                // for partial NVRAM checkpoint rollbacks (e.g. 100 GiB -> 95 GiB -> 96 GiB),
-                // accumulate only the newly observed post-recovery delta (`96 - 95 = 1 GiB`) and re-anchor.
+                // Confirmed byte-counter drop across 2 consecutive non-decreasing polls on the new segment:
+                // 1) Guard against implausible single-step spikes (e.g. temporary tiny value jumping back to old checkpoint) -> re-anchor only.
+                // 2) Only credit full `current` when confirmed as a fresh zero-start reboot inside the period;
+                //    otherwise credit only the observed post-drop delta (`current - firstDropBytes`).
                 let firstDropBytes = record.pendingDropBytes ?? current
-                let firstDropTime = record.pendingDropTime ?? monthlyTimeSeconds
+                let firstDropTime = record.pendingDropTime
                 let firstDropAt = record.firstDropSampleAt
-                let isZeroStart = Self.isConfirmedZeroStartReset(
-                    previousRawBytes: record.lastRawBytes,
-                    previousRawTime: record.lastRawTime,
-                    previousSampleAt: prevSampleAt,
-                    firstDropBytes: firstDropBytes,
-                    firstDropTime: firstDropTime,
-                    confirmedBytes: current,
-                    confirmedTime: monthlyTimeSeconds,
-                    now: now
-                )
                 let postDropDelta: UInt64 = current >= firstDropBytes ? (current - firstDropBytes) : 0
-
-                let cycleCredit = Self.periodCreditForConfirmedDrop(
-                    current: current,
-                    postDropDelta: postDropDelta,
-                    isZeroStart: isZeroStart,
-                    periodStart: curCycleStart,
-                    prevSampleAt: prevSampleAt,
-                    firstDropSampleAt: firstDropAt,
-                    now: now
-                )
-                let monthCredit = Self.periodCreditForConfirmedDrop(
-                    current: current,
-                    postDropDelta: postDropDelta,
-                    isZeroStart: isZeroStart,
-                    periodStart: curMonthStart,
-                    prevSampleAt: prevSampleAt,
-                    firstDropSampleAt: firstDropAt,
-                    now: now
-                )
-                let dayCredit = Self.periodCreditForConfirmedDrop(
-                    current: current,
-                    postDropDelta: postDropDelta,
-                    isZeroStart: isZeroStart,
-                    periodStart: todayStart,
-                    prevSampleAt: prevSampleAt,
-                    firstDropSampleAt: firstDropAt,
-                    now: now
-                )
-
-                record.usedBytes = Self.saturatingAdd(record.usedBytes, cycleCredit)
-                record.monthlyUsedBytes = Self.saturatingAdd(record.monthlyUsedBytes ?? 0, monthCredit)
-                record.dailyUsedBytes = min(
-                    Self.saturatingAdd(record.dailyUsedBytes ?? 0, dayCredit),
-                    record.monthlyUsedBytes ?? 0
-                )
-
-                let anchoredInCycle = (prevSampleAt != nil && prevSampleAt! >= curCycleStart)
-                let preRebootBlindSeconds: TimeInterval = {
-                    guard let prevAt = prevSampleAt else { return 0 }
-                    let refAt = firstDropAt ?? now
-                    let elapsed = max(0, refAt.timeIntervalSince(prevAt))
-                    let upAfterReset = Double(firstDropTime ?? monthlyTimeSeconds ?? 0)
-                    return max(0, elapsed - upAfterReset)
+                let confirmElapsedSeconds: UInt64 = {
+                    guard let dropAt = firstDropAt else { return 0 }
+                    let dt = max(0, now.timeIntervalSince(dropAt))
+                    return UInt64(ceil(dt))
                 }()
-                let missedPostResetInCurCycle = !anchoredInCycle
-                    && (firstDropAt ?? now) >= curCycleStart
-                    && firstDropBytes > 0
-                    && cycleCredit < current
+                let implausibleConfirmJump = postDropDelta > Self.maxPlausibleConfirmDeltaBytes(forSeconds: confirmElapsedSeconds)
 
-                let shouldMarkCycleGap: Bool = {
-                    if anchoredInCycle {
-                        if !isZeroStart {
-                            return true
-                        }
-                        return preRebootBlindSeconds > Double(Self.maxFreshResetUptimeSeconds)
-                    }
-                    return missedPostResetInCurCycle
-                }()
-                if shouldMarkCycleGap {
-                    record.gapCycleKey = record.storedCycleKey ?? cycleKey(for: now, resetDay: record.resetDay)
-                    record.lastGapAt = firstDropAt ?? now
+                if !implausibleConfirmJump {
+                    let isZeroStart = Self.isConfirmedZeroStartReset(
+                        previousRawBytes: record.lastRawBytes,
+                        previousRawTime: record.lastRawTime,
+                        previousSampleAt: prevSampleAt,
+                        firstDropBytes: firstDropBytes,
+                        firstDropTime: firstDropTime,
+                        confirmedBytes: current,
+                        confirmedTime: monthlyTimeSeconds,
+                        now: now
+                    )
+
+                    let cycleCredit = Self.periodCreditForConfirmedDrop(
+                        current: current,
+                        postDropDelta: postDropDelta,
+                        isZeroStart: isZeroStart,
+                        periodStart: curCycleStart,
+                        prevSampleAt: prevSampleAt,
+                        firstDropSampleAt: firstDropAt,
+                        now: now
+                    )
+                    let monthCredit = Self.periodCreditForConfirmedDrop(
+                        current: current,
+                        postDropDelta: postDropDelta,
+                        isZeroStart: isZeroStart,
+                        periodStart: curMonthStart,
+                        prevSampleAt: prevSampleAt,
+                        firstDropSampleAt: firstDropAt,
+                        now: now
+                    )
+                    let dayCredit = Self.periodCreditForConfirmedDrop(
+                        current: current,
+                        postDropDelta: postDropDelta,
+                        isZeroStart: isZeroStart,
+                        periodStart: todayStart,
+                        prevSampleAt: prevSampleAt,
+                        firstDropSampleAt: firstDropAt,
+                        now: now
+                    )
+
+                    record.usedBytes = Self.saturatingAdd(record.usedBytes, cycleCredit)
+                    record.monthlyUsedBytes = Self.saturatingAdd(record.monthlyUsedBytes ?? 0, monthCredit)
+                    record.dailyUsedBytes = min(
+                        Self.saturatingAdd(record.dailyUsedBytes ?? 0, dayCredit),
+                        record.monthlyUsedBytes ?? 0
+                    )
+                    record.lastRawBytes = current
+                    record.lastRawTime = monthlyTimeSeconds
+                    record.lastSampleAt = now
                 }
 
-                record.lastRawBytes = current
-                record.lastRawTime = monthlyTimeSeconds
-                record.lastSampleAt = now
                 record.firstDropSampleAt = nil
                 record.pendingDropCount = 0
                 record.pendingDropBytes = nil
@@ -1398,8 +1424,6 @@ public final class TrafficLedgerStore {
             || record.needsReanchor != recordBefore.needsReanchor
             || record.hasPendingQuotaEdit != recordBefore.hasPendingQuotaEdit
             || record.hasPendingUsageEdit != recordBefore.hasPendingUsageEdit
-            || record.gapCycleKey != recordBefore.gapCycleKey
-            || record.lastGapAt != recordBefore.lastGapAt
 
         state.records[cardKey] = record
         currentLastObservedCardKey = cardKey
@@ -1460,9 +1484,7 @@ public final class TrafficLedgerStore {
                 dailyUsedBytes: resolved.dayBytes,
                 deviceCounterBytes: devBytes,
                 quotaGB: rec.quotaGB,
-                resetDay: rec.resetDay,
-                hasPossibleGap: resolved.hasPossibleGap,
-                lastGapAt: resolved.lastGapAt
+                resetDay: rec.resetDay
             )
         }
         return SimTrafficSummary(
@@ -1499,11 +1521,7 @@ public final class TrafficLedgerStore {
                 rec.pendingDropCount = 0
                 rec.pendingDropBytes = nil
                 rec.pendingDropTime = nil
-                rec.gapCycleKey = nil
-                rec.lastGapAt = nil
                 rec.needsReanchor = true
-            } else if rec.gapCycleKey != nil {
-                rec.gapCycleKey = newCycleKey
             }
             rec.quotaGB = cleanQuota
             rec.resetDay = clampedDay
@@ -1578,20 +1596,22 @@ public final class TrafficLedgerStore {
         let targetBytes = UInt64(clampedUsed * SimTrafficSummary.bytesPerGiB)
         let key = storageKeyForOption(card, scheme: scheme)
         let fallbackKey = effectiveFallbackSlotKey(for: card, scheme: scheme)
-        let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
+        let hasLiveAnchor = isCurrentlyActiveCard && (currentOnlineRawBytes ?? 0) > 0
         let todayStart = dayStart(for: now)
 
         if var rec = state.records[key] {
             settlePeriodRollovers(&rec, now: now)
             applyCalibratedTargetBytes(targetBytes, to: &rec, now: now)
-            rec.gapCycleKey = nil
-            rec.lastGapAt = nil
-            rec.lastRawTime = nil
+            let canTrustLiveAnchor: Bool = {
+                guard isCurrentlyActiveCard, let raw = currentOnlineRawBytes, raw > 0 else { return false }
+                guard rec.pendingDropCount == 0 else { return false }
+                return raw >= rec.lastRawBytes
+            }()
             rec.firstDropSampleAt = nil
             rec.pendingDropCount = 0
             rec.pendingDropBytes = nil
             rec.pendingDropTime = nil
-            if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
+            if canTrustLiveAnchor, let raw = currentOnlineRawBytes {
                 rec.lastRawBytes = raw
                 rec.lastSampleAt = now
                 rec.lastDeviceScope = activeDeviceScope
@@ -1648,7 +1668,7 @@ public final class TrafficLedgerStore {
     ) {
         let key = storageKeyForOption(card, scheme: scheme)
         let fallbackKey = effectiveFallbackSlotKey(for: card, scheme: scheme)
-        let hasLiveAnchor = isCurrentlyActiveCard && currentOnlineRawBytes != nil
+        let hasLiveAnchor = isCurrentlyActiveCard && (currentOnlineRawBytes ?? 0) > 0
         let todayStart = dayStart(for: now)
 
         if var rec = state.records[key] {
@@ -1656,14 +1676,16 @@ public final class TrafficLedgerStore {
             rec.usedBytes = 0
             rec.monthlyUsedBytes = 0
             rec.dailyUsedBytes = 0
-            rec.gapCycleKey = nil
-            rec.lastGapAt = nil
-            rec.lastRawTime = nil
+            let canTrustLiveAnchor: Bool = {
+                guard isCurrentlyActiveCard, let raw = currentOnlineRawBytes, raw > 0 else { return false }
+                guard rec.pendingDropCount == 0 else { return false }
+                return raw >= rec.lastRawBytes
+            }()
             rec.firstDropSampleAt = nil
             rec.pendingDropCount = 0
             rec.pendingDropBytes = nil
             rec.pendingDropTime = nil
-            if let raw = currentOnlineRawBytes, isCurrentlyActiveCard {
+            if canTrustLiveAnchor, let raw = currentOnlineRawBytes {
                 rec.lastRawBytes = raw
                 rec.lastSampleAt = now
                 rec.lastDeviceScope = activeDeviceScope
@@ -1706,22 +1728,6 @@ public final class TrafficLedgerStore {
                 lastDeviceScope: activeDeviceScope
             )
         }
-        markStateMutated()
-        persist(now: now)
-    }
-
-    public func dismissGapWarning(
-        for card: SimCardOption,
-        scheme: SimSlotScheme = .f50ProDualPhysicalAndEsim,
-        now: Date = Date()
-    ) {
-        let key = storageKeyForOption(card, scheme: scheme)
-        guard var rec = state.records[key] else { return }
-        settlePeriodRollovers(&rec, now: now)
-        guard rec.gapCycleKey != nil || rec.lastGapAt != nil else { return }
-        rec.gapCycleKey = nil
-        rec.lastGapAt = nil
-        state.records[key] = rec
         markStateMutated()
         persist(now: now)
     }

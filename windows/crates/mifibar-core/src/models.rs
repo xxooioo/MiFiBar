@@ -853,10 +853,6 @@ pub struct SimTrafficSummary {
     pub remaining_gb: f64,
     pub progress_fraction: f64,
     pub is_over_quota: bool,
-    #[serde(default)]
-    pub has_possible_gap: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gap_notice_text: Option<String>,
 }
 
 impl SimTrafficSummary {
@@ -904,23 +900,7 @@ impl SimTrafficSummary {
             remaining_gb,
             progress_fraction,
             is_over_quota,
-            has_possible_gap: false,
-            gap_notice_text: None,
         }
-    }
-
-    pub fn with_gap(
-        mut self,
-        has_possible_gap: bool,
-        gap_notice_text: Option<String>,
-    ) -> Self {
-        self.has_possible_gap = has_possible_gap;
-        self.gap_notice_text = if has_possible_gap {
-            gap_notice_text
-        } else {
-            None
-        };
-        self
     }
 
     pub fn cycle_used_label(&self) -> &'static str {
